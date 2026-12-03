@@ -93,6 +93,10 @@ jobs:
     name: macOS — build and test
     runs-on: macos-latest
     if: github.event_name == 'workflow_dispatch'
+    env:
+      # The usual place on macOS has a space in its path, which the cache step's list of
+      # folders cannot hold, so the Tesseract build is kept somewhere else here.
+      TESSERACT_RS_CACHE_DIR: /Users/runner/.tesseract-rs
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
@@ -101,7 +105,7 @@ jobs:
         with:
           shared-key: macos
           cache-on-failure: true
-          cache-directories: ~/Library/Application Support/tesseract-rs
+          cache-directories: ~/.tesseract-rs
       # The tests and the program itself: nothing else in this workflow builds the macOS program.
       - name: Build
         run: cargo build --locked --all-targets

@@ -72,7 +72,8 @@ pub fn recognize(img: &RgbaImage, tessdata: &Path, langs: &[&str]) -> Result<Str
     let fail = |what: &str, e: tesseract_rs::TesseractError| {
         let mut msg = format!("{what}: {e}.");
         if cfg!(windows) && !dir.is_ascii() {
-            msg.push_str(&format!(" The models folder ({dir}) has letters outside the basic Latin alphabet in its path, which the engine may be unable to open on Windows; set SKRINCHIK_DATA_DIR to a folder with a plain path."));
+            // The program's manifest makes such paths work from Windows 10 version 1903 on.
+            msg.push_str(&format!(" The models folder ({dir}) has letters outside the basic Latin alphabet in its path, which the engine cannot open on older versions of Windows; set SKRINCHIK_DATA_DIR to a folder with a plain path."));
         }
         msg
     };

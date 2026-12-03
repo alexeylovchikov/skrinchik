@@ -77,10 +77,13 @@ Linux, Windows and macOS.
 
 - **Linux:** developed and tested here. Screenshots go through the desktop
   portal, falling back to `gnome-screenshot`, `spectacle`, `grim` or `scrot` if one is installed.
-- **Windows and macOS:** the code paths exist (screen capture uses `xcap`), but these builds
-  have not been tested yet. On Windows the recognition engine may be unable to open the
-  models when the user folder has letters outside the basic Latin alphabet in its name; if
-  text extraction reports that, point `SKRINCHIK_DATA_DIR` at a folder with a plain path.
+- **Windows:** built and tested automatically, including text recognition; the window itself
+  has not been tried by hand yet. Screen capture uses `xcap`. On Windows older than
+  Windows 10 version 1903 the recognition engine cannot open the models from a user folder
+  with letters outside the system's own code page in its name; point `SKRINCHIK_DATA_DIR`
+  at a folder with a plain path there.
+- **macOS:** the code paths exist (screen capture uses `xcap`), but the build has not been
+  tested yet.
 
 ## Keyboard shortcuts
 
