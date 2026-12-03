@@ -55,7 +55,10 @@ The name is the Russian diminutive of "screenshot".
 - Windows 10 / 11, 64-bit — the program is built and its tests, text recognition included,
   are run by CI, but the window itself has not been tried by hand yet. A screenshot opens the
   program's own picker over all the monitors, frozen: drag out an area, or choose one screen or
-  a window, then press the round button (or Enter); Esc cancels. On Windows older than
+  a window, then press the round button (or Enter); Esc cancels. The program also runs in
+  the background with an icon in the tray (click it for a screenshot); from the main menu it
+  can start with Windows (on by default), take over the Print Screen key from the Snipping
+  Tool, and hide its tray icon. Every screenshot opens in a window of its own. On Windows older than
   Windows 10 version 1903 the recognition engine cannot open the models from a user folder
   with letters outside the system's own code page in its name; point `SKRINCHIK_DATA_DIR`
   at a folder with a plain path there.
