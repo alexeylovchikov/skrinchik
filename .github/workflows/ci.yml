@@ -1,0 +1,127 @@
+# Build and test on every push to main and on every pull request.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # By hand: Actions → CI → Run workflow.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Nobody runs a debugger on these builds: without debug information they compile and link
+  # faster and the cache of built libraries is several times smaller.
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  linux:
+    name: Linux — build and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux
+          cache-on-failure: true
+      # Only the test build: the program on its own is built by the Screenshots job, and
+      # building both here compiles the whole crate twice.
+      - name: Build
+        run: cargo test --locked --no-run
+      - name: Test
+        run: cargo test --locked
+
+  windows:
+    name: Windows — build and test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: windows
+          cache-on-failure: true
+      # The tests and the program itself: nothing else in this workflow builds the Windows program.
+      - name: Build
+        run: cargo build --locked --all-targets
+      - name: Test
+        run: cargo test --locked
+
+  macos:
+    name: macOS — build and test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: macos
+          cache-on-failure: true
+      # The tests and the program itself: nothing else in this workflow builds the macOS program.
+      - name: Build
+        run: cargo build --locked --all-targets
+      - name: Test
+        run: cargo test --locked
+
+  # The agreed rules: what clippy calls an error or suspicious fails the job; advice on
+  # performance is shown; style and complexity are not checked. The job does not block a
+  # merge until its first report has been gone through.
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: clippy
+          cache-on-failure: true
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D clippy::correctness -D clippy::suspicious -W clippy::perf -A clippy::style -A clippy::complexity
+
+  # Pictures of the main screens, kept with the run for two weeks.
+  screenshots:
+    name: Screenshots
+    runs-on: ubuntu-latest
+    needs: linux
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends xvfb xauth libgl1 libegl1 libxkbcommon-x11-0
+          rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux
+          cache-on-failure: true
+          save-if: false
+      - name: Build
+        run: cargo build --locked
+      - name: Take the pictures
+        run: |
+          mkdir -p shots
+          for state in welcome solid gradient image snippet shortcuts crop context menu shapes; do
+            SKRINCHIK_STATE=$state timeout 120 xvfb-run -a ./target/debug/skrinchik --screenshot "shots/$state.png" || echo "no picture for $state"
+          done
+          ls -l shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots
+          path: shots
+          retention-days: 14
