@@ -4496,6 +4496,7 @@ dependencies = [
  "tesseract-rs",
  "tiny-skia 0.12.0",
  "ureq",
+ "windows-sys 0.61.2",
  "winit",
  "xcap",
 ]

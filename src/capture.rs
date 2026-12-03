@@ -108,3 +108,89 @@ mod imp {
         Err("Screen capture is not supported on this system".into())
     }
 }
+
+/// Windows: the picture of the mouse pointer, read from the system.
+#[cfg(windows)]
+mod pointer {
+    use super::*;
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Graphics::Gdi::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    /// The pointer, with `x` and `y` its top-left corner in physical screen pixels.
+    pub fn grab() -> Option<Pointer> {
+        unsafe {
+            let mut ci: CURSORINFO = std::mem::zeroed();
+            ci.cbSize = size_of::<CURSORINFO>() as u32;
+            if GetCursorInfo(&mut ci) == 0 || ci.flags & CURSOR_SHOWING == 0 || ci.hCursor.is_null() {
+                return None;
+            }
+            let mut ii: ICONINFO = std::mem::zeroed();
+            if GetIconInfo(ci.hCursor, &mut ii) == 0 {
+                return None;
+            }
+            let mut bm: BITMAP = std::mem::zeroed();
+            let got = GetObjectW(ii.hbmMask, size_of::<BITMAP>() as i32, &mut bm as *mut BITMAP as *mut c_void);
+            // a black-and-white pointer keeps its AND and XOR masks one above the other
+            let (w, h) = (bm.bmWidth, if ii.hbmColor.is_null() { bm.bmHeight / 2 } else { bm.bmHeight });
+            DeleteObject(ii.hbmMask);
+            if !ii.hbmColor.is_null() {
+                DeleteObject(ii.hbmColor);
+            }
+            if got == 0 || w <= 0 || h <= 0 || w > 512 || h > 512 {
+                return None;
+            }
+            // Drawn once on black and once on white: the difference gives the transparency,
+            // whatever kind of pointer it is.
+            let black = draw(ci.hCursor, w, h, 0x00)?;
+            let white = draw(ci.hCursor, w, h, 0xff)?;
+            let mut image = RgbaImage::new(w as u32, h as u32);
+            for (i, px) in image.pixels_mut().enumerate() {
+                let (b, wh) = (&black[i * 4..i * 4 + 4], &white[i * 4..i * 4 + 4]);
+                let diff = (0..3).map(|k| wh[k] as i32 - b[k] as i32).sum::<i32>() / 3;
+                *px = if diff < 0 {
+                    // an inverting pixel (the text cursor): shown black, as on a light background
+                    image::Rgba([0, 0, 0, 255])
+                } else {
+                    let a = (255 - diff).clamp(0, 255);
+                    let c = |k: usize| if a == 0 { 0 } else { (b[k] as i32 * 255 / a).min(255) as u8 };
+                    image::Rgba([c(2), c(1), c(0), a as u8])
+                };
+            }
+            Some(Pointer { image, x: ci.ptScreenPos.x - ii.xHotspot as i32, y: ci.ptScreenPos.y - ii.yHotspot as i32 })
+        }
+    }
+
+    /// The pointer drawn on a plain background; its pixels as BGRA.
+    unsafe fn draw(cursor: HCURSOR, w: i32, h: i32, bg: u8) -> Option<Vec<u8>> {
+        unsafe {
+            let screen = GetDC(null_mut());
+            let dc = CreateCompatibleDC(screen);
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = w;
+            bi.bmiHeader.biHeight = -h;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            let mut bits: *mut c_void = null_mut();
+            let bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            let len = (w * h * 4) as usize;
+            let mut out = None;
+            if !bmp.is_null() && !bits.is_null() {
+                let old = SelectObject(dc, bmp);
+                std::ptr::write_bytes(bits as *mut u8, bg, len);
+                if DrawIconEx(dc, 0, 0, cursor, w, h, 0, null_mut(), DI_NORMAL) != 0 {
+                    GdiFlush();
+                    out = Some(std::slice::from_raw_parts(bits as *const u8, len).to_vec());
+                }
+                SelectObject(dc, old);
+                DeleteObject(bmp);
+            }
+            DeleteDC(dc);
+            ReleaseDC(null_mut(), screen);
+            out
+        }
+    }
+}
