@@ -1,6 +1,6 @@
 use crate::render::*;
 use crate::widgets::*;
-use crate::{APP_NAME, capture, models, ocr, sample, snippet};
+use crate::{APP_NAME, capture, models, ocr, picker, sample, snippet};
 use egui::{Align2, Color32, CornerRadius, Id, Key, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2, pos2, vec2};
 use egui_phosphor::regular as ic;
 use image::RgbaImage;
@@ -199,8 +199,12 @@ pub struct App {
     toast: Option<(String, f64)>,
     dialog: Option<Dialog>,
     clipboard: Option<arboard::Clipboard>,
-    capture_rx: Option<mpsc::Receiver<Result<RgbaImage, String>>>,
+    capture_rx: Option<mpsc::Receiver<Result<capture::Capture, String>>>,
     capture_hidden: bool,
+    /// Windows: the captured screen, while the user chooses what to take from it.
+    picker: Option<picker::Picker>,
+    /// Whether the picker draws the mouse pointer into the screenshot; kept until the program closes.
+    show_pointer: bool,
     snippet: SnippetState,
     bg_presets: Vec<Arc<RgbaImage>>,
     bg_preset_tex: Vec<TextureHandle>,
@@ -293,6 +297,8 @@ impl App {
             clipboard: arboard::Clipboard::new().ok(),
             capture_rx: None,
             capture_hidden: false,
+            picker: None,
+            show_pointer: false,
             snippet: SnippetState {
                 open: false,
                 code: snippet::SAMPLE_CODE.to_string(),
@@ -814,9 +820,15 @@ impl App {
     }
 
     fn start_capture(&mut self, ctx: &egui::Context) {
-        if self.capture_rx.is_some() {
+        if self.capture_rx.is_some() || self.picker.is_some() {
             return;
         }
+        // the monitor the window is on is the one captured (where the system lets us choose)
+        let near = ctx.input(|i| {
+            let v = i.viewport();
+            let ppp = v.native_pixels_per_point.unwrap_or(1.0);
+            v.outer_rect.map(|r| ((r.center().x * ppp) as i32, (r.center().y * ppp) as i32))
+        });
         let (tx, rx) = mpsc::channel();
         self.capture_rx = Some(rx);
         // Get our own window out of the picture first. Wayland doesn't let a program hide or
@@ -831,7 +843,7 @@ impl App {
         std::thread::spawn(move || {
             // let the window manager finish hiding it (and any closing animation)
             std::thread::sleep(std::time::Duration::from_millis(600));
-            let r = capture::capture_screen();
+            let r = capture::capture_screen(near);
             let _ = tx.send(r);
             ctx2.request_repaint();
         });
@@ -1095,6 +1107,16 @@ impl eframe::App for App {
         match rx.try_recv() {
             Ok(r) => {
                 self.capture_rx = None;
+                // Windows: the window comes back full-screen, as the picker over the frozen screen
+                let r = match r {
+                    Ok(capture::Capture { image, windows: Some(windows), pointer }) => {
+                        self.picker = Some(picker::Picker::new(image, windows, pointer, self.show_pointer));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+                        None
+                    }
+                    other => Some(other),
+                };
                 if self.capture_hidden {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -1102,11 +1124,12 @@ impl eframe::App for App {
                     self.capture_hidden = false;
                 }
                 match r {
-                    Ok(img) => {
+                    Some(Ok(cap)) => {
                         let name = format!("Screenshot {}", clock_now());
-                        self.set_image(img, name, "Screenshot".into(), None);
+                        self.set_image(cap.image, name, "Screenshot".into(), None);
                     }
-                    Err(e) => self.show_toast(e),
+                    Some(Err(e)) => self.show_toast(e),
+                    None => {}
                 }
                 ctx.request_repaint();
             }
@@ -1134,6 +1157,19 @@ impl eframe::App for App {
         self.frame_no += 1;
         if ctx.input(|i| !i.pointer.any_down() && !i.pointer.any_released()) {
             self.pop_just_closed = None;
+        }
+        if let Some(p) = &mut self.picker {
+            if let Some(outcome) = p.ui(ui) {
+                self.show_pointer = p.show_pointer;
+                self.picker = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                if let picker::Outcome::Take(img) = outcome {
+                    let name = format!("Screenshot {}", clock_now());
+                    self.set_image(img, name, "Screenshot".into(), None);
+                }
+            }
+            return;
         }
         self.handle_keys(&ctx);
         self.handle_drop(&ctx);

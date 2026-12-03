@@ -2,14 +2,41 @@
 
 use image::RgbaImage;
 
-/// Capture the whole screen (or what the system picker returns). Runs on a worker thread.
-pub fn capture_screen() -> Result<RgbaImage, String> {
+/// A captured screen.
+pub struct Capture {
+    pub image: RgbaImage,
+    /// Set on Windows, where the system has no picker of its own: the user chooses an area,
+    /// the whole screen or a window of `image` in the program's own picker. These are the
+    /// windows that can be chosen, topmost first.
+    pub windows: Option<Vec<WindowArea>>,
+    /// The mouse pointer as it was on the screen, if the system lets the program see it.
+    pub pointer: Option<Pointer>,
+}
+
+/// The mouse pointer: its picture and where its top-left corner is on the captured image.
+pub struct Pointer {
+    pub image: RgbaImage,
+    pub x: i32,
+    pub y: i32,
+}
+
+/// A window on the captured screen, in pixels of the captured image.
+pub struct WindowArea {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// Capture the screen (or what the system picker returns). `near` is a point in physical
+/// screen pixels: on Windows the monitor with that point is captured. Runs on a worker thread.
+pub fn capture_screen(near: Option<(i32, i32)>) -> Result<Capture, String> {
     // For automated checks: pretend to take a screenshot without any system dialog.
     if std::env::var_os("SKRINCHIK_FAKE_CAPTURE").is_some() {
         std::thread::sleep(std::time::Duration::from_millis(800));
-        return Ok(crate::sample::bg_preset(3));
+        return Ok(Capture { image: crate::sample::bg_preset(3), windows: None, pointer: None });
     }
-    imp::capture()
+    imp::capture(near)
 }
 
 #[cfg(target_os = "linux")]
@@ -70,7 +97,7 @@ mod imp {
         Err("no screenshot tool answered".into())
     }
 
-    pub fn capture() -> Result<RgbaImage, String> {
+    pub fn capture(_near: Option<(i32, i32)>) -> Result<Capture, String> {
         let path = match portal() {
             Ok(p) => p,
             Err(portal_err) => {
@@ -80,7 +107,8 @@ mod imp {
                 tmp
             }
         };
-        image::open(&path).map(|i| i.to_rgba8()).map_err(|e| e.to_string())
+        let image = image::open(&path).map(|i| i.to_rgba8()).map_err(|e| e.to_string())?;
+        Ok(Capture { image, windows: None, pointer: None })
     }
 }
 
@@ -88,23 +116,44 @@ mod imp {
 mod imp {
     use super::*;
 
-    pub fn capture() -> Result<RgbaImage, String> {
+    pub fn capture(near: Option<(i32, i32)>) -> Result<Capture, String> {
         let monitors = xcap::Monitor::all().map_err(|e| e.to_string())?;
-        let mon = monitors
-            .iter()
-            .find(|m| m.is_primary().unwrap_or(false))
-            .or(monitors.first())
-            .ok_or("no monitor found")?;
+        let at = near.and_then(|(x, y)| xcap::Monitor::from_point(x, y).ok());
+        let primary = monitors.iter().find(|m| m.is_primary().unwrap_or(false)).or(monitors.first());
+        let mon = at.as_ref().or(primary).ok_or("no monitor found")?;
         let img = mon.capture_image().map_err(|e| e.to_string())?;
         let (w, h) = (img.width(), img.height());
-        RgbaImage::from_raw(w, h, img.into_raw()).ok_or_else(|| "bad capture".to_string())
+        let image = RgbaImage::from_raw(w, h, img.into_raw()).ok_or_else(|| "bad capture".to_string())?;
+        let windows = if cfg!(windows) { Some(windows_on(mon, w as i32, h as i32)) } else { None };
+        #[cfg(windows)]
+        let pointer = super::pointer::grab().map(|p| Pointer { x: p.x - mon.x().unwrap_or(0), y: p.y - mon.y().unwrap_or(0), image: p.image });
+        #[cfg(not(windows))]
+        let pointer = None;
+        Ok(Capture { image, windows, pointer })
+    }
+
+    /// The visible windows on the monitor, topmost first, other than the program's own.
+    fn windows_on(mon: &xcap::Monitor, w: i32, h: i32) -> Vec<WindowArea> {
+        let (mx, my) = (mon.x().unwrap_or(0), mon.y().unwrap_or(0));
+        let own = std::process::id();
+        let Ok(all) = xcap::Window::all() else { return Vec::new() };
+        all.iter()
+            .filter(|win| win.pid().map_or(true, |p| p != own) && !win.is_minimized().unwrap_or(false))
+            .filter_map(|win| {
+                let (x, y) = (win.x().ok()? - mx, win.y().ok()? - my);
+                let (ww, wh) = (win.width().ok()? as i32, win.height().ok()? as i32);
+                // clipped to the monitor; windows off it are left out
+                let (l, t, r, b) = (x.max(0), y.max(0), (x + ww).min(w), (y + wh).min(h));
+                (r - l >= 8 && b - t >= 8).then_some(WindowArea { x: l, y: t, w: r - l, h: b - t })
+            })
+            .collect()
     }
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 mod imp {
     use super::*;
-    pub fn capture() -> Result<RgbaImage, String> {
+    pub fn capture(_near: Option<(i32, i32)>) -> Result<Capture, String> {
         Err("Screen capture is not supported on this system".into())
     }
 }

@@ -5,6 +5,7 @@ mod capture;
 mod catalog;
 mod models;
 mod ocr;
+mod picker;
 mod render;
 mod sample;
 mod snippet;
