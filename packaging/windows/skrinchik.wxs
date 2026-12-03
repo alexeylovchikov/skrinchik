@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Windows 64-bit installer (MSI) for Skrinchik, built with wixl (msitools) by
+     packaging/build-windows.sh. Installs for all users into Program Files, so it needs
+     administrator rights; a newer version replaces the installed one. It has no pages to
+     click through. Silent install: msiexec /i skrinchik-<version>-windows-x64.msi /qn
+     Language models for text recognition are not in it: the program downloads them itself. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <!-- VERSION and EXE are given on the command line (wixl -D). -->
+  <!-- UpgradeCode must never change: it is how Windows knows a newer version of the same program. -->
+  <Product Id="*" Name="Skrinchik" Language="1033" Version="$(var.VERSION)" Manufacturer="Skrinchik" UpgradeCode="8FEFCF70-E154-4AFB-A230-FD0770323AFF">
+    <Package InstallerVersion="200" Compressed="yes" InstallScope="perMachine" Description="Skrinchik $(var.VERSION)" Comments="A screenshot beautifier."/>
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Skrinchik is already installed."/>
+    <Media Id="1" Cabinet="app.cab" EmbedCab="yes"/>
+
+    <Icon Id="AppIcon" SourceFile="skrinchik.ico"/>
+    <Property Id="ARPPRODUCTICON" Value="AppIcon"/>
+    <Property Id="ARPNOMODIFY" Value="1"/>
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/alexeylovchikov/skrinchik"/>
+    <!-- An update removes the old version before it installs the new one (wixl puts
+         RemoveExistingProducts right after InstallValidate). Which files to copy is decided
+         before that removal, while the old skrinchik.exe is still there; without this the
+         installer could keep "the file that is already there" and then the removal deleted it,
+         leaving a shortcut to a missing program. "a": always copy the files of this package. -->
+    <Property Id="REINSTALLMODE" Value="amus"/>
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLDIR" Name="Skrinchik">
+          <Component Id="MainExe" Guid="3D6E868A-6A68-4293-82B9-29A395E7AB4B" Win64="yes">
+            <File Id="SkrinchikExe" Name="skrinchik.exe" Source="$(var.EXE)" KeyPath="yes">
+              <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="Skrinchik" Description="Screenshot beautifier" WorkingDirectory="INSTALLDIR" Icon="AppIcon" Advertise="yes"/>
+            </File>
+          </Component>
+          <Component Id="Licences" Guid="94502CBC-2F5C-4052-A6C5-84007C6E37C5" Win64="yes">
+            <File Id="LicenceTxt" Name="LICENSE.txt" Source="LICENSE.txt" KeyPath="yes"/>
+            <File Id="NoticesMd" Name="THIRD-PARTY-NOTICES.md" Source="THIRD-PARTY-NOTICES.md"/>
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder"/>
+    </Directory>
+
+    <Feature Id="Main" Title="Skrinchik" Level="1" Absent="disallow">
+      <ComponentRef Id="MainExe"/>
+      <ComponentRef Id="Licences"/>
+    </Feature>
+  </Product>
+</Wix>

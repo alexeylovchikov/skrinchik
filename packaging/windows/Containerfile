@@ -1,0 +1,6 @@
+# What packaging/build-windows.sh needs to pack the Windows installer: wixl and msibuild
+# (msitools), which make the MSI, and zip.
+FROM docker.io/library/debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends msitools wixl zip \
+ && rm -rf /var/lib/apt/lists/*
