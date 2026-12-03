@@ -90,9 +90,10 @@ jobs:
             exit 1
           fi
           wrestool -l "$exe" | tee resources.txt
-          grep -q 'type=group_icon' resources.txt
-          grep -q 'type=version' resources.txt
-          grep -q 'type=manifest' resources.txt
+          # the icon (type 14), the version details (16) and the manifest (24)
+          for type in 14 16 24; do
+            grep -q -- "--type=$type " resources.txt
+          done
       - name: Build the installer and the zip
         run: sh packaging/build-windows.sh target/windows/skrinchik.exe
       # The tables of the installer and the files inside both packages, for the record.
