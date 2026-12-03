@@ -43,6 +43,18 @@ jobs:
       # building both here compiles the whole crate twice.
       - name: Build
         run: cargo test --locked --no-run
+      # Two of the tests read a real picture and need the English and Russian models. Tests
+      # download nothing themselves, so the files are fetched here; without them (no network,
+      # say) those two tests are skipped and the rest still run.
+      - name: Models for the recognition tests
+        shell: bash
+        continue-on-error: true
+        run: |
+          mkdir -p "$RUNNER_TEMP/tessdata"
+          for lang in eng rus; do
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/tessdata/$lang.traineddata" "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/87416418657359cb625c412a48b6e1d6d41c29bd/$lang.traineddata"
+          done
+          echo "SKRINCHIK_TEST_TESSDATA=$RUNNER_TEMP/tessdata" >> "$GITHUB_ENV"
       - name: Test
         run: cargo test --locked
 
@@ -61,6 +73,18 @@ jobs:
       # The tests and the program itself: nothing else in this workflow builds the Windows program.
       - name: Build
         run: cargo build --locked --all-targets
+      # Two of the tests read a real picture and need the English and Russian models. Tests
+      # download nothing themselves, so the files are fetched here; without them (no network,
+      # say) those two tests are skipped and the rest still run.
+      - name: Models for the recognition tests
+        shell: bash
+        continue-on-error: true
+        run: |
+          mkdir -p "$RUNNER_TEMP/tessdata"
+          for lang in eng rus; do
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/tessdata/$lang.traineddata" "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/87416418657359cb625c412a48b6e1d6d41c29bd/$lang.traineddata"
+          done
+          echo "SKRINCHIK_TEST_TESSDATA=$RUNNER_TEMP/tessdata" >> "$GITHUB_ENV"
       - name: Test
         run: cargo test --locked
 
@@ -81,6 +105,18 @@ jobs:
       # The tests and the program itself: nothing else in this workflow builds the macOS program.
       - name: Build
         run: cargo build --locked --all-targets
+      # Two of the tests read a real picture and need the English and Russian models. Tests
+      # download nothing themselves, so the files are fetched here; without them (no network,
+      # say) those two tests are skipped and the rest still run.
+      - name: Models for the recognition tests
+        shell: bash
+        continue-on-error: true
+        run: |
+          mkdir -p "$RUNNER_TEMP/tessdata"
+          for lang in eng rus; do
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/tessdata/$lang.traineddata" "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/87416418657359cb625c412a48b6e1d6d41c29bd/$lang.traineddata"
+          done
+          echo "SKRINCHIK_TEST_TESSDATA=$RUNNER_TEMP/tessdata" >> "$GITHUB_ENV"
       - name: Test
         run: cargo test --locked
 

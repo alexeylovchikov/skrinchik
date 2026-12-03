@@ -462,8 +462,11 @@ mod tests {
         assert_eq!(human_size(0), "1 KB");
     }
 
+    // Whether a path is absolute depends on the system the test runs on, so the Linux and
+    // macOS rules are checked on those systems and the Windows rules on Windows.
+    #[cfg(unix)]
     #[test]
-    fn directories_follow_each_system() {
+    fn directories_on_linux_and_macos() {
         let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string());
         // Linux
         let e = env(&[("HOME", "/home/aigerim")]);
@@ -479,16 +482,22 @@ mod tests {
         let e = env(&[("HOME", "/Users/aigerim")]);
         assert_eq!(data_dir_for(Os::Mac, &e), Some(PathBuf::from("/Users/aigerim/Library/Application Support/Skrinchik")));
         assert_eq!(config_dir_for(Os::Mac, &e), data_dir_for(Os::Mac, &e));
-        // nothing to go by
-        let e = env(&[]);
-        for os in [Os::Linux, Os::Mac, Os::Windows] {
-            assert_eq!(data_dir_for(os, &e), None);
-            assert_eq!(config_dir_for(os, &e), None);
-        }
-        assert_eq!(model_path(Path::new("/data/skrinchik/tessdata"), "rus"), PathBuf::from("/data/skrinchik/tessdata/rus.traineddata"));
+        assert!(tessdata_dir().is_some());
     }
 
-    // Windows paths are absolute only on Windows, so this part runs there.
+    #[test]
+    fn no_directory_without_a_home() {
+        let nothing = |_: &str| None;
+        let relative = |_: &str| Some("somewhere".to_string());
+        for os in [Os::Linux, Os::Mac, Os::Windows] {
+            assert_eq!(data_dir_for(os, &nothing), None);
+            assert_eq!(config_dir_for(os, &nothing), None);
+            assert_eq!(data_dir_for(os, &relative), None);
+            assert_eq!(config_dir_for(os, &relative), None);
+        }
+        assert_eq!(model_path(Path::new("tessdata"), "rus"), Path::new("tessdata").join("rus.traineddata"));
+    }
+
     #[cfg(windows)]
     #[test]
     fn directories_on_windows() {

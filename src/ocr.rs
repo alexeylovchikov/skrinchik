@@ -143,16 +143,25 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Reads a picture with English and Russian text. It needs the two models, which the tests
-    /// must not download, so it runs only when `SKRINCHIK_TEST_TESSDATA` names a folder that
-    /// has `eng.traineddata` and `rus.traineddata`.
+    /// The folder with `eng.traineddata` and `rus.traineddata` for the tests that really read a
+    /// picture. The tests must not download anything, so they run only when
+    /// `SKRINCHIK_TEST_TESSDATA` names such a folder (CI fetches the two files in a step of
+    /// its own) and are skipped otherwise.
+    fn test_models() -> Option<std::path::PathBuf> {
+        let dir = std::env::var_os("SKRINCHIK_TEST_TESSDATA").map(std::path::PathBuf::from)?;
+        let found = models::installed_in(&dir);
+        (found.contains(&"eng") && found.contains(&"rus")).then_some(dir)
+    }
+
+    const LINES: [&str; 3] = ["The quick brown fox jumps over the lazy dog", "Съешь ещё этих мягких французских булок", "Invoice 2026: итого 15 300 тенге"];
+
     #[test]
     fn reads_english_and_russian() {
-        let Some(dir) = std::env::var_os("SKRINCHIK_TEST_TESSDATA").map(std::path::PathBuf::from) else {
-            eprintln!("skipped: SKRINCHIK_TEST_TESSDATA is not set");
+        let Some(dir) = test_models() else {
+            eprintln!("skipped: SKRINCHIK_TEST_TESSDATA does not name a folder with the English and Russian models");
             return;
         };
-        let img = picture(&["The quick brown fox jumps over the lazy dog", "Съешь ещё этих мягких французских булок", "Invoice 2026: итого 15 300 тенге"]);
+        let img = picture(&LINES);
         let text = recognize(&img, &dir, &["eng", "rus"]).unwrap();
         eprintln!("{text}");
         for word in ["quick", "brown", "lazy", "мягких", "французских", "булок", "Invoice", "итого", "тенге"] {
@@ -161,5 +170,23 @@ mod tests {
         // with only one language the other one's words are not read
         let only_eng = recognize(&img, &dir, &["eng"]).unwrap();
         assert!(only_eng.contains("quick") && !only_eng.contains("булок"));
+    }
+
+    /// A user folder often has a name in the user's own language, and the models live under it.
+    #[test]
+    fn reads_models_from_a_folder_with_a_non_latin_name() {
+        let Some(src) = test_models() else {
+            eprintln!("skipped: SKRINCHIK_TEST_TESSDATA does not name a folder with the English and Russian models");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("skrinchik-test-{}", std::process::id())).join("Әлия Иванова").join("tessdata");
+        std::fs::create_dir_all(&dir).unwrap();
+        for code in ["eng", "rus"] {
+            std::fs::copy(models::model_path(&src, code), models::model_path(&dir, code)).unwrap();
+        }
+        let text = recognize(&picture(&LINES), &dir, &["eng", "rus"]);
+        std::fs::remove_dir_all(dir.parent().unwrap().parent().unwrap()).unwrap();
+        let text = text.unwrap();
+        assert!(text.contains("quick") && text.contains("булок"), "{text:?}");
     }
 }

@@ -25,7 +25,7 @@ background, add padding, rounded corners and a shadow, annotate it, and export t
 
 You need:
 
-- a Rust toolchain, version 1.88 or newer;
+- a Rust toolchain, version 1.95 or newer (what egui 0.38 asks for);
 - [CMake](https://cmake.org/) and a C++17 compiler (GCC, Clang or MSVC): the text recognition
   engine, Tesseract, and the Leptonica library it uses are compiled from source and linked
   into the program;
