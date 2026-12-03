@@ -1,8 +1,11 @@
 #!/bin/sh
-# Writes the head of the description of a GitHub release: which file is for what.
-#   sh packaging/release-notes.sh <folder with the packages>
+# Writes the description of a GitHub release: which file is for what, then the section of
+# that version from the changelog.
+#   sh packaging/release-notes.sh <version> <folder with the packages>
 set -e
-dist="$1"
+version="$1"
+dist="$2"
+here="$(dirname "$0")"
 
 row() { # <pattern> <what it is for>
   for f in "$dist"/$1; do
@@ -23,3 +26,12 @@ echo
 echo "The files are not signed, so Windows SmartScreen may warn before the first start:"
 echo "choose *More info → Run anyway*. Language models for text recognition are not in the"
 echo "packages; the program downloads the ones you ask for."
+echo
+echo "## What's new"
+echo
+notes=$(awk -v v="$version" '$1 == "##" { on = ($2 == v); next } on' "$here/../CHANGELOG.md")
+if [ -n "$notes" ]; then
+  echo "$notes"
+else
+  echo "See \`CHANGELOG.md\`."
+fi

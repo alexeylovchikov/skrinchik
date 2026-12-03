@@ -118,30 +118,31 @@ install -Dm644 assets/icon/skrinchik.svg ~/.local/share/icons/hicolor/scalable/a
 
 ## Making a release
 
-A release is made by GitHub from a version tag
-([`.github/workflows/release.yml`](.github/workflows/release.yml)):
+```bash
+make release-all                 # next patch version; BUMP=minor, major or x.y.z for another
+git push && git push origin v<version>
+```
 
-1. Set the new `version` in `Cargo.toml` and run `cargo build`, which writes it into
-   `Cargo.lock` too.
-2. If the dependencies have changed, write the list of their licences again:
-   `python3 packaging/third-party-notices.py`.
-3. Commit, then tag the commit `v<version>` and push the tag:
+`make release-all` (`packaging/release.sh`) needs a clean working tree. It raises the version
+in `Cargo.toml` and `Cargo.lock`, has [Claude Code](https://claude.com/claude-code) write the
+section of that version in [CHANGELOG.md](CHANGELOG.md) from the commits made since the last
+release (the rules are in `.claude/skills/changelog/SKILL.md`), commits both and tags the
+commit `v<version>`. It pushes nothing. To release the version that is already in
+`Cargo.toml`, name it: `make release-all BUMP=0.1.0`. `make changelog` only updates the
+changelog, and `make` lists the other commands. If the dependencies have changed, write the
+list of their licences again before the release: `make notices`.
 
-   ```bash
-   git tag v0.2.0
-   git push origin main v0.2.0
-   ```
-
-The workflow compiles `skrinchik.exe` on Windows, packs it into the installer and the zip
+The pushed tag starts [`.github/workflows/release.yml`](.github/workflows/release.yml): it
+compiles `skrinchik.exe` on Windows, packs it into the installer and the zip
 (`packaging/build-windows.sh`, with [wixl](https://wiki.gnome.org/msitools) on Linux; the
 installer is described in `packaging/windows/skrinchik.wxs`) and publishes both with
-`SHA256SUMS.txt` as a GitHub release. It refuses a tag that does not match the version in
-`Cargo.toml`.
+`SHA256SUMS.txt` as a GitHub release, with the changelog section as its description. It
+refuses a tag that does not match the version in `Cargo.toml`.
 
 To get the packages without publishing anything, start the workflow by hand: Actions →
 Release → Run workflow. The installer and the zip are then kept with that run as the
 artifact `windows`. With a `skrinchik.exe` built on Windows at hand,
-`sh packaging/build-windows.sh path/to/skrinchik.exe` packs it on Linux into `dist/`.
+`make windows EXE=path/to/skrinchik.exe` packs it on Linux into `dist/`.
 
 ## Text extraction
 

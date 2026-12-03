@@ -1,6 +1,7 @@
-# A version tag (vX.Y.Z, the version in Cargo.toml) builds the Windows program, packs it into
-# an installer and a zip and publishes them as a GitHub release. Started by hand (Actions →
-# Release → Run workflow) it only builds: the files stay with the run and nothing is published.
+# A version tag (vX.Y.Z, made by `make release-all` and pushed) builds the Windows program,
+# packs it into an installer and a zip and publishes them as a GitHub release, with the section
+# of that version from the changelog as its description. Started by hand (Actions → Release →
+# Run workflow) it only builds: the files stay with the run and nothing is published.
 #
 # Only Windows packages for now. A Linux package later is one more job that uploads its file
 # as an artifact, plus its name in `needs` of `publish`.
@@ -145,10 +146,9 @@ jobs:
             exit 1
           fi
           ( cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt )
-          sh packaging/release-notes.sh dist > notes.md
+          sh packaging/release-notes.sh "$version" dist > notes.md
           cat notes.md
-      # The list of changes since the previous release is added by GitHub below these notes.
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "Skrinchik ${GITHUB_REF_NAME#v}" --notes-file notes.md --generate-notes --verify-tag
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "Skrinchik ${GITHUB_REF_NAME#v}" --notes-file notes.md --verify-tag
