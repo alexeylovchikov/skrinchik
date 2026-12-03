@@ -133,6 +133,9 @@ mod imp {
 
     pub fn capture(near: Option<(i32, i32)>) -> Result<Capture, String> {
         let monitors = xcap::Monitor::all().map_err(|e| e.to_string())?;
+        // with no window to go by, the monitor with the mouse pointer
+        #[cfg(windows)]
+        let near = near.or_else(super::pointer::cursor);
         let at = near.and_then(|(x, y)| xcap::Monitor::from_point(x, y).ok()).and_then(|m| m.id().ok());
         let primary = monitors.iter().position(|m| m.is_primary().unwrap_or(false)).unwrap_or(0);
         let home = monitors.iter().position(|m| at.is_some() && m.id().ok() == at).unwrap_or(primary);
@@ -200,6 +203,12 @@ mod pointer {
     use std::ptr::null_mut;
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    /// Where the mouse pointer is, in physical screen pixels.
+    pub fn cursor() -> Option<(i32, i32)> {
+        let mut p = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+        (unsafe { GetCursorPos(&mut p) } != 0).then_some((p.x, p.y))
+    }
 
     /// The pointer, with `x` and `y` its top-left corner in physical screen pixels.
     pub fn grab() -> Option<Pointer> {

@@ -1,5 +1,6 @@
 //! Windows: puts the program's window over the whole desktop, all the monitors, while the
-//! screen picker is shown, and back where it was afterwards.
+//! screen picker is shown, and back where it was afterwards; and keeps the window out of the
+//! screenshot while it is taken.
 //!
 //! The window library can only make a window full-screen on one monitor, so the window is
 //! placed with the system's own calls, in physical pixels. When the window comes onto a
@@ -11,6 +12,29 @@ mod imp {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+    /// The program's window, to ask the system about it.
+    #[derive(Clone, Copy)]
+    pub struct Handle(HWND);
+
+    pub fn handle(w: &impl HasWindowHandle) -> Option<Handle> {
+        match w.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(h) => Some(Handle(h.hwnd.get() as HWND)),
+            _ => None,
+        }
+    }
+
+    /// While the screen is captured, the window is left out of the picture by the system
+    /// itself, and it disappears at once instead of fading out (a fading window would
+    /// otherwise still be on the screenshot).
+    pub fn hide_from_capture(h: Handle, hidden: bool) {
+        use windows_sys::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+        unsafe {
+            let off: i32 = hidden as i32;
+            DwmSetWindowAttribute(h.0, DWMWA_TRANSITIONS_FORCEDISABLED as u32, &off as *const i32 as *const _, 4);
+            SetWindowDisplayAffinity(h.0, if hidden { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE });
+        }
+    }
 
     /// Where the window was before it covered the desktop.
     pub struct Saved {
@@ -75,6 +99,15 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     pub struct Saved;
+
+    #[derive(Clone, Copy)]
+    pub struct Handle;
+
+    pub fn handle<T>(_w: &T) -> Option<Handle> {
+        None
+    }
+
+    pub fn hide_from_capture(_h: Handle, _hidden: bool) {}
 
     pub fn cover(_frame: &eframe::Frame, _rect: (i32, i32, i32, i32)) -> Option<Saved> {
         None

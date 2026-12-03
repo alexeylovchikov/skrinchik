@@ -206,6 +206,8 @@ pub struct App {
     /// Where the window was before it was put over the whole desktop for the picker; `None`
     /// with a picker shown means the window is full-screen on one monitor instead.
     covered: Option<cover::Saved>,
+    /// The window, to keep it out of the screenshot while one is taken.
+    win: Option<cover::Handle>,
     /// Whether the picker draws the mouse pointer into the screenshot; kept until the program closes.
     show_pointer: bool,
     /// Started with `--capture` for one screenshot: closes if the user cancels it.
@@ -308,6 +310,7 @@ impl App {
             capture_hidden: false,
             picker: None,
             covered: None,
+            win: cover::handle(cc),
             show_pointer: false,
             capture_only,
             bg_prefs: background::supported().then(background::Prefs::load),
@@ -845,12 +848,25 @@ impl App {
         if self.capture_rx.is_some() || self.picker.is_some() {
             return;
         }
-        // the monitor the window is on is the one captured (where the system lets us choose)
-        let near = ctx.input(|i| {
+        // the picker starts on the monitor the window is on; a window that was never shown
+        // leaves it to the mouse pointer
+        let near = if self.capture_only { None } else { ctx.input(|i| {
             let v = i.viewport();
             let ppp = v.native_pixels_per_point.unwrap_or(1.0);
             v.outer_rect.map(|r| ((r.center().x * ppp) as i32, (r.center().y * ppp) as i32))
-        });
+        }) };
+        // a window that was never shown has nothing to wait for; the system leaves a shown
+        // one out of the picture and hides it at once where it can, so a short wait is enough
+        let settle = if self.capture_only {
+            50
+        } else if self.win.is_some() {
+            200
+        } else {
+            600
+        };
+        if let Some(h) = self.win {
+            cover::hide_from_capture(h, true);
+        }
         let (tx, rx) = mpsc::channel();
         self.capture_rx = Some(rx);
         // Get our own window out of the picture first. Wayland doesn't let a program hide or
@@ -864,7 +880,7 @@ impl App {
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
             // let the window manager finish hiding it (and any closing animation)
-            std::thread::sleep(std::time::Duration::from_millis(600));
+            std::thread::sleep(std::time::Duration::from_millis(settle));
             let r = capture::capture_screen(near);
             let _ = tx.send(r);
             ctx2.request_repaint();
@@ -1132,6 +1148,9 @@ impl eframe::App for App {
         match rx.try_recv() {
             Ok(r) => {
                 self.capture_rx = None;
+                if let Some(h) = self.win {
+                    cover::hide_from_capture(h, false);
+                }
                 // Windows: the window comes back full-screen, as the picker over the frozen screen
                 let r = match r {
                     Ok(cap) if cap.windows.is_some() => {
@@ -1167,6 +1186,9 @@ impl eframe::App for App {
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.capture_rx = None;
+                if let Some(h) = self.win {
+                    cover::hide_from_capture(h, false);
+                }
                 if self.capture_hidden {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
