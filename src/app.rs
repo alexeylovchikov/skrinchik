@@ -2756,7 +2756,7 @@ impl App {
             Dialog::About => (
                 "About",
                 format!(
-                    "{APP_NAME} {}\nMake screenshots ready to share: backgrounds, padding, shadows and annotations.\nWorks on Windows, macOS and Linux.\n\nFonts: Inter (SIL Open Font License), DejaVu Sans Mono, Phosphor icons (MIT).",
+                    "{APP_NAME} {}\nMake screenshots ready to share: backgrounds, padding, shadows and annotations.\nWorks on Windows, macOS and Linux.\n\nFonts: Inter (SIL Open Font License), DejaVu Sans Mono, Phosphor icons (MIT).\n\nCopyright (C) 2026 Alexey Lovchikov. Free software under the GNU General Public License, version 3 or later; it comes with no warranty.",
                     env!("CARGO_PKG_VERSION")
                 ),
             ),

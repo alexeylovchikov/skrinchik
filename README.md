@@ -12,6 +12,7 @@ A native program written in Rust, for Linux and Windows.
 ![Platforms: Linux, Windows](https://img.shields.io/badge/platforms-Linux%20%C2%B7%20Windows-informational)
 ![Written in Rust](https://img.shields.io/badge/written%20in-Rust-orange)
 ![Status: alpha](https://img.shields.io/badge/status-alpha-yellow)
+[![Licence: GPL-3.0-or-later](https://img.shields.io/badge/licence-GPL--3.0--or--later-blue)](LICENSE)
 [![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-support-ff5e5b?logo=ko-fi&logoColor=white)](https://ko-fi.com/alexeylovchikov)
 
 </div>
@@ -132,18 +133,26 @@ The full list is in the program: menu → Keyboard Shortcuts.
 Skrinchik is inspired by [Gradia](https://github.com/AlexanderVanhee/Gradia) by Alexander
 Vanhee, a screenshot beautifier for the GNOME desktop written in Python and GTK and released
 under GPL-3.0. Skrinchik follows Gradia's feature set and window layout and implements them
-anew in Rust, so that the program also runs outside GNOME. It uses none of Gradia's images,
-icons or fonts: the sample picture and the background presets are drawn in code.
+anew in Rust, so that the program also runs outside GNOME; it is released under the same
+licence. It uses none of Gradia's images, icons or fonts: the sample picture and the
+background presets are drawn in code.
 
 A large part of the code was written with AI coding assistants, under the author's direction
 and review. The application icon was drafted by an AI assistant as well.
 
 ## Licence
 
-A licence for Skrinchik has not been chosen yet. Until one is added to this repository, the
-usual copyright rules apply.
+Copyright (C) 2026 Alexey Lovchikov
 
-The program file contains open-source libraries and fonts under their own licences:
+Skrinchik is free software: you can redistribute it and/or modify it under the terms of the
+GNU General Public License as published by the Free Software Foundation, either version 3 of
+the License, or (at your option) any later version. The full text is in [LICENSE](LICENSE).
+
+Skrinchik is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+See the GNU General Public License for more details.
+
+The program file also contains open-source libraries and fonts under their own licences:
 
 - [Inter](https://github.com/rsms/inter) font, SIL Open Font License 1.1
   (see `assets/fonts/LICENSE.txt`).
@@ -154,8 +163,6 @@ The program file contains open-source libraries and fonts under their own licenc
   program through the [`tesseract-rs`](https://github.com/cafercangundogdu/tesseract-rs) crate.
   The language models are not part of the program; they are downloaded on request from
   [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast) (Apache License 2.0).
-
-The software is provided "as is", without warranty of any kind.
 
 ## Trademarks
 
