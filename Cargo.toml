@@ -32,6 +32,8 @@ opt-level = 3
 
 [build-dependencies]
 embed-manifest = "1.5.1"
+# Compiles the icon and the version details into the Windows program.
+embed-resource = "3"
 
 [profile.dev]
 opt-level = 1

@@ -1,0 +1,152 @@
+# A version tag (vX.Y.Z, made by `make release-all` and pushed) builds the Windows program,
+# packs it into an installer and a zip and publishes them as a GitHub release, with the section
+# of that version from the changelog as its description. Started by hand (Actions → Release →
+# Run workflow) it only builds: the files stay with the run and nothing is published.
+#
+# Only Windows packages for now. A Linux package later is one more job that uploads its file
+# as an artifact, plus its name in `needs` of `publish`.
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The program is compiled on Windows with the same compiler as in CI, where its tests run:
+  # Tesseract and Leptonica are C and C++ compiled from source, and this is the build of them
+  # that is known to work. The C runtime is linked in (.cargo/config.toml), so the program
+  # needs nothing installed beside it.
+  windows-exe:
+    name: Windows — the program
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      # Tesseract is compiled once and kept outside `target`, in a per-user folder (see ci.yml).
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-windows
+          cache-on-failure: true
+          cache-directories: ~/AppData/Roaming/tesseract-rs
+      - name: Build
+        run: cargo build --release --locked
+      # The version details that build.rs compiles in are what the installer compares on an
+      # update, so they have to say the version of Cargo.toml.
+      - name: Check the version in the program
+        shell: pwsh
+        run: |
+          $info = (Get-Item target/release/skrinchik.exe).VersionInfo
+          $info | Format-List ProductName, FileDescription, FileVersion, ProductVersion, OriginalFilename
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ($info.ProductVersion -ne $version -or $info.ProductName -ne 'Skrinchik') {
+            Write-Error "The program says version '$($info.ProductVersion)', Cargo.toml says '$version'."
+            exit 1
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-exe
+          path: target/release/skrinchik.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  # The installer is made on Linux with wixl, from the program built above.
+  windows:
+    name: Windows MSI and zip
+    runs-on: ubuntu-latest
+    needs: windows-exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-exe
+          path: target/windows
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends msitools wixl zip unzip icoutils binutils
+      # What can be told about the program without starting it: it is a 64-bit window program
+      # (no console window), it carries its icon, and it asks for no C or C++ runtime library
+      # that a fresh Windows does not have.
+      - name: Check the program
+        run: |
+          exe=target/windows/skrinchik.exe
+          objdump -p "$exe" > headers.txt
+          grep -E '^Subsystem|^Magic|DLL Name' headers.txt
+          grep -q 'Magic.*020b' headers.txt
+          grep -q '^Subsystem.*Windows GUI' headers.txt
+          if grep -iE 'DLL Name: (vcruntime|msvcp|ucrtbase|api-ms-win-crt|libstdc|libgcc|libwinpthread)' headers.txt; then
+            echo "::error::The program needs a runtime library that is not part of Windows."
+            exit 1
+          fi
+          wrestool -l "$exe" | tee resources.txt
+          # the icon (type 14), the version details (16) and the manifest (24)
+          for type in 14 16 24; do
+            grep -q -- "--type=$type " resources.txt
+          done
+      - name: Build the installer and the zip
+        run: sh packaging/build-windows.sh target/windows/skrinchik.exe
+      # The tables of the installer and the files inside both packages, for the record.
+      - name: Check what was packed
+        run: |
+          msi=$(ls dist/*.msi)
+          zip=$(ls dist/*.zip)
+          for table in Property File Component Directory Shortcut Upgrade; do
+            echo "== $table"
+            msiinfo export "$msi" "$table"
+          done
+          mkdir unpacked-msi unpacked-zip
+          msiextract -C unpacked-msi "$msi"
+          unzip -q "$zip" -d unpacked-zip
+          for dir in unpacked-msi/Skrinchik unpacked-zip; do
+            ls -l "$dir"
+            cmp "$dir/skrinchik.exe" target/windows/skrinchik.exe
+            cmp "$dir/LICENSE.txt" LICENSE
+            cmp "$dir/THIRD-PARTY-NOTICES.md" THIRD-PARTY-NOTICES.md
+            test "$(ls "$dir" | wc -l)" = 3
+          done
+          msiinfo export "$msi" Shortcut | grep -q 'ProgramMenuFolder'
+          ( cd dist && sha256sum * )
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/*.msi
+            dist/*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish the release
+    runs-on: ubuntu-latest
+    needs: [windows]
+    if: github.ref_type == 'tag'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: dist
+      - name: Checksums and notes
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          built=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "$version" != "$built" ]; then
+            echo "::error::The tag says $version, Cargo.toml says $built."
+            exit 1
+          fi
+          ( cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt )
+          sh packaging/release-notes.sh "$version" dist > notes.md
+          cat notes.md
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "Skrinchik ${GITHUB_REF_NAME#v}" --notes-file notes.md --verify-tag

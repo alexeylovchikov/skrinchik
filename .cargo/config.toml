@@ -2,3 +2,8 @@
 # The bundled Tesseract build would otherwise download English and Turkish models into its
 # cache at build time. Skrinchik downloads models at run time, when the user asks for one.
 TESSERACT_RS_SKIP_TESSDATA = "1"
+
+# Windows: the C and C++ runtime is linked into the program, so skrinchik.exe starts on a
+# system without the Visual C++ Redistributable. The same setting reaches the Tesseract build.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

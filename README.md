@@ -59,6 +59,28 @@ The name is the Russian diminutive of "screenshot".
   at a folder with a plain path there.
 - macOS — not supported for now: the code is there, but it is neither built nor tested.
 
+## Installing on Windows
+
+Download one of the two files of the latest version from the
+[releases page](https://github.com/alexeylovchikov/skrinchik/releases):
+
+- `skrinchik-<version>-windows-x64.msi` is the installer. It puts the program into
+  `C:\Program Files\Skrinchik` for all users (Windows asks for administrator rights) and adds
+  it to the Start menu. It has no pages to click through. A newer version replaces the
+  installed one; to remove the program use Settings → Apps. Silent install:
+  `msiexec /i skrinchik-<version>-windows-x64.msi /qn`.
+- `skrinchik-<version>-windows-x64.zip` is the program without installing: unpack it anywhere
+  and start `skrinchik.exe`. No administrator rights are needed.
+
+The files are not signed, so Windows SmartScreen may warn before the first start: choose
+*More info → Run anyway*. `SHA256SUMS.txt` on the same page holds the checksums of the files
+(`Get-FileHash <file>` in PowerShell prints the one to compare). Nothing else has to be
+installed. Language models for text recognition are not in the packages: the program
+downloads the ones you ask for (see [Text extraction](#text-extraction)).
+
+The packages are built and checked by a GitHub workflow; installing them has not been tried
+by hand yet.
+
 ## Build and run
 
 You need:
@@ -93,6 +115,34 @@ install -Dm644 assets/icon/skrinchik.svg ~/.local/share/icons/hicolor/scalable/a
 ```
 
 `~/.local/bin` has to be on the `PATH`.
+
+## Making a release
+
+```bash
+make release-all                 # next patch version; BUMP=minor, major or x.y.z for another
+git push && git push origin v<version>
+```
+
+`make release-all` (`packaging/release.sh`) needs a clean working tree. It raises the version
+in `Cargo.toml` and `Cargo.lock`, has [Claude Code](https://claude.com/claude-code) write the
+section of that version in [CHANGELOG.md](CHANGELOG.md) from the commits made since the last
+release (the rules are in `.claude/skills/changelog/SKILL.md`), commits both and tags the
+commit `v<version>`. It pushes nothing. To release the version that is already in
+`Cargo.toml`, name it: `make release-all BUMP=0.1.0`. `make changelog` only updates the
+changelog, and `make` lists the other commands. If the dependencies have changed, write the
+list of their licences again before the release: `make notices`.
+
+The pushed tag starts [`.github/workflows/release.yml`](.github/workflows/release.yml): it
+compiles `skrinchik.exe` on Windows, packs it into the installer and the zip
+(`packaging/build-windows.sh`, with [wixl](https://wiki.gnome.org/msitools) on Linux; the
+installer is described in `packaging/windows/skrinchik.wxs`) and publishes both with
+`SHA256SUMS.txt` as a GitHub release, with the changelog section as its description. It
+refuses a tag that does not match the version in `Cargo.toml`.
+
+To get the packages without publishing anything, start the workflow by hand: Actions →
+Release → Run workflow. The installer and the zip are then kept with that run as the
+artifact `windows`. With a `skrinchik.exe` built on Windows at hand,
+`make windows EXE=path/to/skrinchik.exe` packs it on Linux into `dist/`.
 
 ## Text extraction
 
@@ -156,13 +206,17 @@ The program file also contains open-source libraries and fonts under their own l
 
 - [Inter](https://github.com/rsms/inter) font, SIL Open Font License 1.1
   (see `assets/fonts/LICENSE.txt`).
-- DejaVu Sans Mono font.
+- [DejaVu Sans Mono](https://dejavu-fonts.github.io) font, under the Bitstream Vera and Arev
+  font licences (see `assets/fonts/LICENSE-DejaVu.txt`).
 - [Phosphor Icons](https://phosphoricons.com/) through the `egui-phosphor` crate.
 - [Tesseract OCR](https://github.com/tesseract-ocr/tesseract) (Apache License 2.0) and
   [Leptonica](https://github.com/DanBloomberg/leptonica) (BSD 2-Clause), compiled into the
   program through the [`tesseract-rs`](https://github.com/cafercangundogdu/tesseract-rs) crate.
   The language models are not part of the program; they are downloaded on request from
   [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast) (Apache License 2.0).
+
+The full list with the licence texts is in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md);
+the Windows packages carry it and `LICENSE` next to the program.
 
 ## Trademarks
 
