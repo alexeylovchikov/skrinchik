@@ -1,25 +1,62 @@
+<div align="center">
+
+<img src="assets/icon/skrinchik.svg" width="128" height="128" alt="The Skrinchik icon">
+
 # Skrinchik
 
-A cross-platform desktop app that makes screenshots presentable: put a picture on a
-background, add padding, rounded corners and a shadow, annotate it, and export the result.
+**A screenshot beautifier**: put a picture on a background, add padding, rounded corners
+and a shadow, annotate it and export the result.<br>
+A native program written in Rust, for Linux and Windows.
 
-![Skrinchik window with a gradient background](docs/screenshot.png)
+[![CI](https://github.com/alexeylovchikov/skrinchik/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/alexeylovchikov/skrinchik/actions/workflows/ci.yml)
+![Platforms: Linux, Windows](https://img.shields.io/badge/platforms-Linux%20%C2%B7%20Windows-informational)
+![Written in Rust](https://img.shields.io/badge/written%20in-Rust-orange)
+![Status: alpha](https://img.shields.io/badge/status-alpha-yellow)
+[![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-support-ff5e5b?logo=ko-fi&logoColor=white)](https://ko-fi.com/alexeylovchikov)
 
-## Features
+</div>
 
-- **Sources:** open a file, paste from the clipboard, drag and drop, or take a screenshot.
-- **Backgrounds:** none, solid colour, gradient (linear, radial, conic) or image, with presets.
-- **Framing:** padding, corner radius, shadow, rotation, auto balance and fixed aspect ratios
-  (1:1, 16:9, 4:3, 3:2, 21:9 and more).
-- **Annotations:** pen, highlighter, text, line, arrow, rectangle, oval, censor and numbered
+Skrinchik takes a screenshot or any other picture and makes it presentable: a solid,
+gradient or image background behind it, padding around it, rounded corners and a shadow.
+You can draw on it, crop it, read the text in it, and save or copy the result. It is written
+in Rust with [egui](https://github.com/emilk/egui).
+
+The name is the Russian diminutive of "screenshot".
+
+![The main window with a gradient background](docs/screenshot.png)
+
+| Annotations | Crop | Code snippet |
+|---|---|---|
+| ![A pen stroke, an arrow, a rectangle and a numbered marker on a picture](docs/annotations.png) | ![The crop frame with its size](docs/crop.png) | ![The code snippet window with a C example](docs/snippet.png) |
+
+## What it does
+
+- **Sources** — open a file, paste from the clipboard, drag and drop, or take a screenshot.
+- **Backgrounds** — none, a solid colour, a gradient (linear, radial or conic) or an image,
+  with presets for gradients and images.
+- **Framing** — padding, corner radius, shadow, rotation, auto balance and fixed aspect
+  ratios (1:1, 16:9, 4:3, 3:2, 21:9 and more).
+- **Annotations** — pen, highlighter, text, line, arrow, rectangle, oval, censor and numbered
   markers, with undo and redo.
 - **Crop and zoom.**
-- **Text extraction:** read the text in a picture (or in its cropped part) with the built-in
+- **Text extraction** — reads the text in a picture (or in its cropped part) with the built-in
   Tesseract engine, in one language or several at once. Models for 123 languages are
-  downloaded from inside the app, only the ones you ask for.
-- **Code snippets:** render a piece of code as an image, with syntax highlighting for C, C++,
+  downloaded from inside the program, only the ones you ask for.
+- **Code snippets** — a piece of code rendered as a picture, with syntax colours for C, C++,
   Rust, Python, JavaScript, TypeScript, Go, Java, Shell and JSON, and five colour themes.
-- **Export:** save as PNG, JPEG or WebP, or copy to the clipboard.
+- **Export** — save as PNG, JPEG or WebP, or copy to the clipboard.
+
+## Requirements
+
+- Linux (X11 or Wayland), 64-bit — the program is developed and tested here. Screenshots go
+  through the desktop portal, falling back to `gnome-screenshot`, `spectacle`, `grim` or
+  `scrot` if one is installed.
+- Windows 10 / 11, 64-bit — the program is built and its tests, text recognition included,
+  are run by CI, but the window itself has not been tried by hand yet. On Windows older than
+  Windows 10 version 1903 the recognition engine cannot open the models from a user folder
+  with letters outside the system's own code page in its name; point `SKRINCHIK_DATA_DIR`
+  at a folder with a plain path there.
+- macOS — not supported for now: the code is there, but it is neither built nor tested.
 
 ## Build and run
 
@@ -32,7 +69,8 @@ You need:
 - network access for the first build, which downloads those two sources.
 
 ```bash
-cargo run --release
+cargo run --release                          # or: cargo run --release -- path/to/picture.png
+cargo test
 ```
 
 The first build takes several minutes longer than the following ones, because it compiles
@@ -41,24 +79,26 @@ on Linux, `~/Library/Application Support/tesseract-rs` on macOS, `%APPDATA%\tess
 Windows (set `TESSERACT_RS_CACHE_DIR` to choose another one). No language models are
 downloaded during the build.
 
-Open an image straight away by passing its path:
+### Installing on Linux
+
+To get the program into the applications menu with its icon (on Wayland this is also what
+gives the window its icon):
 
 ```bash
-cargo run --release -- path/to/picture.png
+cargo build --release
+install -Dm755 target/release/skrinchik ~/.local/bin/skrinchik
+install -Dm644 packaging/linux/skrinchik.desktop ~/.local/share/applications/skrinchik.desktop
+install -Dm644 assets/icon/skrinchik.svg ~/.local/share/icons/hicolor/scalable/apps/skrinchik.svg
 ```
 
-Run the tests:
-
-```bash
-cargo test
-```
+`~/.local/bin` has to be on the `PATH`.
 
 ## Text extraction
 
 The scan button under the picture reads its text. The engine is part of the program; what it
 needs in addition is a model for every language it should read. Open **Recognition Languages**
-from the app menu (or from the result dialog) to download, tick or delete models. The first
-time you extract text with no model on the computer, that window opens by itself.
+from the program menu (or from the result dialog) to download, tick or delete models. The
+first time you extract text with no model on the computer, that window opens by itself.
 
 - Models come from the [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast)
   collection of the Tesseract project, between 0.4 and 12 MB each. A download is checked
@@ -69,21 +109,6 @@ time you extract text with no model on the computer, that window opens by itself
   somewhere else.
 - The ticked languages are remembered between runs. Tick only the languages a picture is
   written in: every extra one makes reading slower and a little less exact.
-
-## Platform support
-
-The app is built with [egui](https://github.com/emilk/egui) / eframe and is meant to run on
-Linux, Windows and macOS.
-
-- **Linux:** developed and tested here. Screenshots go through the desktop
-  portal, falling back to `gnome-screenshot`, `spectacle`, `grim` or `scrot` if one is installed.
-- **Windows:** built and tested automatically, including text recognition; the window itself
-  has not been tried by hand yet. Screen capture uses `xcap`. On Windows older than
-  Windows 10 version 1903 the recognition engine cannot open the models from a user folder
-  with letters outside the system's own code page in its name; point `SKRINCHIK_DATA_DIR`
-  at a folder with a plain path there.
-- **macOS:** the code paths exist (screen capture uses `xcap`), but the build has not been
-  tested yet.
 
 ## Keyboard shortcuts
 
@@ -100,17 +125,25 @@ Linux, Windows and macOS.
 | Zoom in / out / reset | Ctrl++ / Ctrl+− / Ctrl+0 |
 | Quit | Ctrl+Q |
 
-The full list is in the app menu under keyboard shortcuts.
+The full list is in the program: menu → Keyboard Shortcuts.
 
-## Acknowledgements
+## Origin
 
 Skrinchik is inspired by [Gradia](https://github.com/AlexanderVanhee/Gradia) by Alexander
-Vanhee, a screenshot beautifier for the GNOME desktop written in Python and GTK, licensed
-under GPL-3.0. Skrinchik follows Gradia's feature set and window layout and reimplements them
-in Rust so the app can run on other platforms. It is not affiliated with or endorsed by the
-Gradia project.
+Vanhee, a screenshot beautifier for the GNOME desktop written in Python and GTK and released
+under GPL-3.0. Skrinchik follows Gradia's feature set and window layout and implements them
+anew in Rust, so that the program also runs outside GNOME. It uses none of Gradia's images,
+icons or fonts: the sample picture and the background presets are drawn in code.
 
-Bundled and third-party pieces:
+A large part of the code was written with AI coding assistants, under the author's direction
+and review. The application icon was drafted by an AI assistant as well.
+
+## Licence
+
+A licence for Skrinchik has not been chosen yet. Until one is added to this repository, the
+usual copyright rules apply.
+
+The program file contains open-source libraries and fonts under their own licences:
 
 - [Inter](https://github.com/rsms/inter) font, SIL Open Font License 1.1
   (see `assets/fonts/LICENSE.txt`).
@@ -121,3 +154,17 @@ Bundled and third-party pieces:
   program through the [`tesseract-rs`](https://github.com/cafercangundogdu/tesseract-rs) crate.
   The language models are not part of the program; they are downloaded on request from
   [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast) (Apache License 2.0).
+
+The software is provided "as is", without warranty of any kind.
+
+## Trademarks
+
+Gradia, GNOME, Tesseract, Windows, Linux, macOS and other names mentioned here or in the
+program belong to their owners. They are used only to say what the program works with or was
+inspired by. Skrinchik is not affiliated with, sponsored or endorsed by any of these
+companies or projects.
+
+## Support
+
+If the program is useful to you, you can support its development on
+[Ko-fi](https://ko-fi.com/alexeylovchikov).

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Skrinchik
+GenericName=Screenshot Beautifier
+Comment=Put a screenshot on a background, annotate it and export the result
+Exec=skrinchik %f
+Icon=skrinchik
+Terminal=false
+Categories=Graphics;2DGraphics;RasterGraphics;
+MimeType=image/png;image/jpeg;image/webp;image/bmp;
+StartupWMClass=skrinchik
+Keywords=screenshot;background;gradient;annotate;snippet;
