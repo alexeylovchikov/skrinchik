@@ -15,6 +15,11 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# Text recognition links Tesseract, which the build compiles from source with CMake and a C++
+# compiler (both are on GitHub's runners) and keeps outside `target`, in a per-user folder.
+# That folder is cached together with `target` in every job: the two belong together, and
+# without it each run would compile Tesseract again for several minutes.
+
 env:
   CARGO_TERM_COLOR: always
   # Nobody runs a debugger on these builds: without debug information they compile and link
@@ -33,6 +38,7 @@ jobs:
         with:
           shared-key: linux
           cache-on-failure: true
+          cache-directories: ~/.tesseract-rs
       # Only the test build: the program on its own is built by the Screenshots job, and
       # building both here compiles the whole crate twice.
       - name: Build
@@ -51,6 +57,7 @@ jobs:
         with:
           shared-key: windows
           cache-on-failure: true
+          cache-directories: ~/AppData/Roaming/tesseract-rs
       # The tests and the program itself: nothing else in this workflow builds the Windows program.
       - name: Build
         run: cargo build --locked --all-targets
@@ -70,6 +77,7 @@ jobs:
         with:
           shared-key: macos
           cache-on-failure: true
+          cache-directories: ~/Library/Application Support/tesseract-rs
       # The tests and the program itself: nothing else in this workflow builds the macOS program.
       - name: Build
         run: cargo build --locked --all-targets
@@ -91,6 +99,7 @@ jobs:
         with:
           shared-key: clippy
           cache-on-failure: true
+          cache-directories: ~/.tesseract-rs
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D clippy::correctness -D clippy::suspicious -W clippy::perf -A clippy::style -A clippy::complexity
 
@@ -111,13 +120,14 @@ jobs:
         with:
           shared-key: linux
           cache-on-failure: true
+          cache-directories: ~/.tesseract-rs
           save-if: false
       - name: Build
         run: cargo build --locked
       - name: Take the pictures
         run: |
           mkdir -p shots
-          for state in welcome solid gradient image snippet shortcuts crop context menu shapes; do
+          for state in welcome solid gradient image snippet shortcuts crop context menu shapes models; do
             SKRINCHIK_STATE=$state timeout 120 xvfb-run -a ./target/debug/skrinchik --screenshot "shots/$state.png" || echo "no picture for $state"
           done
           ls -l shots

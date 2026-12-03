@@ -2,6 +2,9 @@
 
 mod app;
 mod capture;
+mod catalog;
+mod models;
+mod ocr;
 mod render;
 mod sample;
 mod snippet;

@@ -1,0 +1,4 @@
+[env]
+# The bundled Tesseract build would otherwise download English and Turkish models into its
+# cache at build time. Skrinchik downloads models at run time, when the user asks for one.
+TESSERACT_RS_SKIP_TESSDATA = "1"

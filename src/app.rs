@@ -1,6 +1,6 @@
 use crate::render::*;
 use crate::widgets::*;
-use crate::{APP_NAME, capture, sample, snippet};
+use crate::{APP_NAME, capture, models, ocr, sample, snippet};
 use egui::{Align2, Color32, CornerRadius, Id, Key, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2, pos2, vec2};
 use egui_phosphor::regular as ic;
 use image::RgbaImage;
@@ -101,7 +101,37 @@ enum ColorTarget {
 enum Dialog {
     Shortcuts,
     About,
-    Ocr(String),
+    Ocr { view: OcrView, langs: String },
+}
+
+/// What the text extraction dialog shows.
+enum OcrView {
+    Running,
+    Text(String),
+    Nothing,
+    Failed(String),
+}
+
+/// The window that lists the language models.
+#[derive(Default)]
+struct ModelsWin {
+    open: bool,
+    query: String,
+    notice: Option<String>,
+    focus_search: bool,
+}
+
+struct Download {
+    code: &'static str,
+    progress: Arc<models::Progress>,
+    rx: mpsc::Receiver<Result<(), models::DownloadError>>,
+}
+
+/// Drives the app without a user for a check of the whole text extraction path.
+struct DemoOcr {
+    langs: Vec<&'static str>,
+    asked_for_models: bool,
+    started: bool,
 }
 
 struct CropState {
@@ -114,6 +144,7 @@ struct Shot {
     frames: u32,
     requested: bool,
     result: Arc<Mutex<Option<Arc<egui::ColorImage>>>>,
+    started: std::time::Instant,
 }
 
 struct SnippetState {
@@ -177,6 +208,17 @@ pub struct App {
     shot: Option<Shot>,
     frame_no: u64,
     demo_capture: bool,
+
+    /// Where the language models are kept, if the system has a place for them.
+    tessdata: Option<PathBuf>,
+    /// Models that are on disk, in catalogue order.
+    installed: Vec<&'static str>,
+    /// Languages to read, in the order they were ticked.
+    ocr_langs: Vec<&'static str>,
+    downloads: Vec<Download>,
+    models_win: ModelsWin,
+    ocr_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    demo_ocr: Option<DemoOcr>,
 }
 
 impl App {
@@ -267,7 +309,18 @@ impl App {
             shot: None,
             frame_no: 0,
             demo_capture: false,
+            tessdata: models::tessdata_dir(),
+            installed: Vec::new(),
+            ocr_langs: models::load_languages(),
+            downloads: Vec::new(),
+            models_win: ModelsWin::default(),
+            ocr_rx: None,
+            demo_ocr: None,
         };
+        if let Some(dir) = &app.tessdata {
+            models::sweep_partial(dir, std::time::Duration::from_secs(3600));
+        }
+        app.refresh_installed();
         if let Some(p) = open_path {
             app.open_path(&p);
         }
@@ -275,7 +328,7 @@ impl App {
             if app.base.is_none() {
                 app.set_image(sample::sample_image(), "Sample".into(), "Built-in".into(), None);
             }
-            app.shot = Some(Shot { path, frames: 0, requested: false, result: Arc::new(Mutex::new(None)) });
+            app.shot = Some(Shot { path, frames: 0, requested: false, result: Arc::new(Mutex::new(None)), started: std::time::Instant::now() });
             // Optional state to photograph, for checking other screens.
             if let Ok(state) = std::env::var("SKRINCHIK_STATE") {
                 app.apply_demo_state(&state);
@@ -296,6 +349,7 @@ impl App {
                 "image" => self.settings.mode = BgMode::Image,
                 "snippet" => self.snippet.open = true,
                 "shortcuts" => self.dialog = Some(Dialog::Shortcuts),
+                "models" => self.open_models(None),
                 "crop" => self.toggle_crop(),
                 "context" => {
                     self.apply_demo_state("shapes");
@@ -314,6 +368,13 @@ impl App {
                     self.shapes.push(Shape::Number { pos: [580.0, 60.0], radius: 22.0, color: Color32::BLACK, fill: SOFT_PALETTE[0], border: Color32::TRANSPARENT });
                     self.shapes.push(Shape::Pen { pts: vec![[120.0, 160.0], [160.0, 190.0], [200.0, 240.0], [230.0, 260.0]], color: Color32::BLACK, width: 14.0 });
                     self.dirty = true;
+                }
+                // "ocr" reads the picture with the remembered languages; "ocr:eng+rus" downloads
+                // those models first if they are missing. The second form needs the network.
+                "ocr" => self.demo_ocr = Some(DemoOcr { langs: Vec::new(), asked_for_models: false, started: false }),
+                t if t.starts_with("ocr:") => {
+                    let langs = t[4..].split('+').filter_map(|c| models::find(c).map(|m| m.code)).collect();
+                    self.demo_ocr = Some(DemoOcr { langs, asked_for_models: false, started: false });
                 }
                 t => {
                     if let Some(tool) = Tool::GRID.iter().find(|x| x.name().eq_ignore_ascii_case(t)) {
@@ -567,27 +628,189 @@ impl App {
         }
     }
 
-    fn extract_text(&mut self) {
-        let Some(img) = self.base.as_ref().map(|b| {
-            let mut i = (**b).clone();
-            if let Some([x, y, w, h]) = self.crop {
-                i = image::imageops::crop_imm(&i, x, y, w, h).to_image();
-            }
-            i
-        }) else {
+    // ------------------------------------------------------------ text extraction
+
+    fn refresh_installed(&mut self) {
+        self.installed = self.tessdata.as_deref().map(models::installed_in).unwrap_or_default();
+    }
+
+    /// The chosen languages that have a model on disk.
+    fn active_langs(&self) -> Vec<&'static str> {
+        self.ocr_langs.iter().copied().filter(|c| self.installed.contains(c)).collect()
+    }
+
+    fn save_langs(&mut self) {
+        if let Err(e) = models::save_languages(&self.ocr_langs) {
+            self.show_toast(format!("Couldn't remember the languages: {e}"));
+        }
+    }
+
+    fn open_models(&mut self, notice: Option<String>) {
+        self.refresh_installed();
+        self.pop = None;
+        self.models_win = ModelsWin { open: true, query: String::new(), notice, focus_search: true };
+    }
+
+    fn extract_text(&mut self, ctx: &egui::Context) {
+        let Some(base) = self.base.clone() else { return };
+        self.refresh_installed();
+        let Some(dir) = self.tessdata.clone() else {
+            self.dialog = Some(Dialog::Ocr { view: OcrView::Failed("This system gives the app no folder of its own to keep language models in, so text can't be extracted.".into()), langs: String::new() });
             return;
         };
-        let p = std::env::temp_dir().join(format!("{}-ocr-{}.png", APP_NAME.to_lowercase(), std::process::id()));
-        if img.save(&p).is_err() {
+        if self.installed.is_empty() {
+            self.open_models(Some("Text extraction reads a picture with a language model, and none is on this computer yet. Download the languages you need below.".into()));
             return;
         }
-        match std::process::Command::new("tesseract").arg(&p).arg("stdout").output() {
-            Ok(out) if out.status.success() => {
-                let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                self.dialog = Some(Dialog::Ocr(if t.is_empty() { "No text was found in this picture.".into() } else { t }));
-            }
-            _ => self.dialog = Some(Dialog::Ocr(String::new())),
+        let langs = self.active_langs();
+        if langs.is_empty() {
+            self.open_models(Some("No language is ticked. Tick the languages the text is written in.".into()));
+            return;
         }
+        let crop = self.crop;
+        let (tx, rx) = mpsc::channel();
+        self.ocr_rx = Some(rx);
+        let names = langs.iter().filter_map(|c| models::find(c)).map(|m| m.name).collect::<Vec<_>>().join(", ");
+        self.dialog = Some(Dialog::Ocr { view: OcrView::Running, langs: names });
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let result = match crop {
+                Some([x, y, w, h]) => ocr::recognize(&image::imageops::crop_imm(base.as_ref(), x, y, w, h).to_image(), &dir, &langs),
+                None => ocr::recognize(&base, &dir, &langs),
+            };
+            let _ = tx.send(result);
+            ctx2.request_repaint();
+        });
+    }
+
+    fn start_download(&mut self, code: &'static str, ctx: &egui::Context) {
+        let (Some(model), Some(dir)) = (models::find(code), self.tessdata.clone()) else { return };
+        if self.downloads.iter().any(|d| d.code == code) {
+            return;
+        }
+        let progress = Arc::new(models::Progress::default());
+        let (tx, rx) = mpsc::channel();
+        self.downloads.push(Download { code, progress: progress.clone(), rx });
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(models::download_model(model, &dir, &progress));
+            ctx2.request_repaint();
+        });
+    }
+
+    fn delete_model(&mut self, code: &'static str) {
+        let Some(dir) = self.tessdata.clone() else { return };
+        let name = models::find(code).map_or(code, |m| m.name);
+        match models::remove_model(&dir, code) {
+            Ok(()) => {
+                if self.ocr_langs.contains(&code) {
+                    self.ocr_langs.retain(|c| *c != code);
+                    self.save_langs();
+                }
+                self.show_toast(format!("{name} model deleted"));
+            }
+            Err(e) => self.models_win.notice = Some(format!("Couldn't delete the {name} model: {e}")),
+        }
+        self.refresh_installed();
+    }
+
+    /// Takes in what the background threads have finished: downloads and recognition.
+    fn poll_background(&mut self, ctx: &egui::Context) {
+        let mut finished = Vec::new();
+        self.downloads.retain(|d| match d.rx.try_recv() {
+            Ok(r) => {
+                finished.push((d.code, r));
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => true,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                finished.push((d.code, Err(models::DownloadError::Network("the download stopped".into()))));
+                false
+            }
+        });
+        for (code, result) in finished {
+            let name = models::find(code).map_or(code, |m| m.name);
+            match result {
+                Ok(()) => {
+                    // A language that was just downloaded is one the user wants to read.
+                    if !self.ocr_langs.contains(&code) {
+                        self.ocr_langs.push(code);
+                        self.save_langs();
+                    }
+                    self.refresh_installed();
+                    self.show_toast(format!("{name} model installed"));
+                }
+                Err(models::DownloadError::Cancelled) => {}
+                Err(e) => {
+                    let msg = format!("{name}: {}", e.message());
+                    if self.models_win.open {
+                        self.models_win.notice = Some(msg);
+                    } else {
+                        self.show_toast(msg);
+                    }
+                }
+            }
+        }
+        if let Some(rx) = &self.ocr_rx {
+            let result = match rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("Recognition stopped unexpectedly.".into())),
+            };
+            if let Some(result) = result {
+                self.ocr_rx = None;
+                // The answer belongs to the dialog that is waiting for it; if that was closed, it is dropped.
+                if let Some(Dialog::Ocr { view, .. }) = &mut self.dialog {
+                    if matches!(view, OcrView::Running) {
+                        *view = match result {
+                            Ok(t) if t.is_empty() => OcrView::Nothing,
+                            Ok(t) => OcrView::Text(t),
+                            Err(e) => OcrView::Failed(e),
+                        };
+                    }
+                }
+            }
+        }
+        self.demo_ocr_step(ctx);
+        if self.busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+
+    /// Whether a download or a recognition is running.
+    fn busy(&self) -> bool {
+        !self.downloads.is_empty() || self.ocr_rx.is_some() || self.demo_ocr.as_ref().is_some_and(|d| !d.started)
+    }
+
+    fn demo_ocr_step(&mut self, ctx: &egui::Context) {
+        let Some(demo) = &self.demo_ocr else { return };
+        if demo.started || self.frame_no < 5 {
+            return;
+        }
+        if !self.downloads.is_empty() {
+            return;
+        }
+        let missing: Vec<&'static str> = demo.langs.iter().copied().filter(|c| !self.installed.contains(c)).collect();
+        if !missing.is_empty() {
+            if demo.asked_for_models {
+                // a download failed: leave the window as it is, with the reason on it
+                self.demo_ocr = None;
+                return;
+            }
+            self.open_models(None);
+            for code in missing {
+                self.start_download(code, ctx);
+            }
+            if let Some(d) = &mut self.demo_ocr {
+                d.asked_for_models = true;
+            }
+            return;
+        }
+        self.models_win.open = false;
+        if let Some(d) = &mut self.demo_ocr {
+            d.started = true;
+        }
+        self.extract_text(ctx);
     }
 
     fn start_capture(&mut self, ctx: &egui::Context) {
@@ -739,14 +962,16 @@ impl App {
                                     self.crop_mode = None;
                                     self.dirty = true;
                                 } else if self.dialog.is_some() {
-                                    self.dialog = None;
+                                    self.close_dialog();
+                                } else if self.models_win.open {
+                                    self.models_win.open = false;
                                 } else if self.snippet.open {
                                     self.snippet.open = false;
                                 } else {
                                     self.selected = None;
                                 }
                             }
-                            Key::Delete | Key::Backspace => self.delete_selected(),
+                            Key::Delete | Key::Backspace if !self.models_win.open => self.delete_selected(),
                             Key::Enter if self.crop_mode.is_some() => self.apply_crop(),
                             _ => {
                                 let t = match key {
@@ -763,14 +988,18 @@ impl App {
                                     _ => None,
                                 };
                                 if let Some(t) = t {
-                                    if self.base.is_some() && !self.snippet.open && self.dialog.is_none() {
+                                    if self.base.is_some() && !self.snippet.open && self.dialog.is_none() && !self.models_win.open {
                                         self.set_tool(t);
                                     }
                                 }
                             }
                         }
                     } else if key == Key::Escape {
-                        self.finish_text();
+                        if self.models_win.open && self.editing_text.is_none() {
+                            self.models_win.open = false;
+                        } else {
+                            self.finish_text();
+                        }
                     }
                 }
                 egui::Event::Paste(_) if !typing && !pasted => {
@@ -908,6 +1137,7 @@ impl eframe::App for App {
         }
         self.handle_keys(&ctx);
         self.handle_drop(&ctx);
+        self.poll_background(&ctx);
         if self.demo_capture && self.frame_no == 5 {
             self.demo_capture = false;
             self.start_capture(&ctx);
@@ -933,8 +1163,9 @@ impl eframe::App for App {
         self.window_buttons(ui, full);
         self.popovers(ui);
         self.text_popover(ui);
-        self.dialogs(ui, full);
         self.snippet_ui(ui, full);
+        self.models_ui(ui, full);
+        self.dialogs(ui, full);
         self.toast_ui(ui, full);
         self.resize_edges(ui, full);
         self.screenshot_step(&ctx);
@@ -952,8 +1183,12 @@ fn clock_now() -> String {
 
 impl App {
     fn screenshot_step(&mut self, ctx: &egui::Context) {
+        let busy = self.busy();
         let Some(shot) = &mut self.shot else { return };
-        shot.frames += 1;
+        // A download or a recognition is given time to finish before the picture is taken.
+        if !(busy && shot.frames >= 100 && shot.started.elapsed() < std::time::Duration::from_secs(180)) {
+            shot.frames += 1;
+        }
         ctx.request_repaint();
         if shot.frames >= 120 && !shot.requested {
             shot.requested = true;
@@ -2107,7 +2342,8 @@ impl App {
             self.toggle_crop();
         }
         if btn(ui, pos2(gl.left() + 58.0, y), "t-ocr", ic::SCAN, true, "Extract text") {
-            self.extract_text();
+            let ctx = ui.ctx().clone();
+            self.extract_text(&ctx);
         }
         if n_left == 3 && btn(ui, pos2(gl.left() + 92.0, y), "t-erase", ic::ERASER, true, "Erase selected (Delete)") {
             self.delete_selected();
@@ -2162,16 +2398,17 @@ impl App {
                 match pop {
                     Pop::Menu => {
                         ui.set_width(220.0);
-                        let items: [(&str, &str, u8); 6] = [
+                        let items: [(&str, &str, u8); 7] = [
                             ("Open Image…", "Ctrl+O", 0),
                             ("Paste Image", "Ctrl+V", 1),
                             ("Take a Screenshot", "Ctrl+A", 2),
                             ("Code Snippet", "Ctrl+P", 3),
+                            ("Recognition Languages", "", 6),
                             ("Keyboard Shortcuts", "", 4),
                             ("About", "", 5),
                         ];
                         for (label, key, k) in items {
-                            if k == 4 {
+                            if k == 6 || k == 4 {
                                 ui.separator();
                             }
                             if menu_item(ui, label, key) {
@@ -2184,6 +2421,7 @@ impl App {
                                     2 => self.start_capture(&ctx),
                                     3 => self.snippet.open = true,
                                     4 => self.dialog = Some(Dialog::Shortcuts),
+                                    6 => self.open_models(None),
                                     _ => self.dialog = Some(Dialog::About),
                                 }
                             }
@@ -2522,10 +2760,17 @@ impl App {
                     env!("CARGO_PKG_VERSION")
                 ),
             ),
-            Dialog::Ocr(t) if t.is_empty() => ("Text Extraction", "Text extraction needs Tesseract OCR installed on this computer (the tesseract command). Install it and try again.".into()),
-            Dialog::Ocr(t) => ("Extracted Text", t.clone()),
+            Dialog::Ocr { view, .. } => match view {
+                OcrView::Running => ("Text Extraction", "Reading the text…".into()),
+                OcrView::Text(t) => ("Extracted Text", t.clone()),
+                OcrView::Nothing => ("Text Extraction", "No text was found in this picture. If it is written in a language that isn't ticked, tick that language and try again.".into()),
+                OcrView::Failed(e) => ("Text Extraction", e.clone()),
+            },
         };
-        let is_ocr_text = matches!(d, Dialog::Ocr(t) if !t.is_empty());
+        let ocr_langs: Option<String> = if let Dialog::Ocr { langs, .. } = d { Some(langs.clone()) } else { None };
+        let ocr_running = matches!(d, Dialog::Ocr { view: OcrView::Running, .. });
+        let is_ocr_text = matches!(d, Dialog::Ocr { view: OcrView::Text(_), .. });
+        let mut to_models = false;
         modal_shade(&ctx, "dialog-shade", full, 120);
         let mut close = false;
         let mut copy: Option<String> = None;
@@ -2555,16 +2800,32 @@ impl App {
                                 ui.end_row();
                             }
                         });
+                    } else if ocr_running {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(18.0).color(TEXT));
+                            ui.label(egui::RichText::new(&body).font(regular(14.0)).color(TEXT));
+                        });
                     } else {
                         egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             ui.label(egui::RichText::new(&body).font(regular(14.0)).color(TEXT));
                         });
                     }
-                    if is_ocr_text {
-                        ui.add_space(12.0);
-                        if ui.add(egui::Button::new(egui::RichText::new("Copy Text").font(bold(14.0))).fill(ACCENT).corner_radius(CornerRadius::same(16)).min_size(vec2(120.0, 34.0))).clicked() {
-                            copy = Some(body.clone());
+                    if let Some(langs) = &ocr_langs {
+                        if !langs.is_empty() {
+                            ui.add_space(10.0);
+                            ui.label(egui::RichText::new(format!("Read as: {langs}")).font(regular(12.5)).color(DIM));
                         }
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if is_ocr_text && ui.add(egui::Button::new(egui::RichText::new("Copy Text").font(bold(14.0))).fill(ACCENT).corner_radius(CornerRadius::same(16)).min_size(vec2(120.0, 34.0))).clicked() {
+                                copy = Some(body.clone());
+                            }
+                            if !ocr_running && ui.add(egui::Button::new(egui::RichText::new("Languages…").font(bold(14.0))).fill(BTN).corner_radius(CornerRadius::same(16)).min_size(vec2(120.0, 34.0))).clicked() {
+                                to_models = true;
+                            }
+                        });
                     }
                 });
         });
@@ -2574,8 +2835,193 @@ impl App {
             }
             self.show_toast("Text Copied");
         }
-        if close {
+        if to_models {
             self.dialog = None;
+            self.open_models(None);
+        } else if close {
+            self.close_dialog();
+        }
+    }
+
+    fn close_dialog(&mut self) {
+        // Nobody is waiting for the answer any more, so a recognition still running is let go.
+        if matches!(self.dialog, Some(Dialog::Ocr { view: OcrView::Running, .. })) {
+            self.ocr_rx = None;
+        }
+        self.dialog = None;
+    }
+
+    // ------------------------------------------------------------ language models window
+
+    fn models_ui(&mut self, ui: &mut Ui, full: Rect) {
+        if !self.models_win.open {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        modal_shade(&ctx, "models-shade", full, 130);
+        let w = (full.width() - 40.0).min(520.0);
+        let h = (full.height() - 40.0).min(600.0);
+        let rect = Rect::from_center_size(full.center(), vec2(w, h));
+        let mut close = false;
+        let mut download: Option<&'static str> = None;
+        let mut cancel: Option<&'static str> = None;
+        let mut delete: Option<&'static str> = None;
+        let mut toggle: Option<&'static str> = None;
+        let mut open_folder = false;
+        egui::Area::new(Id::new("models")).order(egui::Order::Foreground).fixed_pos(rect.min).show(&ctx, |ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+            let painter = ui.painter().clone();
+            painter.rect_filled(r, CornerRadius::same(14), Color32::from_rgb(0x24, 0x24, 0x28));
+            painter.rect_stroke(r, CornerRadius::same(14), Stroke::new(1.0, Color32::from_rgb(0x44, 0x44, 0x48)), StrokeKind::Inside);
+            painter.text(pos2(r.center().x, r.top() + 24.0), Align2::CENTER_CENTER, "Recognition Languages", bold(15.0), TEXT);
+            if round_icon_button(ui, Rect::from_center_size(pos2(r.right() - 28.0, r.top() + 24.0), vec2(26.0, 26.0)), Id::new("models-x"), ic::X, 13.0, false, Some(Color32::from_rgb(0x3a, 0x3a, 0x3e)), true).clicked() {
+                close = true;
+            }
+            let inner = Rect::from_min_max(pos2(r.left() + 18.0, r.top() + 48.0), pos2(r.right() - 18.0, r.bottom() - 14.0));
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
+            let ui = &mut ui;
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            ui.label(egui::RichText::new("Skrinchik reads text in a picture with a model for each language. Download the ones you need; the ticked ones are used by Extract text.").font(regular(13.0)).color(DIM));
+            if let Some(notice) = &self.models_win.notice {
+                egui::Frame::new().fill(Color32::from_rgb(0x4a, 0x3a, 0x1e)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(12, 9)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(egui::RichText::new(notice).font(regular(13.0)).color(Color32::from_rgb(0xff, 0xe2, 0xb0)));
+                });
+            }
+            let search = ui.add(
+                egui::TextEdit::singleline(&mut self.models_win.query)
+                    .id(Id::new("models-search"))
+                    .hint_text(egui::RichText::new(format!("{}  Search {} languages", ic::MAGNIFYING_GLASS, models::CATALOG.len())).color(DIM))
+                    .font(regular(14.0))
+                    .desired_width(f32::INFINITY)
+                    .margin(egui::Margin::symmetric(10, 8)),
+            );
+            if self.models_win.focus_search {
+                self.models_win.focus_search = false;
+                search.request_focus();
+            }
+
+            // The footer is laid out first so the list can take the rest.
+            let footer_h = 30.0;
+            let list_h = (ui.available_height() - footer_h - 8.0).max(60.0);
+            let mut list = models::search(&self.models_win.query);
+            // what is on this computer, or on its way, comes first
+            list.sort_by_key(|m| !(self.installed.contains(&m.code) || self.downloads.iter().any(|d| d.code == m.code)));
+            let no_folder = self.tessdata.is_none();
+            egui::ScrollArea::vertical().id_salt("models-list").max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                if list.is_empty() {
+                    ui.add_space(24.0);
+                    ui.vertical_centered(|ui| ui.label(egui::RichText::new("No language matches the search.").font(regular(14.0)).color(DIM)));
+                }
+                for (i, m) in list.iter().enumerate() {
+                    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
+                    if !ui.is_rect_visible(row) {
+                        continue;
+                    }
+                    let p = ui.painter().clone();
+                    if i > 0 {
+                        p.hline(row.x_range(), row.top(), Stroke::new(1.0, Color32::from_rgb(0x34, 0x34, 0x38)));
+                    }
+                    let installed = self.installed.contains(&m.code);
+                    let job = self.downloads.iter().find(|d| d.code == m.code);
+                    let ticked = installed && self.ocr_langs.contains(&m.code);
+                    let cy = row.center().y;
+
+                    // tick box: which installed languages to read
+                    let box_r = Rect::from_center_size(pos2(row.left() + 16.0, cy), vec2(20.0, 20.0));
+                    if installed {
+                        let resp = ui.interact(box_r.expand(6.0), Id::new(("model-use", m.code)), Sense::click());
+                        if ticked {
+                            p.rect_filled(box_r, CornerRadius::same(6), ACCENT);
+                            icon(ui, box_r.center(), ic::CHECK, 14.0, TEXT);
+                        } else {
+                            p.rect_stroke(box_r, CornerRadius::same(6), Stroke::new(1.5, if resp.hovered() { TEXT } else { DIM }), StrokeKind::Inside);
+                        }
+                        if resp.on_hover_text(if ticked { "Used when extracting text" } else { "Not used when extracting text" }).clicked() {
+                            toggle = Some(m.code);
+                        }
+                    }
+
+                    let text_x = row.left() + 40.0;
+                    p.text(pos2(text_x, cy - 9.0), Align2::LEFT_CENTER, m.name, regular(14.0), if installed || job.is_some() { TEXT } else { Color32::from_gray(0xd8) });
+                    let second = if m.native.is_empty() { m.code.to_string() } else { format!("{}  ·  {}", m.native, m.code) };
+                    p.text(pos2(text_x, cy + 10.0), Align2::LEFT_CENTER, second, regular(12.0), DIM);
+
+                    let btn_c = pos2(row.right() - 20.0, cy);
+                    let btn_r = Rect::from_center_size(btn_c, vec2(30.0, 30.0));
+                    if let Some(job) = job {
+                        let done = job.progress.done.load(std::sync::atomic::Ordering::Relaxed);
+                        let t = (done as f32 / m.size as f32).clamp(0.0, 1.0);
+                        let bar = Rect::from_min_size(pos2(row.right() - 46.0 - 110.0, cy - 2.0), vec2(110.0, 4.0));
+                        p.rect_filled(bar, CornerRadius::same(2), SWITCH_OFF);
+                        p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * t, bar.height())), CornerRadius::same(2), ACCENT);
+                        p.text(pos2(bar.left() - 10.0, cy), Align2::RIGHT_CENTER, format!("{:.0}%", t * 100.0), regular(12.5), DIM);
+                        if round_icon_button(ui, btn_r, Id::new(("model-cancel", m.code)), ic::X, 15.0, false, Some(BTN), true).on_hover_text("Cancel the download").clicked() {
+                            cancel = Some(m.code);
+                        }
+                    } else if installed {
+                        p.text(pos2(row.right() - 46.0, cy), Align2::RIGHT_CENTER, format!("{}  Installed  ·  {}", ic::CHECK_CIRCLE, models::human_size(m.size)), regular(12.5), Color32::from_rgb(0x8f, 0xf0, 0xa4));
+                        if round_icon_button(ui, btn_r, Id::new(("model-del", m.code)), ic::TRASH, 16.0, false, None, true).on_hover_text("Delete this model from the computer").clicked() {
+                            delete = Some(m.code);
+                        }
+                    } else {
+                        p.text(pos2(row.right() - 46.0, cy), Align2::RIGHT_CENTER, models::human_size(m.size), regular(12.5), DIM);
+                        if round_icon_button(ui, btn_r, Id::new(("model-get", m.code)), ic::DOWNLOAD_SIMPLE, 16.0, false, Some(BTN), !no_folder).on_hover_text(format!("Download ({})", models::human_size(m.size))).clicked() {
+                            download = Some(m.code);
+                        }
+                    }
+                }
+            });
+
+            let foot = Rect::from_min_max(pos2(inner.left(), inner.bottom() - footer_h), inner.max);
+            let where_to = match &self.tessdata {
+                Some(dir) => format!("Models come from the Tesseract project (tessdata_fast) and are kept in {}", dir.display()),
+                None => "This system gives the app no folder of its own, so models can't be downloaded.".to_string(),
+            };
+            let folder_w = if self.tessdata.is_some() { 104.0 } else { 0.0 };
+            let galley = ui.painter().layout(where_to, regular(11.5), DIM, foot.width() - folder_w - 10.0);
+            ui.painter().galley(pos2(foot.left(), foot.center().y - galley.size().y / 2.0), galley, DIM);
+            if self.tessdata.is_some() {
+                let br = Rect::from_min_max(pos2(foot.right() - folder_w, foot.top()), foot.max);
+                if pill_button(ui, br, Id::new("models-folder"), "Open Folder", None, BTN, BTN_HOVER, 15.0).clicked() {
+                    open_folder = true;
+                }
+            }
+        });
+        if let Some(code) = download {
+            self.models_win.notice = None;
+            self.start_download(code, &ctx);
+        }
+        if let Some(code) = cancel {
+            // The thread notices the flag at its next read; the row goes back at once.
+            if let Some(i) = self.downloads.iter().position(|d| d.code == code) {
+                self.downloads.remove(i).progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        if let Some(code) = delete {
+            self.models_win.notice = None;
+            self.delete_model(code);
+        }
+        if let Some(code) = toggle {
+            self.models_win.notice = None;
+            if self.ocr_langs.contains(&code) {
+                self.ocr_langs.retain(|c| *c != code);
+            } else {
+                self.ocr_langs.push(code);
+            }
+            self.save_langs();
+        }
+        if open_folder {
+            if let Some(dir) = self.tessdata.clone() {
+                let _ = std::fs::create_dir_all(&dir);
+                if !open_with_system(&dir) {
+                    self.show_toast(format!("Models folder: {}", dir.display()));
+                }
+            }
+        }
+        if close {
+            self.models_win.open = false;
         }
     }
 
