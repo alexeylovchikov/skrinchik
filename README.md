@@ -59,6 +59,28 @@ The name is the Russian diminutive of "screenshot".
   at a folder with a plain path there.
 - macOS — not supported for now: the code is there, but it is neither built nor tested.
 
+## Installing on Windows
+
+Download one of the two files of the latest version from the
+[releases page](https://github.com/alexeylovchikov/skrinchik/releases):
+
+- `skrinchik-<version>-windows-x64.msi` is the installer. It puts the program into
+  `C:\Program Files\Skrinchik` for all users (Windows asks for administrator rights) and adds
+  it to the Start menu. It has no pages to click through. A newer version replaces the
+  installed one; to remove the program use Settings → Apps. Silent install:
+  `msiexec /i skrinchik-<version>-windows-x64.msi /qn`.
+- `skrinchik-<version>-windows-x64.zip` is the program without installing: unpack it anywhere
+  and start `skrinchik.exe`. No administrator rights are needed.
+
+The files are not signed, so Windows SmartScreen may warn before the first start: choose
+*More info → Run anyway*. `SHA256SUMS.txt` on the same page holds the checksums of the files
+(`Get-FileHash <file>` in PowerShell prints the one to compare). Nothing else has to be
+installed. Language models for text recognition are not in the packages: the program
+downloads the ones you ask for (see [Text extraction](#text-extraction)).
+
+The packages are built and checked by a GitHub workflow; installing them has not been tried
+by hand yet.
+
 ## Build and run
 
 You need:
@@ -93,6 +115,33 @@ install -Dm644 assets/icon/skrinchik.svg ~/.local/share/icons/hicolor/scalable/a
 ```
 
 `~/.local/bin` has to be on the `PATH`.
+
+## Making a release
+
+A release is made by GitHub from a version tag
+([`.github/workflows/release.yml`](.github/workflows/release.yml)):
+
+1. Set the new `version` in `Cargo.toml` and run `cargo build`, which writes it into
+   `Cargo.lock` too.
+2. If the dependencies have changed, write the list of their licences again:
+   `python3 packaging/third-party-notices.py`.
+3. Commit, then tag the commit `v<version>` and push the tag:
+
+   ```bash
+   git tag v0.2.0
+   git push origin main v0.2.0
+   ```
+
+The workflow compiles `skrinchik.exe` on Windows, packs it into the installer and the zip
+(`packaging/build-windows.sh`, with [wixl](https://wiki.gnome.org/msitools) on Linux; the
+installer is described in `packaging/windows/skrinchik.wxs`) and publishes both with
+`SHA256SUMS.txt` as a GitHub release. It refuses a tag that does not match the version in
+`Cargo.toml`.
+
+To get the packages without publishing anything, start the workflow by hand: Actions →
+Release → Run workflow. The installer and the zip are then kept with that run as the
+artifact `windows`. With a `skrinchik.exe` built on Windows at hand,
+`sh packaging/build-windows.sh path/to/skrinchik.exe` packs it on Linux into `dist/`.
 
 ## Text extraction
 
@@ -152,11 +201,14 @@ Skrinchik is distributed in the hope that it will be useful, but WITHOUT ANY WAR
 without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 See the GNU General Public License for more details.
 
-The program file also contains open-source libraries and fonts under their own licences:
+The program file also contains open-source libraries and fonts under their own licences.
+The full list with the licence texts is in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md);
+the Windows packages carry it and `LICENSE` next to the program. The main ones:
 
 - [Inter](https://github.com/rsms/inter) font, SIL Open Font License 1.1
   (see `assets/fonts/LICENSE.txt`).
-- DejaVu Sans Mono font.
+- [DejaVu Sans Mono](https://dejavu-fonts.github.io) font, under the Bitstream Vera and Arev
+  font licences (see `assets/fonts/LICENSE-DejaVu.txt`).
 - [Phosphor Icons](https://phosphoricons.com/) through the `egui-phosphor` crate.
 - [Tesseract OCR](https://github.com/tesseract-ocr/tesseract) (Apache License 2.0) and
   [Leptonica](https://github.com/DanBloomberg/leptonica) (BSD 2-Clause), compiled into the
