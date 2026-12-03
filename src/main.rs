@@ -3,6 +3,7 @@
 mod app;
 mod capture;
 mod catalog;
+mod cover;
 mod models;
 mod ocr;
 mod picker;

@@ -54,7 +54,7 @@ The name is the Russian diminutive of "screenshot".
   `scrot` if one is installed.
 - Windows 10 / 11, 64-bit — the program is built and its tests, text recognition included,
   are run by CI, but the window itself has not been tried by hand yet. A screenshot opens the
-  program's own picker over the frozen screen: drag out an area, or choose the whole screen or
+  program's own picker over all the monitors, frozen: drag out an area, or choose one screen or
   a window, then press the round button (or Enter); Esc cancels. On Windows older than
   Windows 10 version 1903 the recognition engine cannot open the models from a user folder
   with letters outside the system's own code page in its name; point `SKRINCHIK_DATA_DIR`

@@ -4491,6 +4491,7 @@ dependencies = [
  "embed-resource",
  "image",
  "pollster 0.4.0",
+ "raw-window-handle",
  "rfd",
  "sha1",
  "tesseract-rs",

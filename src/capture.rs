@@ -8,7 +8,13 @@ pub struct Capture {
     /// Set on Windows, where the system has no picker of its own: the user chooses an area,
     /// the whole screen or a window of `image` in the program's own picker. These are the
     /// windows that can be chosen, topmost first.
-    pub windows: Option<Vec<WindowArea>>,
+    pub windows: Option<Vec<Area>>,
+    /// The monitors on `image` (on Windows all of them, put together as they stand on the
+    /// desktop), and which of them the program's window was on.
+    pub monitors: Vec<Area>,
+    pub home: usize,
+    /// Where the top-left corner of `image` is on the desktop, in physical pixels.
+    pub origin: (i32, i32),
     /// The mouse pointer as it was on the screen, if the system lets the program see it.
     pub pointer: Option<Pointer>,
 }
@@ -20,8 +26,8 @@ pub struct Pointer {
     pub y: i32,
 }
 
-/// A window on the captured screen, in pixels of the captured image.
-pub struct WindowArea {
+/// A window or a monitor on the captured screen, in pixels of the captured image.
+pub struct Area {
     pub x: i32,
     pub y: i32,
     pub w: i32,
@@ -29,14 +35,23 @@ pub struct WindowArea {
 }
 
 /// Capture the screen (or what the system picker returns). `near` is a point in physical
-/// screen pixels: on Windows the monitor with that point is captured. Runs on a worker thread.
+/// screen pixels: the monitor with that point is the one the picker starts on (on macOS the
+/// only one captured). Runs on a worker thread.
 pub fn capture_screen(near: Option<(i32, i32)>) -> Result<Capture, String> {
     // For automated checks: pretend to take a screenshot without any system dialog.
     if std::env::var_os("SKRINCHIK_FAKE_CAPTURE").is_some() {
         std::thread::sleep(std::time::Duration::from_millis(800));
-        return Ok(Capture { image: crate::sample::bg_preset(3), windows: None, pointer: None });
+        return Ok(Capture::plain(crate::sample::bg_preset(3)));
     }
     imp::capture(near)
+}
+
+impl Capture {
+    /// A picture with nothing more to choose from.
+    fn plain(image: RgbaImage) -> Self {
+        let monitors = vec![Area { x: 0, y: 0, w: image.width() as i32, h: image.height() as i32 }];
+        Capture { image, windows: None, monitors, home: 0, origin: (0, 0), pointer: None }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -108,7 +123,7 @@ mod imp {
             }
         };
         let image = image::open(&path).map(|i| i.to_rgba8()).map_err(|e| e.to_string())?;
-        Ok(Capture { image, windows: None, pointer: None })
+        Ok(Capture::plain(image))
     }
 }
 
@@ -118,23 +133,42 @@ mod imp {
 
     pub fn capture(near: Option<(i32, i32)>) -> Result<Capture, String> {
         let monitors = xcap::Monitor::all().map_err(|e| e.to_string())?;
-        let at = near.and_then(|(x, y)| xcap::Monitor::from_point(x, y).ok());
-        let primary = monitors.iter().find(|m| m.is_primary().unwrap_or(false)).or(monitors.first());
-        let mon = at.as_ref().or(primary).ok_or("no monitor found")?;
-        let img = mon.capture_image().map_err(|e| e.to_string())?;
-        let (w, h) = (img.width(), img.height());
-        let image = RgbaImage::from_raw(w, h, img.into_raw()).ok_or_else(|| "bad capture".to_string())?;
-        let windows = if cfg!(windows) { Some(windows_on(mon, w as i32, h as i32)) } else { None };
+        let at = near.and_then(|(x, y)| xcap::Monitor::from_point(x, y).ok()).and_then(|m| m.id().ok());
+        let primary = monitors.iter().position(|m| m.is_primary().unwrap_or(false)).unwrap_or(0);
+        let home = monitors.iter().position(|m| at.is_some() && m.id().ok() == at).unwrap_or(primary);
+        // Windows: every monitor, for the picker to choose from; macOS: the one the window is on
+        let wanted: Vec<usize> = if cfg!(windows) { (0..monitors.len()).collect() } else { vec![home] };
+        let mut shots = Vec::new();
+        for &i in &wanted {
+            let m = monitors.get(i).ok_or("no monitor found")?;
+            let img = m.capture_image().map_err(|e| e.to_string())?;
+            let (w, h) = (img.width(), img.height());
+            let img = RgbaImage::from_raw(w, h, img.into_raw()).ok_or_else(|| "bad capture".to_string())?;
+            shots.push((m.x().unwrap_or(0), m.y().unwrap_or(0), img));
+        }
+        let ox = shots.iter().map(|s| s.0).min().ok_or("no monitor found")?;
+        let oy = shots.iter().map(|s| s.1).min().unwrap_or(0);
+        let right = shots.iter().map(|s| s.0 + s.2.width() as i32).max().unwrap_or(0);
+        let bottom = shots.iter().map(|s| s.1 + s.2.height() as i32).max().unwrap_or(0);
+        let (w, h) = (right - ox, bottom - oy);
+        // what no monitor shows (monitors of different sizes) stays black
+        let mut image = RgbaImage::from_pixel(w as u32, h as u32, image::Rgba([0, 0, 0, 255]));
+        let mut areas = Vec::new();
+        for (x, y, img) in &shots {
+            image::imageops::replace(&mut image, img, (x - ox) as i64, (y - oy) as i64);
+            areas.push(Area { x: x - ox, y: y - oy, w: img.width() as i32, h: img.height() as i32 });
+        }
+        let home = wanted.iter().position(|&i| i == home).unwrap_or(0);
+        let windows = if cfg!(windows) { Some(windows_on(ox, oy, w, h)) } else { None };
         #[cfg(windows)]
-        let pointer = super::pointer::grab().map(|p| Pointer { x: p.x - mon.x().unwrap_or(0), y: p.y - mon.y().unwrap_or(0), image: p.image });
+        let pointer = super::pointer::grab().map(|p| Pointer { x: p.x - ox, y: p.y - oy, image: p.image });
         #[cfg(not(windows))]
         let pointer = None;
-        Ok(Capture { image, windows, pointer })
+        Ok(Capture { image, windows, monitors: areas, home, origin: (ox, oy), pointer })
     }
 
-    /// The visible windows on the monitor, topmost first, other than the program's own.
-    fn windows_on(mon: &xcap::Monitor, w: i32, h: i32) -> Vec<WindowArea> {
-        let (mx, my) = (mon.x().unwrap_or(0), mon.y().unwrap_or(0));
+    /// The visible windows on the captured desktop, topmost first, other than the program's own.
+    fn windows_on(mx: i32, my: i32, w: i32, h: i32) -> Vec<Area> {
         let own = std::process::id();
         let Ok(all) = xcap::Window::all() else { return Vec::new() };
         all.iter()
@@ -142,9 +176,9 @@ mod imp {
             .filter_map(|win| {
                 let (x, y) = (win.x().ok()? - mx, win.y().ok()? - my);
                 let (ww, wh) = (win.width().ok()? as i32, win.height().ok()? as i32);
-                // clipped to the monitor; windows off it are left out
+                // clipped to the captured desktop; windows off it are left out
                 let (l, t, r, b) = (x.max(0), y.max(0), (x + ww).min(w), (y + wh).min(h));
-                (r - l >= 8 && b - t >= 8).then_some(WindowArea { x: l, y: t, w: r - l, h: b - t })
+                (r - l >= 8 && b - t >= 8).then_some(Area { x: l, y: t, w: r - l, h: b - t })
             })
             .collect()
     }

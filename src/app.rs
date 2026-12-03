@@ -1,6 +1,6 @@
 use crate::render::*;
 use crate::widgets::*;
-use crate::{APP_NAME, capture, models, ocr, picker, sample, snippet};
+use crate::{APP_NAME, capture, cover, models, ocr, picker, sample, snippet};
 use egui::{Align2, Color32, CornerRadius, Id, Key, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2, pos2, vec2};
 use egui_phosphor::regular as ic;
 use image::RgbaImage;
@@ -203,6 +203,9 @@ pub struct App {
     capture_hidden: bool,
     /// Windows: the captured screen, while the user chooses what to take from it.
     picker: Option<picker::Picker>,
+    /// Where the window was before it was put over the whole desktop for the picker; `None`
+    /// with a picker shown means the window is full-screen on one monitor instead.
+    covered: Option<cover::Saved>,
     /// Whether the picker draws the mouse pointer into the screenshot; kept until the program closes.
     show_pointer: bool,
     snippet: SnippetState,
@@ -298,6 +301,7 @@ impl App {
             capture_rx: None,
             capture_hidden: false,
             picker: None,
+            covered: None,
             show_pointer: false,
             snippet: SnippetState {
                 open: false,
@@ -1102,17 +1106,21 @@ pub fn open_with_system(p: &std::path::Path) -> bool {
 impl eframe::App for App {
     /// Runs every frame, and also while the window is hidden during a screen capture,
     /// so the finished capture can bring the window back.
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let Some(rx) = &self.capture_rx else { return };
         match rx.try_recv() {
             Ok(r) => {
                 self.capture_rx = None;
                 // Windows: the window comes back full-screen, as the picker over the frozen screen
                 let r = match r {
-                    Ok(capture::Capture { image, windows: Some(windows), pointer }) => {
-                        self.picker = Some(picker::Picker::new(image, windows, pointer, self.show_pointer));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+                    Ok(cap) if cap.windows.is_some() => {
+                        let p = picker::Picker::new(cap, self.show_pointer);
+                        self.covered = cover::cover(frame, p.desktop());
+                        if self.covered.is_none() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+                        }
+                        self.picker = Some(p);
                         None
                     }
                     other => Some(other),
@@ -1159,11 +1167,19 @@ impl eframe::App for App {
             self.pop_just_closed = None;
         }
         if let Some(p) = &mut self.picker {
+            if let Some(saved) = &self.covered {
+                cover::keep(saved, p.desktop());
+            }
             if let Some(outcome) = p.ui(ui) {
                 self.show_pointer = p.show_pointer;
                 self.picker = None;
-                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                match self.covered.take() {
+                    Some(saved) => cover::restore(saved),
+                    None => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                    }
+                }
                 if let picker::Outcome::Take(img) = outcome {
                     let name = format!("Screenshot {}", clock_now());
                     self.set_image(img, name, "Screenshot".into(), None);
