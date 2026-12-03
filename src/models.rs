@@ -202,11 +202,37 @@ pub fn load_languages() -> Vec<&'static str> {
 }
 
 pub fn save_languages(langs: &[&str]) -> std::io::Result<()> {
+    write_setting(LANGUAGES_KEY, &langs.join("+"))
+}
+
+// ------------------------------------------------------------ other settings
+
+/// The value of one `key = value` line of the settings file, if there is one.
+pub fn read_setting(key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(settings_path()?).ok()?;
+    setting_in(&text, key)
+}
+
+pub fn setting_in(text: &str, key: &str) -> Option<String> {
+    text.lines().filter_map(|l| l.split_once('=')).filter(|(k, _)| k.trim() == key).last().map(|(_, v)| v.trim().to_string())
+}
+
+/// Sets one `key = value` line of the settings file, keeping the other lines as they are.
+pub fn write_setting(key: &str, value: &str) -> std::io::Result<()> {
     let path = settings_path().ok_or_else(|| std::io::Error::other("no settings directory"))?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, format_languages(langs))
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    std::fs::write(path, with_setting(&old, key, value))
+}
+
+pub fn with_setting(text: &str, key: &str, value: &str) -> String {
+    let mut out: String = text.lines().filter(|l| l.split_once('=').is_none_or(|(k, _)| k.trim() != key)).map(|l| format!("{l}
+")).collect();
+    out.push_str(&format!("{key} = {value}
+"));
+    out
 }
 
 // ------------------------------------------------------------ downloading
@@ -562,6 +588,20 @@ mod tests {
         assert_eq!(parse_languages(&format_languages(&["rus", "eng"])), ["rus", "eng"]);
         assert_eq!(format_languages(&["rus", "eng"]), "ocr_languages = rus+eng\n");
         assert!(parse_languages(&format_languages(&[])).is_empty());
+    }
+
+    #[test]
+    fn one_setting_changes_and_the_others_stay() {
+        let text = "ocr_languages = rus+eng
+hide_tray_icon = off
+";
+        let text = with_setting(text, "hide_tray_icon", "on");
+        assert_eq!(setting_in(&text, "hide_tray_icon").as_deref(), Some("on"));
+        assert_eq!(parse_languages(&text), ["rus", "eng"]);
+        let text = with_setting(&text, "start_at_login", "off");
+        assert_eq!(setting_in(&text, "start_at_login").as_deref(), Some("off"));
+        assert_eq!(setting_in(&text, "hide_tray_icon").as_deref(), Some("on"));
+        assert_eq!(setting_in(&text, "print_screen"), None);
         assert!(parse_languages("").is_empty());
         assert!(parse_languages("\u{0}\u{1}garbage\n===\nocr_languages").is_empty());
         assert_eq!(parse_languages("other = 1\nocr_languages = eng + xxx+../../etc+eng+ kaz \n"), ["eng", "kaz"]);
