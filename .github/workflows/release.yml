@@ -10,9 +10,6 @@ name: Release
 on:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
-    # TEMPORARY, to be removed before the merge: GitHub starts a workflow by hand only when
-    # it is on the default branch, so the first run comes from a push to this branch.
-    branches: [feat/windows-release]
   workflow_dispatch:
 
 permissions:
