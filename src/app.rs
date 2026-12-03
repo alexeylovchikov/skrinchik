@@ -1018,7 +1018,9 @@ impl App {
                         }
                     }
                 }
-                egui::Event::Paste(_) if !typing && !pasted => {
+                // Ctrl+V comes as one of these, not as a key: as a paste of text, or, when the
+                // clipboard holds only a picture, as a paste of that picture
+                egui::Event::Paste(_) | egui::Event::PasteImage(_) if !typing && !pasted => {
                     pasted = true;
                     self.paste();
                 }
