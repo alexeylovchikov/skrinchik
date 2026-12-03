@@ -2976,7 +2976,7 @@ impl App {
 
             let foot = Rect::from_min_max(pos2(inner.left(), inner.bottom() - footer_h), inner.max);
             let where_to = match &self.tessdata {
-                Some(dir) => format!("Models come from the Tesseract project (tessdata_fast) and are kept in {}", dir.display()),
+                Some(_) => "Models come from the Tesseract project (tessdata_fast collection).".to_string(),
                 None => "This system gives the app no folder of its own, so models can't be downloaded.".to_string(),
             };
             let folder_w = if self.tessdata.is_some() { 104.0 } else { 0.0 };
@@ -2984,7 +2984,8 @@ impl App {
             ui.painter().galley(pos2(foot.left(), foot.center().y - galley.size().y / 2.0), galley, DIM);
             if self.tessdata.is_some() {
                 let br = Rect::from_min_max(pos2(foot.right() - folder_w, foot.top()), foot.max);
-                if pill_button(ui, br, Id::new("models-folder"), "Open Folder", None, BTN, BTN_HOVER, 15.0).clicked() {
+                let tip = self.tessdata.as_ref().map(|d| format!("The models are kept in {}", d.display())).unwrap_or_default();
+                if pill_button(ui, br, Id::new("models-folder"), "Open Folder", None, BTN, BTN_HOVER, 15.0).on_hover_text(tip).clicked() {
                     open_folder = true;
                 }
             }
