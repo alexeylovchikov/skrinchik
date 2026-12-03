@@ -1,3 +1,5 @@
+<img src="assets/icon/skrinchik.svg" width="96" alt="Skrinchik icon">
+
 # Skrinchik
 
 A cross-platform desktop app that makes screenshots presentable: put a picture on a

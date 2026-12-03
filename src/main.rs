@@ -10,6 +10,10 @@ mod widgets;
 use std::sync::Arc;
 
 pub const APP_NAME: &str = "Skrinchik";
+/// Wayland app id and X11 window class: a desktop entry with this name gives the window its icon.
+pub const APP_ID: &str = "skrinchik";
+/// The window icon, rendered from `assets/icon/skrinchik.svg`.
+static ICON_PNG: &[u8] = include_bytes!("../assets/icon/skrinchik-256.png");
 
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -53,10 +57,14 @@ fn main() -> eframe::Result<()> {
     let size = if screenshot.is_some() { [930.0, 700.0] } else { [1060.0, 760.0] };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_NAME)
+        .with_app_id(APP_ID)
         .with_inner_size(size)
         .with_min_inner_size([720.0, 520.0])
         .with_decorations(false)
         .with_resizable(true);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON_PNG) {
+        viewport = viewport.with_icon(icon);
+    }
     // On Wayland the window can't be hidden, so it is made see-through during a capture.
     if app::is_wayland() {
         viewport = viewport.with_transparent(true);
@@ -117,6 +125,15 @@ mod tests {
         });
         assert!(img.width() > 100);
         img.save("shots/test-snippet.png").unwrap();
+    }
+
+    #[test]
+    fn window_icon_is_a_square_picture_with_clear_corners() {
+        let icon = eframe::icon_data::from_png_bytes(ICON_PNG).expect("the icon is a valid PNG");
+        assert_eq!((icon.width, icon.height), (256, 256));
+        let alpha = |x: u32, y: u32| icon.rgba[((y * icon.width + x) * 4 + 3) as usize];
+        assert_eq!(alpha(0, 0), 0, "the corner outside the rounded tile is transparent");
+        assert_eq!(alpha(128, 128), 255, "the middle of the tile is opaque");
     }
 
     #[test]
