@@ -201,9 +201,7 @@ Skrinchik is distributed in the hope that it will be useful, but WITHOUT ANY WAR
 without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 See the GNU General Public License for more details.
 
-The program file also contains open-source libraries and fonts under their own licences.
-The full list with the licence texts is in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md);
-the Windows packages carry it and `LICENSE` next to the program. The main ones:
+The program file also contains open-source libraries and fonts under their own licences:
 
 - [Inter](https://github.com/rsms/inter) font, SIL Open Font License 1.1
   (see `assets/fonts/LICENSE.txt`).
@@ -215,6 +213,9 @@ the Windows packages carry it and `LICENSE` next to the program. The main ones:
   program through the [`tesseract-rs`](https://github.com/cafercangundogdu/tesseract-rs) crate.
   The language models are not part of the program; they are downloaded on request from
   [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast) (Apache License 2.0).
+
+The full list with the licence texts is in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md);
+the Windows packages carry it and `LICENSE` next to the program.
 
 ## Trademarks
 
