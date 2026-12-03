@@ -1,0 +1,274 @@
+//! The Preferences window: where screenshots are saved and in what format, the screenshot
+//! key, and running in the background.
+
+use crate::background;
+use crate::models::{read_setting, write_setting};
+use crate::widgets::*;
+use egui::{Align2, Color32, CornerRadius, Id, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui_phosphor::regular as ic;
+use std::path::PathBuf;
+
+const SAVE_DIR: &str = "save_directory";
+const SAVE_FORMAT: &str = "save_format";
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Format {
+    Png,
+    Jpeg,
+    Webp,
+}
+
+impl Format {
+    pub const ALL: [Format; 3] = [Format::Png, Format::Jpeg, Format::Webp];
+
+    pub fn ext(self) -> &'static str {
+        match self {
+            Format::Png => "png",
+            Format::Jpeg => "jpg",
+            Format::Webp => "webp",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Format::Png => "PNG",
+            Format::Jpeg => "JPEG",
+            Format::Webp => "WebP",
+        }
+    }
+
+    fn from_key(s: &str) -> Option<Format> {
+        Format::ALL.into_iter().find(|f| f.ext() == s)
+    }
+}
+
+/// The user's preferences other than running in the background, which `background` keeps.
+pub struct Preferences {
+    /// Where the save dialog opens for a screenshot or a pasted picture.
+    pub save_dir: Option<PathBuf>,
+    pub format: Format,
+}
+
+impl Preferences {
+    pub fn load() -> Self {
+        let save_dir = read_setting(SAVE_DIR).filter(|s| !s.is_empty()).map(PathBuf::from);
+        let format = read_setting(SAVE_FORMAT).and_then(|s| Format::from_key(&s)).unwrap_or(Format::Png);
+        Preferences { save_dir, format }
+    }
+
+    fn save(&self) {
+        let _ = write_setting(SAVE_DIR, &self.save_dir.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default());
+        let _ = write_setting(SAVE_FORMAT, self.format.ext());
+    }
+}
+
+/// The window, and the shortcut instructions it can open (where the system needs them).
+#[derive(Default)]
+pub struct Window {
+    pub open: bool,
+    help: bool,
+}
+
+/// The command a keyboard shortcut runs to take a screenshot with this program.
+fn capture_command() -> String {
+    let exe = std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| crate::APP_ID.to_string());
+    let exe = if exe.contains(' ') { format!("\"{exe}\"") } else { exe };
+    format!("{exe} --capture")
+}
+
+/// Draws the window. Returns text to put on the clipboard, when the user asked to copy some.
+pub fn ui(win: &mut Window, ui: &mut Ui, full: Rect, prefs: &mut Preferences, bg: &mut Option<background::Prefs>) -> Option<String> {
+    if !win.open {
+        return None;
+    }
+    let ctx = ui.ctx().clone();
+    shade(&ctx, "prefs-shade", full);
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if win.help {
+            win.help = false;
+        } else {
+            win.open = false;
+        }
+    }
+    if win.help {
+        return help_ui(win, &ctx, full);
+    }
+
+    let mut close = false;
+    let mut changed = false;
+    let mut bg_new = *bg;
+    let w = (full.width() - 40.0).min(560.0);
+    egui::Area::new(Id::new("prefs")).order(egui::Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(&ctx, |ui| {
+        frame().show(ui, |ui| {
+            ui.set_width(w);
+            ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
+            close = header(ui, "Preferences");
+
+            section_title(ui, "Screenshots");
+            let rows = card_rows(ui, &[58.0]);
+            let r = rows[0];
+            let resp = ui.interact(r, Id::new("prefs-dir"), Sense::click());
+            hover_fill(ui, r, &resp);
+            two_lines(ui, r, "Save Folder", "Where the save dialog opens for a screenshot");
+            let name = prefs.save_dir.as_ref().and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()).or_else(|| Some(d.to_string_lossy().into_owned()))).unwrap_or_else(|| "Not set".into());
+            icon(ui, pos2(r.right() - 22.0, r.center().y), ic::CARET_RIGHT, 16.0, TEXT);
+            ui.painter().text(pos2(r.right() - 40.0, r.center().y), Align2::RIGHT_CENTER, &name, regular(14.0), DIM);
+            let resp = resp.on_hover_text(prefs.save_dir.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|| "The system's choice".into()));
+            if resp.clicked() {
+                let mut dlg = rfd::FileDialog::new();
+                if let Some(d) = &prefs.save_dir {
+                    dlg = dlg.set_directory(d);
+                }
+                if let Some(d) = dlg.pick_folder() {
+                    prefs.save_dir = Some(d);
+                    changed = true;
+                }
+            }
+
+            ui.add_space(8.0);
+            if cfg!(windows) {
+                if let Some(b) = &mut bg_new {
+                    let rows = card_rows(ui, &[58.0]);
+                    two_lines(ui, rows[0], "Use Print Screen Key", "Print Screen opens Skrinchik instead of the Snipping Tool");
+                    switch(ui, pos2(rows[0].right() - 14.0, rows[0].center().y), Id::new("prefs-prtsc"), &mut b.print_screen);
+                }
+            } else if cfg!(target_os = "linux") {
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
+                ui.painter().rect_filled(r, CornerRadius::same(12), if resp.hovered() { BTN_HOVER } else { CARD });
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, "Screenshot Shortcut", bold(14.5), TEXT);
+                if resp.clicked() {
+                    win.help = true;
+                }
+            }
+
+            ui.add_space(10.0);
+            section_title(ui, "Save Options");
+            let rows = card_rows(ui, &[58.0]);
+            let r = rows[0];
+            two_lines(ui, r, "Image Format", "Offered first when saving");
+            // PNG | JPEG | WebP, on the right
+            let (bw, bh) = (64.0, 30.0);
+            let left = r.right() - 12.0 - bw * 3.0;
+            let group = Rect::from_min_size(pos2(left, r.center().y - bh / 2.0), vec2(bw * 3.0, bh));
+            ui.painter().rect_filled(group, CornerRadius::same(8), CARD_SEP);
+            for (i, f) in Format::ALL.into_iter().enumerate() {
+                let b = Rect::from_min_size(pos2(left + i as f32 * bw, group.top()), vec2(bw, bh)).shrink(2.0);
+                let resp = ui.interact(b, Id::new(("prefs-format", i)), Sense::click());
+                let on = prefs.format == f;
+                let fill = if on {
+                    BTN_SEL
+                } else if resp.hovered() {
+                    BTN_HOVER
+                } else {
+                    Color32::TRANSPARENT
+                };
+                ui.painter().rect_filled(b, CornerRadius::same(6), fill);
+                ui.painter().text(b.center(), Align2::CENTER_CENTER, f.label(), semibold(13.0), TEXT);
+                if resp.clicked() && !on {
+                    prefs.format = f;
+                    changed = true;
+                }
+            }
+
+            if let Some(b) = &mut bg_new {
+                ui.add_space(10.0);
+                section_title(ui, "Background");
+                let rows = card_rows(ui, &[58.0, 58.0]);
+                two_lines(ui, rows[0], background::autostart_label(), "Keeps the program ready for a screenshot");
+                switch(ui, pos2(rows[0].right() - 14.0, rows[0].center().y), Id::new("prefs-autostart"), &mut b.autostart);
+                two_lines(ui, rows[1], "Hide Tray Icon", "The program keeps running in the background");
+                switch(ui, pos2(rows[1].right() - 14.0, rows[1].center().y), Id::new("prefs-tray"), &mut b.hide_tray);
+            }
+        });
+    });
+    if changed {
+        prefs.save();
+    }
+    if bg_new != *bg {
+        if let Some(b) = &bg_new {
+            background::apply(b);
+        }
+        *bg = bg_new;
+    }
+    if close {
+        win.open = false;
+    }
+    None
+}
+
+/// How to bind a key to a screenshot on Linux, where a program can't take a key for itself.
+fn help_ui(win: &mut Window, ctx: &egui::Context, full: Rect) -> Option<String> {
+    let mut copy = None;
+    let mut close = false;
+    let cmd = capture_command();
+    let w = (full.width() - 40.0).min(560.0);
+    egui::Area::new(Id::new("prefs-help")).order(egui::Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+        frame().show(ui, |ui| {
+            ui.set_width(w);
+            ui.spacing_mut().item_spacing = vec2(0.0, 6.0);
+            close = header(ui, "Shortcut Setup");
+            egui::ScrollArea::vertical().max_height((full.height() - 160.0).max(200.0)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let text = |ui: &mut Ui, s: &str| {
+                    ui.label(egui::RichText::new(s).font(regular(14.0)).color(TEXT));
+                };
+                text(ui, "To take a screenshot with Skrinchik from anywhere, give it a keyboard shortcut in the system settings:");
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("GNOME").font(bold(14.5)).color(TEXT));
+                text(ui, "1. Open Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts.");
+                text(ui, "2. Click + to add a shortcut.");
+                text(ui, "3. Name it, for example, Screenshot with Skrinchik.");
+                text(ui, "4. For the command, copy the one below.");
+                text(ui, "5. Set the shortcut, for example Ctrl+Print, which is free by default.");
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("KDE Plasma").font(bold(14.5)).color(TEXT));
+                text(ui, "System Settings → Keyboard → Shortcuts → Add New → Command or Script, with the command below.");
+                ui.add_space(12.0);
+                ui.label(egui::RichText::new("Command").font(bold(14.5)).color(TEXT));
+                ui.label(egui::RichText::new("Opens the screenshot picker; the picture opens in a window of its own").font(regular(12.5)).color(DIM));
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
+                ui.painter().rect_filled(r, CornerRadius::same(10), CARD);
+                let text_r = Rect::from_min_max(r.min + vec2(12.0, 0.0), pos2(r.right() - 46.0, r.bottom()));
+                ui.painter().with_clip_rect(text_r).text(pos2(text_r.left(), r.center().y), Align2::LEFT_CENTER, &cmd, egui::FontId::monospace(13.0), TEXT);
+                if round_icon_button(ui, Rect::from_center_size(pos2(r.right() - 22.0, r.center().y), vec2(30.0, 30.0)), Id::new("prefs-copy"), ic::COPY, 15.0, false, None, true).on_hover_text("Copy").clicked() {
+                    copy = Some(cmd.clone());
+                }
+            });
+        });
+    });
+    if close {
+        win.help = false;
+    }
+    copy
+}
+
+fn frame() -> egui::Frame {
+    egui::Frame::new().fill(SIDEBAR).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin::same(20)).stroke(Stroke::new(1.0, Color32::from_rgb(0x4a, 0x4a, 0x4e)))
+}
+
+/// The title in the middle and a close button at the right; true when the button is clicked.
+fn header(ui: &mut Ui, title: &str) -> bool {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, title, bold(16.0), TEXT);
+    let close = round_icon_button(ui, Rect::from_center_size(pos2(r.right() - 14.0, r.center().y), vec2(28.0, 28.0)), Id::new(("prefs-close", title)), ic::X, 14.0, false, Some(BTN), true).clicked();
+    ui.add_space(6.0);
+    close
+}
+
+fn two_lines(ui: &Ui, r: Rect, title: &str, sub: &str) {
+    ui.painter().text(pos2(r.left() + 14.0, r.center().y - 9.0), Align2::LEFT_CENTER, title, regular(14.5), TEXT);
+    ui.painter().text(pos2(r.left() + 14.0, r.center().y + 11.0), Align2::LEFT_CENTER, sub, regular(12.0), DIM);
+}
+
+fn hover_fill(ui: &Ui, r: Rect, resp: &egui::Response) {
+    if resp.hovered() {
+        ui.painter().rect_filled(r, CornerRadius::same(12), Color32::from_white_alpha(8));
+    }
+}
+
+fn shade(ctx: &egui::Context, id: &str, full: Rect) {
+    egui::Area::new(Id::new(id)).order(egui::Order::Middle).fixed_pos(full.min).show(ctx, |ui| {
+        let (r, _) = ui.allocate_exact_size(full.size(), Sense::click_and_drag());
+        ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(120));
+    });
+}

@@ -1,6 +1,6 @@
 use crate::render::*;
 use crate::widgets::*;
-use crate::{APP_NAME, capture, cover, models, ocr, picker, sample, snippet};
+use crate::{APP_NAME, background, capture, cover, models, ocr, picker, preferences, sample, snippet};
 use egui::{Align2, Color32, CornerRadius, Id, Key, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2, pos2, vec2};
 use egui_phosphor::regular as ic;
 use image::RgbaImage;
@@ -208,6 +208,12 @@ pub struct App {
     covered: Option<cover::Saved>,
     /// Whether the picker draws the mouse pointer into the screenshot; kept until the program closes.
     show_pointer: bool,
+    /// Started with `--capture` for one screenshot: closes if the user cancels it.
+    capture_only: bool,
+    /// Running in the background, as last read or set; `None` where it is not supported.
+    bg_prefs: Option<background::Prefs>,
+    prefs: preferences::Preferences,
+    prefs_win: preferences::Window,
     snippet: SnippetState,
     bg_presets: Vec<Arc<RgbaImage>>,
     bg_preset_tex: Vec<TextureHandle>,
@@ -229,7 +235,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, screenshot: Option<PathBuf>, open_path: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext, screenshot: Option<PathBuf>, open_path: Option<PathBuf>, capture_only: bool) -> Self {
         let mut tool_color = [PALETTE[0]; 10];
         tool_color[Tool::Pen as usize] = PALETTE[4];
         tool_color[Tool::Text as usize] = TEXT_PALETTE[4];
@@ -303,6 +309,10 @@ impl App {
             picker: None,
             covered: None,
             show_pointer: false,
+            capture_only,
+            bg_prefs: background::supported().then(background::Prefs::load),
+            prefs: preferences::Preferences::load(),
+            prefs_win: preferences::Window::default(),
             snippet: SnippetState {
                 open: false,
                 code: snippet::SAMPLE_CODE.to_string(),
@@ -333,6 +343,9 @@ impl App {
         app.refresh_installed();
         if let Some(p) = open_path {
             app.open_path(&p);
+        }
+        if capture_only {
+            app.start_capture(&cc.egui_ctx);
         }
         if let Some(path) = screenshot {
             if app.base.is_none() {
@@ -589,12 +602,17 @@ impl App {
 
     fn save_as(&mut self) {
         let Some(img) = self.render_full() else { return };
-        let mut dlg = rfd::FileDialog::new()
-            .set_file_name(format!("{} (Edit).png", if self.file_name.is_empty() { "Image" } else { &self.file_name }))
-            .add_filter("PNG image", &["png"])
-            .add_filter("JPEG image", &["jpg", "jpeg"])
-            .add_filter("WebP image", &["webp"]);
-        if let Some(d) = &self.file_dir {
+        // the chosen format first: the save dialog offers the first filter
+        let format = self.prefs.format;
+        let mut dlg = rfd::FileDialog::new().set_file_name(format!("{} (Edit).{}", if self.file_name.is_empty() { "Image" } else { &self.file_name }, format.ext()));
+        let filters = [(preferences::Format::Png, "PNG image", &["png"][..]), (preferences::Format::Jpeg, "JPEG image", &["jpg", "jpeg"][..]), (preferences::Format::Webp, "WebP image", &["webp"][..])];
+        for (f, name, exts) in filters.iter().filter(|f| f.0 == format).chain(filters.iter().filter(|f| f.0 != format)) {
+            let _ = f;
+            dlg = dlg.add_filter(*name, exts);
+        }
+        // a picture opened from a file is saved next to it; a screenshot or a pasted one in
+        // the folder chosen in Preferences
+        if let Some(d) = self.file_dir.as_ref().or(self.prefs.save_dir.as_ref()) {
             dlg = dlg.set_directory(d);
         }
         let Some(path) = dlg.save_file() else { return };
@@ -945,6 +963,7 @@ impl App {
                             Key::Y => self.do_redo(),
                             Key::A if !typing => self.start_capture(ctx),
                             Key::P => self.snippet.open = true,
+                            Key::Comma => self.prefs_win.open = true,
                             Key::M => self.share(),
                             Key::V if !typing && !pasted => {
                                 pasted = true;
@@ -1138,6 +1157,8 @@ impl eframe::App for App {
                         let name = format!("Screenshot {}", clock_now());
                         self.set_image(cap.image, name, "Screenshot".into(), None);
                     }
+                    // a window opened only for this screenshot has nothing else to show
+                    Some(Err(_)) if self.capture_only && self.base.is_none() => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                     Some(Err(e)) => self.show_toast(e),
                     None => {}
                 }
@@ -1182,10 +1203,16 @@ impl eframe::App for App {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                     }
                 }
-                if let picker::Outcome::Take(img) = outcome {
-                    let name = format!("Screenshot {}", clock_now());
-                    self.set_image(img, name, "Screenshot".into(), None);
+                match outcome {
+                    picker::Outcome::Take(img) => {
+                        let name = format!("Screenshot {}", clock_now());
+                        self.set_image(img, name, "Screenshot".into(), None);
+                    }
+                    // nothing was taken, and this window was opened only to take it
+                    picker::Outcome::Cancel if self.capture_only && self.base.is_none() => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    picker::Outcome::Cancel => {}
                 }
+                self.capture_only = false;
             }
             return;
         }
@@ -1220,6 +1247,12 @@ impl eframe::App for App {
         self.snippet_ui(ui, full);
         self.models_ui(ui, full);
         self.dialogs(ui, full);
+        if let Some(t) = preferences::ui(&mut self.prefs_win, ui, full, &mut self.prefs, &mut self.bg_prefs) {
+            if let Some(cb) = self.clipboard.as_mut() {
+                let _ = cb.set_text(t);
+            }
+            self.show_toast("Command Copied");
+        }
         self.toast_ui(ui, full);
         self.resize_edges(ui, full);
         self.screenshot_step(&ctx);
@@ -2452,12 +2485,13 @@ impl App {
                 match pop {
                     Pop::Menu => {
                         ui.set_width(220.0);
-                        let items: [(&str, &str, u8); 7] = [
+                        let items: [(&str, &str, u8); 8] = [
                             ("Open Image…", "Ctrl+O", 0),
                             ("Paste Image", "Ctrl+V", 1),
                             ("Take a Screenshot", "Ctrl+A", 2),
                             ("Code Snippet", "Ctrl+P", 3),
                             ("Recognition Languages", "", 6),
+                            ("Preferences", "Ctrl+,", 7),
                             ("Keyboard Shortcuts", "", 4),
                             ("About", "", 5),
                         ];
@@ -2476,6 +2510,7 @@ impl App {
                                     3 => self.snippet.open = true,
                                     4 => self.dialog = Some(Dialog::Shortcuts),
                                     6 => self.open_models(None),
+                                    7 => self.prefs_win.open = true,
                                     _ => self.dialog = Some(Dialog::About),
                                 }
                             }
@@ -2791,6 +2826,7 @@ impl App {
                     ("Copy picture", "Ctrl+C"),
                     ("Open in another app", "Ctrl+M"),
                     ("Code snippet", "Ctrl+P"),
+                    ("Preferences", "Ctrl+,"),
                     ("Undo / Redo", "Ctrl+Z / Ctrl+Shift+Z"),
                     ("Delete selected annotation", "Delete"),
                     ("Duplicate selected annotation", "Ctrl+D"),

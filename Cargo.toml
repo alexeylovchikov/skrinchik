@@ -23,11 +23,22 @@ ureq = { version = "3.5.2", default-features = false, features = ["rustls", "pla
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 xcap = "0.9.11"
 
-# Windows: the mouse pointer, drawn into a screenshot when the user asks for it, and the window
-# placed over all the monitors while the user chooses what to take.
+# Windows: the mouse pointer, drawn into a screenshot when the user asks for it, the window
+# placed over all the monitors while the user chooses what to take, and the background process
+# (tray icon, Print Screen key, start with Windows).
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.14", default-features = false, features = ["async-io", "screenshot"] }

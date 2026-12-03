@@ -1,12 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod background;
 mod capture;
 mod catalog;
 mod cover;
 mod models;
 mod ocr;
 mod picker;
+mod preferences;
 mod render;
 mod sample;
 mod snippet;
@@ -46,8 +48,17 @@ fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let mut screenshot: Option<std::path::PathBuf> = None;
     let mut open_path: Option<std::path::PathBuf> = None;
+    // started for one screenshot: the window stays hidden until the picker covers the screen
+    let mut capture = false;
     let mut i = 1;
     while i < args.len() {
+        if args[i] == "--background" {
+            background::run();
+            return Ok(());
+        }
+        if args[i] == "--capture" {
+            capture = true;
+        }
         if args[i] == "--screenshot" && i + 1 < args.len() {
             screenshot = Some(args[i + 1].clone().into());
             i += 2;
@@ -74,6 +85,12 @@ fn main() -> eframe::Result<()> {
     if app::is_wayland() {
         viewport = viewport.with_transparent(true);
     }
+    if capture {
+        viewport = viewport.with_visible(false);
+    }
+    if screenshot.is_none() && !capture {
+        background::on_window_start();
+    }
     if screenshot.is_some() {
         viewport = viewport.with_active(false);
         #[cfg(windows)]
@@ -97,7 +114,7 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             setup_fonts(&cc.egui_ctx);
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
-            Ok(Box::new(app::App::new(cc, screenshot, open_path)))
+            Ok(Box::new(app::App::new(cc, screenshot, open_path, capture)))
         }),
     )
 }
