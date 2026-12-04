@@ -77,8 +77,12 @@ The name is the Russian diminutive of "screenshot".
   be pulled past the picture, which makes the sheet larger. What is added is white, clear
   (see-through) or any colour: the choice is next to the Confirm button.
 - **Cut Out** — the scissors button under the tools (or the `X` key): drag a band across the
-  picture, or down it, and it is taken out and the rest joined, either with no trace or with
-  torn edges and a gap. Shapes drawn over the picture are pulled together with it.
+  picture, or down it, and it is taken out and the rest joined. Six buttons choose how the
+  two edges look: joined with no trace, straight with a gap, torn, cut in teeth, wavy or
+  frayed, the last four with a gap as well. Teeth and waves fit into each other across the
+  gap, the upper part throws a soft shadow into it, and the sheet shows through it: its
+  colour, or nothing when the sheet is clear. Shapes drawn over the picture are pulled
+  together with it.
 - **Zoom** — a picture opens at its real size, pixel for pixel, and is made smaller only
   when it does not fit into the window.
 - **Text extraction** — reads the text in a picture (or in its cropped part) with the built-in

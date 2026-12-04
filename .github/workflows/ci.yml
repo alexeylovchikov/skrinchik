@@ -167,7 +167,7 @@ jobs:
       - name: Take the pictures
         run: |
           mkdir -p shots
-          for state in welcome solid gradient image snippet shortcuts crop crop-wider crop-wider-done cut cut-torn cut-columns rotate context menu shapes text-box text-turned shapes-turned insert insert-crop insert-cropped models; do
+          for state in welcome solid gradient image snippet shortcuts crop crop-wider crop-wider-done cut cut-gap cut-torn cut-zigzag cut-wave cut-frayed cut-columns rotate context menu shapes text-box text-turned shapes-turned insert insert-crop insert-cropped models; do
             SKRINCHIK_STATE=$state timeout 120 xvfb-run -a ./target/debug/skrinchik --screenshot "shots/$state.png" || echo "no picture for $state"
           done
           ls -l shots

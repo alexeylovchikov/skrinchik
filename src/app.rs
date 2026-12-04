@@ -471,9 +471,15 @@ impl App {
                 }
                 "cut" => self.toggle_cut(),
                 "rotate" => self.rotate(true),
-                // a band across the picture taken out, with torn edges
-                "cut-torn" => {
-                    self.cut_edge = CutEdge::Torn;
+                // a band across the picture taken out, with its edges shaped one of the ways
+                "cut-gap" | "cut-torn" | "cut-zigzag" | "cut-wave" | "cut-frayed" => {
+                    self.cut_edge = match part.trim() {
+                        "cut-gap" => CutEdge::Gap,
+                        "cut-zigzag" => CutEdge::Zigzag,
+                        "cut-wave" => CutEdge::Wave,
+                        "cut-frayed" => CutEdge::Frayed,
+                        _ => CutEdge::Torn,
+                    };
                     self.disp_scale = 1.0;
                     self.apply_cut(250.0, 420.0);
                 }
@@ -3252,33 +3258,35 @@ impl App {
         }
         // leave, then the direction of the band and the look of its edges
         let cy = area.bottom() - 35.0;
-        let cx = area.center().x;
-        let back = Rect::from_center_size(pos2(cx - 120.0, cy), vec2(40.0, 40.0));
+        let left = area.center().x - 193.0;
+        let back = Rect::from_center_size(pos2(left + 20.0, cy), vec2(40.0, 40.0));
         if pill_button(ui, back, Id::new("cut-back"), "", Some(ic::X), PILL, BTN, 20.0).on_hover_text("Leave Cut Out (Esc)").clicked() {
             self.cut = None;
             return;
         }
-        let group = Rect::from_min_max(pos2(cx - 88.0, cy - 23.0), pos2(cx + 88.0, cy + 23.0));
+        let gl = left + 52.0;
+        let group = Rect::from_min_max(pos2(gl, cy - 23.0), pos2(gl + 334.0, cy + 23.0));
         ui.painter().rect_filled(group, CornerRadius::same(12), PILL);
         ui.painter().rect_stroke(group, CornerRadius::same(12), Stroke::new(1.0, Color32::from_rgb(0x30, 0x30, 0x34)), StrokeKind::Inside);
         let _ = ui.interact(group, Id::new("cut-group"), Sense::click());
-        ui.painter().vline(cx, (cy - 12.0)..=(cy + 12.0), Stroke::new(1.0, SEP));
+        ui.painter().vline(gl + 91.0, (cy - 12.0)..=(cy + 12.0), Stroke::new(1.0, SEP));
         let button = |ui: &mut Ui, x: f32, id: &str, glyph: &str, on: bool, tip: &str| {
             let r = Rect::from_center_size(pos2(x, cy), vec2(34.0, 34.0));
             round_icon_button(ui, r, Id::new(id), glyph, 18.0, on, None, true).on_hover_text(tip).clicked()
         };
-        if button(ui, cx - 64.0, "cut-rows", ic::ROWS, rows, "A band across the picture") {
+        if button(ui, gl + 27.0, "cut-rows", ic::ROWS, rows, "A band across the picture") {
             self.cut_rows = true;
         }
-        if button(ui, cx - 26.0, "cut-columns", ic::COLUMNS, !rows, "A band down the picture") {
+        if button(ui, gl + 65.0, "cut-columns", ic::COLUMNS, !rows, "A band down the picture") {
             self.cut_rows = false;
         }
-        let edge = self.cut_edge;
-        if button(ui, cx + 26.0, "cut-straight", ic::MINUS, edge == CutEdge::Straight, "Join the two parts with no trace") {
-            self.cut_edge = CutEdge::Straight;
-        }
-        if button(ui, cx + 64.0, "cut-torn", ic::WAVE_SAWTOOTH, edge == CutEdge::Torn, "Leave torn edges and a gap") {
-            self.cut_edge = CutEdge::Torn;
+        // each look is drawn as the two edges it leaves
+        for (i, edge) in CutEdge::ALL.into_iter().enumerate() {
+            let x = gl + 117.0 + 38.0 * i as f32;
+            if button(ui, x, cut_edge_name(edge).0, "", self.cut_edge == edge, cut_edge_name(edge).1) {
+                self.cut_edge = edge;
+            }
+            paint_cut_edge(ui.painter(), pos2(x, cy), edge);
         }
     }
 
@@ -4590,6 +4598,47 @@ fn sized_by_slider(s: &Shape, size: f32, px: f32) -> Option<f32> {
         Shape::Number { .. } => marker_radius(size, px),
         _ => outline_width(size, px),
     })
+}
+
+/// What a look of the edges of a cut is called: for the program and for the user.
+fn cut_edge_name(edge: CutEdge) -> (&'static str, &'static str) {
+    match edge {
+        CutEdge::Straight => ("cut-straight", "Join the two parts with no trace"),
+        CutEdge::Gap => ("cut-gap", "Leave straight edges and a gap"),
+        CutEdge::Torn => ("cut-torn", "Leave torn edges and a gap"),
+        CutEdge::Zigzag => ("cut-zigzag", "Leave edges cut in teeth and a gap"),
+        CutEdge::Wave => ("cut-wave", "Leave wavy edges and a gap"),
+        CutEdge::Frayed => ("cut-frayed", "Leave frayed edges and a gap"),
+    }
+}
+
+/// The picture of a look on its button: the two edges the cut leaves, drawn with the shape
+/// the cut itself gives them. One line when the parts are joined.
+fn paint_cut_edge(painter: &egui::Painter, c: Pos2, edge: CutEdge) {
+    let stroke = Stroke::new(1.5, TEXT);
+    // a torn edge is drawn deeper than the others, or so small it would read as straight
+    let (half, amp) = (9.0, if edge == CutEdge::Torn { 5 } else { 3 });
+    if edge == CutEdge::Straight {
+        painter.hline((c.x - half)..=(c.x + half), c.y, stroke);
+        return;
+    }
+    // a straight gap is as wide as the others are on average
+    let gap = match edge {
+        CutEdge::Gap => 3.5,
+        CutEdge::Torn => 1.0,
+        _ => 2.0,
+    };
+    for lower in [false, true] {
+        let pts: Vec<Pos2> = (0..=18)
+            .map(|i| {
+                // the wave is drawn shorter than it is cut, to show a crest and a trough
+                let col = if edge == CutEdge::Wave { i * 2 } else { i };
+                let d = edge.depth(col, 11, amp, lower);
+                pos2(c.x - half + i as f32, if lower { c.y + gap + d } else { c.y - gap - d })
+            })
+            .collect();
+        painter.add(egui::Shape::line(pts, stroke));
+    }
 }
 
 fn censor_block(size: f32, px: f32) -> f32 {

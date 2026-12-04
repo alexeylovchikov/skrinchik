@@ -1711,8 +1711,58 @@ pub fn render(shapes: &[Shape], frame: Frame, sheet: Color32, s: &Settings) -> (
 pub enum CutEdge {
     /// The two parts are joined with no trace.
     Straight,
-    /// Both edges are ragged like torn paper, with a narrow gap between them.
+    /// Both edges are straight, with a gap between them.
+    Gap,
+    /// Both edges are ragged like torn paper, with a gap between them.
     Torn,
+    /// Both edges are cut in even teeth that fit into each other across the gap.
+    Zigzag,
+    /// Both edges follow the same wave across the gap.
+    Wave,
+    /// Both edges are frayed into small uneven teeth.
+    Frayed,
+}
+
+impl CutEdge {
+    pub const ALL: [CutEdge; 6] = [CutEdge::Straight, CutEdge::Gap, CutEdge::Torn, CutEdge::Zigzag, CutEdge::Wave, CutEdge::Frayed];
+
+    /// For a sheet of this size: how many lines are left clear between the two parts, how
+    /// deep their edges are shaped, and how far the upper part throws its shadow.
+    fn measures(self, frame: Frame) -> (i32, i32, i32) {
+        let unit = ((frame[2].min(frame[3]) as f32 * 0.022).round() as i32).clamp(5, 24);
+        match self {
+            CutEdge::Straight => (0, 0, 0),
+            // the band of bare sheet is three times as wide as the edges are deep, the edges
+            // being eaten into by half their depth on average: wide enough for the two
+            // parts to read as pulled apart, not as a line drawn across
+            CutEdge::Gap => (unit * 3, 0, unit),
+            _ => (unit * 2, unit, unit),
+        }
+    }
+
+    /// How far, from 0 to `amp`, an edge is eaten into at the column `x` of the sheet: the
+    /// lower edge of the upper part, or with `lower` the upper edge of the lower part.
+    pub fn depth(self, x: i32, seed: i32, amp: i32, lower: bool) -> f32 {
+        let a = amp as f32;
+        // an even shape is the same curve on both edges: where one is eaten into most the
+        // other is not at all, so the gap is as wide everywhere
+        let fitted = |d: f32| if lower { a - d } else { d };
+        let seed = if lower { seed + 7919 } else { seed };
+        match self {
+            CutEdge::Straight | CutEdge::Gap => 0.0,
+            CutEdge::Torn => torn_depth(x, seed, amp),
+            CutEdge::Zigzag => {
+                // teeth as steep as they are deep
+                let t = (x as f32 / (a * 2.0)).rem_euclid(1.0);
+                fitted(a * (1.0 - (2.0 * t - 1.0).abs()))
+            }
+            CutEdge::Wave => {
+                let t = x as f32 / (a * 8.0);
+                fitted(a * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos()))
+            }
+            CutEdge::Frayed => frayed_depth(x, seed, amp),
+        }
+    }
 }
 
 /// A band taken out of the sheet from `from` to `to`: of lines when `rows` (a band across
@@ -1739,12 +1789,13 @@ pub fn cut_out(shapes: &[Shape], frame: Frame, cut: &Cut) -> Option<(Vec<Shape>,
     if n < 1 || len - n < 1 {
         return None;
     }
-    // how deep a torn edge is ragged, which is also the gap left between the two parts
-    let amp = match cut.edge {
-        CutEdge::Straight => 0,
-        CutEdge::Torn => ((frame[2].min(frame[3]) as f32 * 0.022).round() as i32).clamp(5, 24),
-    };
-    let gap = amp.min(n);
+    let (gap, amp, shadow) = cut.edge.measures(frame);
+    // a cut never makes the sheet longer. And a straight gap with nothing on one side of it
+    // would be a bare strip at the end of the sheet: there the band is simply cut off, while
+    // a shaped edge is left as the end of the sheet
+    let at_end = lo == start || hi == start + len;
+    let gap = if cut.edge == CutEdge::Gap && at_end { 0 } else { gap.min(n) };
+    let look = EdgeLook { edge: cut.edge, amp, shadow };
     let shift = (n - gap) as f32;
     let (lo_f, hi_f) = (lo as f32, hi as f32);
     let pull = |v: f32| {
@@ -1769,7 +1820,7 @@ pub fn cut_out(shapes: &[Shape], frame: Frame, cut: &Cut) -> Option<(Vec<Shape>,
             moved.translate(d);
             out.push(moved);
         } else if matches!(s, Shape::Image { .. }) {
-            out.extend(cut_picture(s, cut.rows, lo, hi, gap, amp));
+            out.extend(cut_picture(s, cut.rows, lo, hi, gap, look));
         } else if let Shape::Pen { pts, .. } | Shape::Highlight { pts, .. } = s {
             // a stroke loses what it had inside the band and falls into the pieces left
             let mut piece: Vec<P> = Vec::new();
@@ -1815,9 +1866,18 @@ pub fn cut_out(shapes: &[Shape], frame: Frame, cut: &Cut) -> Option<(Vec<Shape>,
     Some((out, new_frame))
 }
 
+/// How the edges left by a cut are shaped: which shape, how deep, and how far the shadow of
+/// the upper part falls.
+#[derive(Clone, Copy)]
+struct EdgeLook {
+    edge: CutEdge,
+    amp: i32,
+    shadow: i32,
+}
+
 /// A picture object the band from `lo` to `hi` reaches into, without that part: drawn as it
 /// lies on the sheet, cut, and made a picture again. Nothing when the band takes all of it.
-fn cut_picture(s: &Shape, rows: bool, lo: i32, hi: i32, gap: i32, amp: i32) -> Option<Shape> {
+fn cut_picture(s: &Shape, rows: bool, lo: i32, hi: i32, gap: i32, look: EdgeLook) -> Option<Shape> {
     let b = s.bounds();
     let (x0, y0) = (b[0].floor() as i32, b[1].floor() as i32);
     let (w, h) = ((b[2].ceil() as i32 - x0).clamp(1, MAX_SHEET), (b[3].ceil() as i32 - y0).clamp(1, MAX_SHEET));
@@ -1844,8 +1904,8 @@ fn cut_picture(s: &Shape, rows: bool, lo: i32, hi: i32, gap: i32, amp: i32) -> O
         let at = (upper + between) as usize * row;
         dd[at..at + lower as usize * row].copy_from_slice(&sd[to as usize * row..]);
     }
-    if amp > 0 {
-        tear(&mut out, (upper > 0).then_some(upper), (lower > 0).then_some(upper + between), amp, along, lo);
+    if look.amp > 0 || (look.shadow > 0 && between > 0) {
+        shape_edges(&mut out, (upper > 0).then_some(upper), (lower > 0).then_some(upper + between), look, along, lo);
     }
     if !rows {
         out = transposed(&out);
@@ -1900,11 +1960,24 @@ fn torn_depth(x: i32, seed: i32, amp: i32) -> f32 {
     (0.5 * swell(a * 4.0, seed) + 0.3 * swell(a * 1.2, seed + 1) + 0.2 * noise(x, seed + 2)) * a
 }
 
-/// Makes the edges left by a cut ragged: the lower edge of the part that ends at the line
+/// How far, from 0 to `amp`, a frayed edge is eaten into at the column `x` of the sheet:
+/// small teeth close to each other, no two of them alike.
+fn frayed_depth(x: i32, seed: i32, amp: i32) -> f32 {
+    let step = (amp as f32 * 0.45).max(2.5);
+    let t = x as f32 / step;
+    let i = t.floor() as i32;
+    // tips and notches by turns, each a little off its line
+    let knot = |i: i32| if i.rem_euclid(2) == 0 { 0.4 * noise(i, seed) } else { 0.55 + 0.45 * noise(i, seed) };
+    let (a, b) = (knot(i), knot(i + 1));
+    (a + (b - a) * (t - i as f32)) * amp as f32
+}
+
+/// Shapes the edges left by a cut: the lower edge of the part that ends at the line
 /// `upper_end`, and the upper edge of the part that begins at the line `lower_start`. The
 /// upper part throws a soft shadow on what shows through below it. `along` is the sheet's
-/// column of the picture's first one, so that pictures lying on each other tear alike.
-fn tear(pm: &mut sk::Pixmap, upper_end: Option<i32>, lower_start: Option<i32>, amp: i32, along: i32, seed: i32) {
+/// column of the picture's first one, so that pictures lying on each other are shaped alike.
+fn shape_edges(pm: &mut sk::Pixmap, upper_end: Option<i32>, lower_start: Option<i32>, look: EdgeLook, along: i32, seed: i32) {
+    let EdgeLook { edge: shape, amp, shadow } = look;
     let (w, h) = (pm.width() as i32, pm.height() as i32);
     let data = pm.data_mut();
     let fade = |data: &mut [u8], x: i32, y: i32, k: f32| {
@@ -1914,7 +1987,7 @@ fn tear(pm: &mut sk::Pixmap, upper_end: Option<i32>, lower_start: Option<i32>, a
         }
     };
     for x in 0..w {
-        let upper_edge = upper_end.map(|end| end as f32 - torn_depth(along + x, seed, amp));
+        let upper_edge = upper_end.map(|end| end as f32 - shape.depth(along + x, seed, amp, false));
         if let (Some(end), Some(edge)) = (upper_end, upper_edge) {
             for y in (end - amp - 1).max(0)..end {
                 let cover = (edge - y as f32).clamp(0.0, 1.0);
@@ -1924,7 +1997,7 @@ fn tear(pm: &mut sk::Pixmap, upper_end: Option<i32>, lower_start: Option<i32>, a
             }
         }
         if let Some(start) = lower_start {
-            let edge = start as f32 + torn_depth(along + x, seed + 7919, amp);
+            let edge = start as f32 + shape.depth(along + x, seed, amp, true);
             for y in start..(start + amp + 1).min(h) {
                 let cover = (y as f32 + 1.0 - edge).clamp(0.0, 1.0);
                 if cover < 1.0 {
@@ -1933,9 +2006,9 @@ fn tear(pm: &mut sk::Pixmap, upper_end: Option<i32>, lower_start: Option<i32>, a
             }
         }
         if let (Some(end), Some(edge)) = (upper_end, upper_edge) {
-            for y in (edge.floor() as i32).max(0)..(end + amp).min(h) {
+            for y in (edge.floor() as i32).max(0)..(end + shadow).min(h) {
                 let below = y as f32 + 0.5 - edge;
-                let dark = 0.35 * (1.0 - below / amp as f32);
+                let dark = 0.35 * (1.0 - below / shadow as f32);
                 if below <= 0.0 || dark <= 0.0 {
                     continue;
                 }
@@ -2291,21 +2364,120 @@ mod tests {
         let (shapes, frame) = opened(&img);
         let cut = Cut { rows: true, from: 100.0, to: 200.0, edge: CutEdge::Torn };
         let (shapes, frame) = cut_out(&shapes, frame, &cut).unwrap();
-        // the gap is 2.2% of the shorter side: 7 of the 100 lines are left as the gap
-        assert_eq!(frame, [0, 0, 400, 207]);
+        // the edges are 2.2% of the shorter side deep and the gap is twice that: 14 of the
+        // 100 lines are left as the gap
+        assert_eq!(frame, [0, 0, 400, 214]);
         let out = render(&shapes, frame, Color32::TRANSPARENT, &Settings::default()).0;
         let red = |x: u32, y: u32| out.get_pixel(x, y).0 == RED;
         // well away from the cut nothing changed
-        assert!((0..400).all(|x| red(x, 88) && red(x, 118)));
+        assert!((0..400).all(|x| red(x, 88) && red(x, 125)));
         // in the gap the sheet shows through in every column, and never the full red
         let mut depths = std::collections::BTreeSet::new();
         for x in 0..400 {
-            let clear: Vec<u32> = (90..116).filter(|y| !red(x, *y)).collect();
-            assert!(clear.len() >= 7, "column {x}: {clear:?}");
+            let clear: Vec<u32> = (90..123).filter(|y| !red(x, *y)).collect();
+            assert!(clear.len() >= 14, "column {x}: {clear:?}");
             depths.insert(clear[0]);
         }
         // the edge is not a straight line
         assert!(depths.len() >= 3, "{depths:?}");
+    }
+
+    /// For every column (or line, for a band down the sheet) across a red picture of 400 by
+    /// 300 cut from 100 to 200: the first place that is not the full red, and how many are not.
+    fn cleared(edge: CutEdge, rows: bool) -> (Frame, Vec<(u32, usize)>) {
+        let img = RgbaImage::from_pixel(400, 300, Rgba(RED));
+        let (shapes, frame) = opened(&img);
+        let (shapes, frame) = cut_out(&shapes, frame, &Cut { rows, from: 100.0, to: 200.0, edge }).unwrap();
+        let out = render(&shapes, frame, Color32::TRANSPARENT, &Settings::default()).0;
+        let across = if rows { 400 } else { 300 };
+        let gaps = (0..across)
+            .map(|i| {
+                let clear: Vec<u32> = (80..130).filter(|j| out.get_pixel(if rows { i } else { *j }, if rows { *j } else { i }).0 != RED).collect();
+                (clear.first().copied().unwrap_or(0), clear.len())
+            })
+            .collect();
+        (frame, gaps)
+    }
+
+    #[test]
+    fn a_straight_gap_is_as_wide_and_as_high_everywhere() {
+        let (frame, gaps) = cleared(CutEdge::Gap, true);
+        // three times 2.2% of the shorter side is left of the 100 lines
+        assert_eq!(frame, [0, 0, 400, 221]);
+        // the gap itself, and under it nothing but the full red again: the shadow lies in it
+        assert!(gaps.iter().all(|g| *g == (100, 21)), "{gaps:?}");
+    }
+
+    #[test]
+    fn teeth_and_waves_fit_into_each_other_across_the_gap() {
+        for edge in [CutEdge::Zigzag, CutEdge::Wave] {
+            let (frame, gaps) = cleared(edge, true);
+            assert_eq!(frame, [0, 0, 400, 214]);
+            let firsts: std::collections::BTreeSet<u32> = gaps.iter().map(|g| g.0).collect();
+            let counts: Vec<usize> = gaps.iter().map(|g| g.1).collect();
+            // the edge goes up and down by its whole depth
+            assert!(firsts.len() >= 6, "{edge:?}: {firsts:?}");
+            // and the other edge follows it: the gap is as wide in every column
+            let (least, most) = (*counts.iter().min().unwrap(), *counts.iter().max().unwrap());
+            // three times as wide as the edges are deep
+            assert!(least >= 20 && most - least <= 2, "{edge:?}: {least}..{most}");
+        }
+        // teeth come again after twice their depth, a wave after eight times
+        let (_, teeth) = cleared(CutEdge::Zigzag, true);
+        assert!((0..386).all(|x| teeth[x].0 == teeth[x + 14].0));
+        let (_, wave) = cleared(CutEdge::Wave, true);
+        assert!((0..344).all(|x| wave[x].0 == wave[x + 56].0));
+    }
+
+    #[test]
+    fn a_frayed_edge_is_uneven_and_finer_than_a_torn_one() {
+        // how far the edge goes up or down over three columns, summed along it
+        let rough = |gaps: &[(u32, usize)]| gaps.windows(4).map(|w| w[3].0.abs_diff(w[0].0)).sum::<u32>();
+        let (frame, frayed) = cleared(CutEdge::Frayed, true);
+        assert_eq!(frame, [0, 0, 400, 214]);
+        let counts: std::collections::BTreeSet<usize> = frayed.iter().map(|g| g.1).collect();
+        // the two edges do not follow each other
+        assert!(counts.len() >= 4, "{counts:?}");
+        // the sheet shows in every column
+        assert!(frayed.iter().all(|g| g.1 >= 14));
+        // no tooth comes again as it was
+        assert!((0..386).any(|x| frayed[x].0 != frayed[x + 14].0));
+        // its teeth stand close and deep, where a torn edge has long swells
+        let (_, torn) = cleared(CutEdge::Torn, true);
+        assert!(rough(&frayed) > rough(&torn) * 2, "{} and {}", rough(&frayed), rough(&torn));
+    }
+
+    #[test]
+    fn the_edges_of_a_band_down_the_sheet_are_shaped_the_same_way() {
+        for edge in [CutEdge::Gap, CutEdge::Zigzag, CutEdge::Frayed] {
+            let (across, _) = cleared(edge, true);
+            let (down, gaps) = cleared(edge, false);
+            assert_eq!(down, [0, 0, 300 + across[3] - 200, 300], "{edge:?}");
+            assert!(gaps.iter().all(|g| g.1 >= 14), "{edge:?}");
+            let firsts: std::collections::BTreeSet<u32> = gaps.iter().map(|g| g.0).collect();
+            assert_eq!(firsts.len() == 1, edge == CutEdge::Gap, "{edge:?}: {firsts:?}");
+        }
+    }
+
+    #[test]
+    fn a_gap_never_makes_the_sheet_longer_and_a_straight_one_is_not_left_at_its_end() {
+        let img = RgbaImage::from_pixel(400, 300, Rgba(RED));
+        let (shapes, frame) = opened(&img);
+        for edge in CutEdge::ALL {
+            // a band narrower than the gap of its look
+            let (_, new) = cut_out(&shapes, frame, &Cut { rows: true, from: 100.0, to: 103.0, edge }).unwrap();
+            assert!(new[3] <= 300, "{edge:?}: {new:?}");
+            assert_eq!(new[3] == 297, edge == CutEdge::Straight, "{edge:?}");
+        }
+        // a band that reaches the end of the sheet: a straight gap would be a bare strip there
+        let at_end = |edge| cut_out(&shapes, frame, &Cut { rows: true, from: 200.0, to: 300.0, edge }).unwrap();
+        let (cut, new) = at_end(CutEdge::Gap);
+        assert_eq!(new, [0, 0, 400, 200]);
+        let out = render(&cut, new, Color32::TRANSPARENT, &Settings::default()).0;
+        assert!((0..400).all(|x| out.get_pixel(x, 199).0 == RED));
+        // while a shaped edge is left as the end of the sheet
+        assert_eq!(at_end(CutEdge::Zigzag).1, [0, 0, 400, 214]);
+        assert_eq!(at_end(CutEdge::Torn).1, [0, 0, 400, 214]);
     }
 
     #[test]
