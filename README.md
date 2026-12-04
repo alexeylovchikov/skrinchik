@@ -47,6 +47,10 @@ The name is the Russian diminutive of "screenshot".
   broken to fit the width, between words where they can be, and the letters keep their size.
   The box never gets lower than its lines. "Fit Box to Text" in the right-click menu lets the
   box follow the text again.
+- **Look of a text** — the colour, the background, the outline and the font under the tools
+  are those of the Text tool and of the text being written, which stays open while they are
+  set. With the Select tool they are shown for the selected text, show what that text has and
+  change that text alone, not what the Text tool writes next.
 - **Turning objects** — every object but a numbered marker can stand at any angle: a
   rectangle (a square turned by 45° is a diamond), an oval, a censor block, a picture, a
   text, a line, an arrow and a stroke. The round handle above the frame of the selected

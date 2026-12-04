@@ -245,6 +245,13 @@ pub struct App {
     pop: Option<(Pop, Pos2)>,
     pop_opened_frame: u64,
     pop_just_closed: Option<Pop>,
+    /// Where the popover was drawn in this frame, if one was.
+    pop_rect: Option<Rect>,
+    /// Where the options of the tool lie in the side panel: a press there, as in a popover
+    /// they open, leaves the text being written open, so that they act on it.
+    options_rect: Rect,
+    /// The opening of the colour picker whose first change was remembered for undo.
+    picker_undo: u64,
     crop_mode: Option<CropState>,
     obj_crop: Option<ObjCrop>,
     /// The Cut Out tool, while it is on.
@@ -368,6 +375,9 @@ impl App {
             pop: None,
             pop_opened_frame: 0,
             pop_just_closed: None,
+            pop_rect: None,
+            options_rect: Rect::NOTHING,
+            picker_undo: 0,
             crop_mode: None,
             toast: None,
             dialog: None,
@@ -2068,22 +2078,37 @@ impl App {
         resp.on_hover_text("Cut Out (X)");
         // options for the current tool
         let tool = self.tool;
-        let dimmed = matches!(tool, Tool::Select | Tool::Censor);
-        let palette: Vec<Color32> = match tool {
+        // a text that is selected or being written has the options of the Text tool, and they
+        // show what the text itself has
+        let target = self.text_target();
+        let own = target.and_then(|i| self.shapes.get(i));
+        let opts = if target.is_some() { Tool::Text } else { tool };
+        let dimmed = matches!(opts, Tool::Select | Tool::Censor);
+        let palette: Vec<Color32> = match opts {
             Tool::Text | Tool::Number => TEXT_PALETTE.to_vec(),
             Tool::Highlighter => HL_PALETTE.to_vec(),
             _ => PALETTE.to_vec(),
         };
         let (row, _) = ui.allocate_exact_size(vec2(w, 44.0), Sense::hover());
-        let cur = self.tool_color[tool as usize];
+        let cur = own.and_then(shape_color).unwrap_or(self.tool_color[opts as usize]);
+        let (own_fill, own_outline, own_font) = match own {
+            Some(Shape::Text { fill, outline, font, .. }) => (*fill, *outline, *font),
+            _ => (self.text_fill, self.text_outline, self.text_font),
+        };
         for (i, c) in palette.iter().enumerate() {
             let center = pos2(row.left() + 18.0 + i as f32 * 40.0, row.center().y);
             let shown = if tool == Tool::Highlighter { soft(*c) } else { *c };
             let sel = !dimmed && cur == *c;
             if color_dot(ui, center, 12.0, Id::new(("pal", i)), shown, sel, !dimmed).clicked() {
-                self.tool_color[tool as usize] = *c;
                 let c = *c;
-                self.apply_to_selected(|s| set_shape_color(s, c));
+                if tool != Tool::Select {
+                    self.tool_color[tool as usize] = c;
+                }
+                if target.is_some() {
+                    self.style_text(|s| set_shape_color(s, c));
+                } else {
+                    self.apply_to_selected(|s| set_shape_color(s, c));
+                }
             }
         }
         let more_c = pos2(row.left() + 18.0 + 6.0 * 40.0, row.center().y);
@@ -2101,7 +2126,8 @@ impl App {
             Some(Shape::Censor { block, .. }) if tool == Tool::Select => censor_size(*block, px),
             _ => self.tool_size[tool as usize],
         };
-        let sized = tool == Tool::Censor || block.is_some() || !dimmed;
+        // the slider stays with the tool in hand: it is not what sets the size of a text
+        let sized = tool != Tool::Select || block.is_some();
         // the frame the button is let go on still belongs to the pull
         if !ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
             self.size_pull = false;
@@ -2131,7 +2157,7 @@ impl App {
                 }
             }
         }
-        match tool {
+        match opts {
             Tool::Rect | Tool::Oval => {
                 ui.add_space(4.0);
                 let (r, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
@@ -2162,7 +2188,7 @@ impl App {
                 let r1 = Rect::from_min_size(r.min, vec2(52.0, 40.0));
                 let r2 = Rect::from_min_size(r.min + vec2(58.0, 0.0), vec2(52.0, 40.0));
                 let r3 = Rect::from_min_max(pos2(r.left() + 116.0, r.top()), r.max);
-                let (f, o) = (self.text_fill, self.text_outline);
+                let (f, o) = (own_fill, own_outline);
                 if self.fill_button(ui, r1, "tfill", "", ic::PAINT_BUCKET, f).on_hover_text("Background").clicked() {
                     self.toggle_pop(Pop::FillPick(FillTarget::TextFill), r1.left_bottom() + vec2(-6.0, 6.0));
                 }
@@ -2171,7 +2197,7 @@ impl App {
                 }
                 let fr = ui.interact(r3, Id::new("tfont"), Sense::click());
                 ui.painter().rect_filled(r3, CornerRadius::same(8), if fr.hovered() { BTN_HOVER } else { BTN });
-                ui.painter().text(pos2(r3.left() + 10.0, r3.center().y), Align2::LEFT_CENTER, self.text_font.label(), regular(15.0), TEXT);
+                ui.painter().text(pos2(r3.left() + 10.0, r3.center().y), Align2::LEFT_CENTER, own_font.label(), regular(15.0), TEXT);
                 icon(ui, pos2(r3.right() - 18.0, r3.center().y), ic::CARET_DOWN, 15.0, TEXT);
                 if fr.clicked() {
                     self.toggle_pop(Pop::TextFont, r3.left_bottom() + vec2(0.0, 4.0));
@@ -2181,6 +2207,7 @@ impl App {
             _ => {}
         }
         let (sep, _) = ui.allocate_exact_size(vec2(w, 14.0), Sense::hover());
+        self.options_rect = Rect::from_min_max(row.min, sep.right_top());
         ui.painter().hline(sep.x_range(), sep.center().y, Stroke::new(1.0, SEP));
     }
 
@@ -2217,6 +2244,27 @@ impl App {
             _ => return None,
         };
         matches!(self.shapes.get(i), Some(Shape::Censor { .. })).then_some(i)
+    }
+
+    /// The text the options under the tools act on, if there is one: the text being written,
+    /// or the text selected with the Select tool.
+    fn text_target(&self) -> Option<usize> {
+        let i = self.editing_text.or(self.selected.filter(|_| self.tool == Tool::Select))?;
+        matches!(self.shapes.get(i), Some(Shape::Text { .. })).then_some(i)
+    }
+
+    /// Changes how the text the options act on looks. A selected text is remembered for undo
+    /// first; the text being written was when the writing began.
+    fn style_text(&mut self, change: impl FnOnce(&mut Shape)) {
+        let Some(i) = self.text_target() else { return };
+        if self.editing_text != Some(i) {
+            self.push_undo();
+        }
+        if let Some(s) = self.shapes.get_mut(i) {
+            // a turned text keeps the place where it starts
+            edit_text(s, change);
+            self.dirty = true;
+        }
     }
 
     fn apply_to_selected(&mut self, f: impl Fn(&mut Shape)) {
@@ -3412,9 +3460,19 @@ impl App {
     // ------------------------------------------------------------ popovers
 
     fn popovers(&mut self, ui: &mut Ui) {
+        self.pop_rect = None;
         let Some((pop, at)) = self.pop else { return };
+        // with Select the options of a text are there for the selected text only: they go
+        // when it is no longer selected, as after a step back
+        let of_text = matches!(pop, Pop::Custom(ColorTarget::Tool) | Pop::FillPick(FillTarget::TextFill | FillTarget::TextOutline) | Pop::TextFont);
+        if of_text && self.tool == Tool::Select && self.text_target().is_none() {
+            self.pop = None;
+            return;
+        }
         let ctx = ui.ctx().clone();
         let mut close = false;
+        // what the selected text or the text being written has, for the options that set it
+        let own = self.text_target().and_then(|i| self.shapes.get(i)).cloned();
         let area = egui::Area::new(Id::new("popover")).order(egui::Order::Foreground).fixed_pos(at).constrain(true);
         let resp = area.show(&ctx, |ui| {
             let frame = egui::Frame::new()
@@ -3481,8 +3539,14 @@ impl App {
                             FillTarget::Shape => self.shape_fill,
                             FillTarget::NumFill => self.num_fill,
                             FillTarget::NumBorder => self.num_border,
-                            FillTarget::TextFill => self.text_fill,
-                            FillTarget::TextOutline => self.text_outline,
+                            FillTarget::TextFill => match &own {
+                                Some(Shape::Text { fill, .. }) => *fill,
+                                _ => self.text_fill,
+                            },
+                            FillTarget::TextOutline => match &own {
+                                Some(Shape::Text { outline, .. }) => *outline,
+                                _ => self.text_outline,
+                            },
                         };
                         let (row, _) = ui.allocate_exact_size(vec2(palette.len() as f32 * 42.0, 40.0), Sense::hover());
                         for (i, c) in palette.iter().enumerate() {
@@ -3517,17 +3581,23 @@ impl App {
                                             }
                                         });
                                     }
+                                    // with Select only the selected text changes, not what
+                                    // the Text tool writes next
                                     FillTarget::TextFill => {
-                                        self.text_fill = c;
-                                        self.apply_to_selected(|s| {
+                                        if self.tool != Tool::Select {
+                                            self.text_fill = c;
+                                        }
+                                        self.style_text(|s| {
                                             if let Shape::Text { fill, .. } = s {
                                                 *fill = c;
                                             }
                                         });
                                     }
                                     FillTarget::TextOutline => {
-                                        self.text_outline = c;
-                                        self.apply_to_selected(|s| {
+                                        if self.tool != Tool::Select {
+                                            self.text_outline = c;
+                                        }
+                                        self.style_text(|s| {
                                             if let Shape::Text { outline, .. } = s {
                                                 *outline = c;
                                             }
@@ -3542,13 +3612,13 @@ impl App {
                         ui.set_width(150.0);
                         for f in FontChoice::ALL {
                             if menu_item(ui, f.label(), "") {
-                                self.text_font = f;
-                                self.apply_to_selected(|s| {
-                                    edit_text(s, |s| {
-                                        if let Shape::Text { font, .. } = s {
-                                            *font = f;
-                                        }
-                                    })
+                                if self.tool != Tool::Select {
+                                    self.text_font = f;
+                                }
+                                self.style_text(|s| {
+                                    if let Shape::Text { font, .. } = s {
+                                        *font = f;
+                                    }
                                 });
                                 close = true;
                             }
@@ -3686,7 +3756,7 @@ impl App {
                             // a clear sheet has no colour to start from
                             ColorTarget::Sheet if self.sheet.a() == 0 => Color32::WHITE,
                             ColorTarget::Sheet => self.sheet,
-                            ColorTarget::Tool => self.tool_color[self.tool as usize],
+                            ColorTarget::Tool => own.as_ref().and_then(shape_color).unwrap_or(self.tool_color[self.tool as usize]),
                             ColorTarget::Solid => self.settings.solid,
                             ColorTarget::GradA => self.settings.grad.a,
                             ColorTarget::GradB => self.settings.grad.b,
@@ -3696,8 +3766,24 @@ impl App {
                             match target {
                                 ColorTarget::Sheet => self.sheet = c,
                                 ColorTarget::Tool => {
-                                    self.tool_color[self.tool as usize] = c;
-                                    self.apply_to_selected(|s| set_shape_color(s, c));
+                                    if self.tool != Tool::Select {
+                                        self.tool_color[self.tool as usize] = c;
+                                    }
+                                    match self.text_target() {
+                                        // the colour follows the pointer through the picker:
+                                        // one opening of it is one step back
+                                        Some(i) if self.editing_text != Some(i) => {
+                                            if self.picker_undo != self.pop_opened_frame {
+                                                self.picker_undo = self.pop_opened_frame;
+                                                self.push_undo();
+                                            }
+                                            if let Some(s) = self.shapes.get_mut(i) {
+                                                set_shape_color(s, c);
+                                            }
+                                        }
+                                        Some(_) => self.style_text(|s| set_shape_color(s, c)),
+                                        None => self.apply_to_selected(|s| set_shape_color(s, c)),
+                                    }
                                 }
                                 ColorTarget::Solid => self.settings.solid = c,
                                 ColorTarget::GradA => self.settings.grad.a = c,
@@ -3709,6 +3795,7 @@ impl App {
                 }
             });
         });
+        self.pop_rect = Some(resp.response.rect);
         let clicked_outside = ctx.input(|i| i.pointer.any_pressed())
             && ctx.input(|i| i.pointer.interact_pos()).map(|p| !resp.response.rect.contains(p)).unwrap_or(false)
             && self.frame_no > self.pop_opened_frame;
@@ -3813,8 +3900,10 @@ impl App {
         // the frame of the text may reach past the picture, and it is still part of the text
         // and so is the handle that turns it, which stands out of the frame
         let frame = Rect::from_two_pos(self.to_screen([b[0], b[1]]), self.to_screen([b[2], b[3]])).expand(TURN_REACH + 12.0);
+        // nor does a press on the options of the text, or in a popover they open, end the writing
+        let options = |p: Pos2| self.options_rect.contains(p) || self.pop_rect.is_some_and(|r| r.contains(p));
         let outside = ctx.input(|i| i.pointer.any_pressed())
-            && ctx.input(|i| i.pointer.interact_pos()).map(|p| !resp.response.rect.contains(p) && !self.img_rect.contains(p) && !frame.contains(p)).unwrap_or(false);
+            && ctx.input(|i| i.pointer.interact_pos()).map(|p| !resp.response.rect.contains(p) && !self.img_rect.contains(p) && !frame.contains(p) && !options(p)).unwrap_or(false);
         if done || outside {
             self.finish_text();
         }
