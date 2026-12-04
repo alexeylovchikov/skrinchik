@@ -39,12 +39,39 @@ The name is the Russian diminutive of "screenshot".
   ratios (1:1, 16:9, 4:3, 3:2, 21:9 and more).
 - **Annotations** — pen, highlighter, text, line, arrow, rectangle, oval, censor and numbered
   markers, with undo and redo.
-- **Pictures as objects** — a picture from a file (the picture button under the tools, or
-  the `I` key) or from the clipboard (Ctrl+Shift+V) is laid over the screenshot. It can be
-  moved, made wider or taller by the handles on its sides, resized by its corners (which keep
-  the proportions unless Shift is held) and cropped: a double-click opens its crop frame. A
-  crop only hides the rest of the picture, so the frame can be widened again later.
-- **Crop and zoom.**
+- **Censor strength** — with the censor tool the size slider sets how large the squares are.
+  It acts on the blocks drawn next and on the block just drawn, so the strength can be set
+  by eye; with the Select tool it acts on the selected block.
+- **Text in a box** — a text has a frame with handles, shown when it is selected and while it
+  is being written. A side makes the box wider or higher and a corner both; the lines are
+  broken to fit the width, between words where they can be, and the letters keep their size.
+  The box never gets lower than its lines. "Fit Box to Text" in the right-click menu lets the
+  box follow the text again.
+- **Turning objects** — every object but a numbered marker can stand at any angle: a
+  rectangle (a square turned by 45° is a diamond), an oval, a censor block, a picture, a
+  text, a line, an arrow and a stroke. The round handle above the frame of the selected
+  object turns it about its middle, in whole degrees, or in steps of 15° with Shift held; the
+  angle is shown while it turns. The frame and its handles turn with the object, which is
+  still moved, resized and cropped along its own sides. "Reset Rotation" in the right-click
+  menu sets a shape, a picture or a text upright again; a line or a stroke keeps no angle
+  and is simply turned back. For a text an exact angle can be typed in its edit window
+  (double-click the text). A picture is cropped standing upright and goes back to its angle
+  when the crop is confirmed.
+- **Pictures as objects** — every picture lies on the sheet as an object, the screenshot
+  itself included. A picture from a file (the picture button under the tools, or the `I`
+  key) or from the clipboard (Ctrl+V) is laid over what is open. A picture can be moved,
+  made wider or taller by its sides, resized by its corners (which keep the proportions
+  unless Shift is held) and cropped: a double-click opens its crop frame. A crop only hides
+  the rest of the picture, so the frame can be widened again later. The screenshot itself
+  moves only once it is selected, so that a stray drag does not shift it.
+- **Crop** — the frame is moved by its corners, by any of its sides or as a whole, and can
+  be pulled past the picture, which makes the sheet larger. What is added is white, clear
+  (see-through) or any colour: the choice is next to the Confirm button.
+- **Cut Out** — the scissors button under the tools (or the `X` key): drag a band across the
+  picture, or down it, and it is taken out and the rest joined, either with no trace or with
+  torn edges and a gap. Shapes drawn over the picture are pulled together with it.
+- **Zoom** — a picture opens at its real size, pixel for pixel, and is made smaller only
+  when it does not fit into the window.
 - **Text extraction** — reads the text in a picture (or in its cropped part) with the built-in
   Tesseract engine, in one language or several at once. Models for 123 languages are
   downloaded from inside the program, only the ones you ask for.
@@ -176,10 +203,11 @@ first time you extract text with no model on the computer, that window opens by 
 | Action | Shortcut |
 |---|---|
 | Open image | Ctrl+O |
-| Paste image | Ctrl+V |
+| Paste a picture: the first is opened, the next ones are laid over it | Ctrl+V |
+| Paste a picture in place of the open one | Ctrl+Shift+V |
 | Insert a picture as an object | I |
-| Paste a picture as an object | Ctrl+Shift+V |
-| Crop an inserted picture | double-click |
+| Crop a picture on the sheet | double-click |
+| Cut a band out | X |
 | Take a screenshot | Ctrl+A |
 | Code snippet | Ctrl+P |
 | Save | Ctrl+S |
