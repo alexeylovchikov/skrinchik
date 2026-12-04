@@ -114,6 +114,9 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             setup_fonts(&cc.egui_ctx);
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            // Ctrl with + and − zoom the picture; without this they would also scale the
+            // whole interface
+            cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
             Ok(Box::new(app::App::new(cc, screenshot, open_path, capture)))
         }),
     )
@@ -126,14 +129,16 @@ mod tests {
 
     #[test]
     fn renders_backgrounds_and_snippet() {
-        let base = Arc::new(sample::sample_image());
+        let base = sample::sample_image();
+        let frame = [0, 0, base.width() as i32, base.height() as i32];
+        let opened = [opened(&base)];
         std::fs::create_dir_all("shots").unwrap();
         for (i, mode) in [render::BgMode::Solid, render::BgMode::Gradient, render::BgMode::Image].into_iter().enumerate() {
             let mut s = render::Settings::default();
             s.mode = mode;
             s.aspect = 1;
             s.bg_image = Some(Arc::new(sample::bg_preset(i)));
-            let (img, layout) = render::render(&base, &[], None, &s);
+            let (img, layout) = render::render(&opened, frame, egui::Color32::WHITE, &s);
             assert!(layout.out_w > base.width() && layout.out_h > base.height());
             img.save(format!("shots/test-bg-{i}.png")).unwrap();
         }
@@ -149,6 +154,12 @@ mod tests {
         img.save("shots/test-snippet.png").unwrap();
     }
 
+    /// A picture as it lies on the sheet right after it is opened.
+    fn opened(img: &image::RgbaImage) -> render::Shape {
+        let (w, h) = (img.width() as f32, img.height() as f32);
+        render::Shape::Image { a: [0.0, 0.0], b: [w, h], pic: Arc::new(render::Picture::whole(img)), src: [0.0, 0.0, w, h], angle: 0.0 }
+    }
+
     #[test]
     fn window_icon_is_a_square_picture_with_clear_corners() {
         let icon = eframe::icon_data::from_png_bytes(ICON_PNG).expect("the icon is a valid PNG");
@@ -162,39 +173,54 @@ mod tests {
     fn renders_every_shape() {
         use egui::Color32;
         use render::{FontChoice, Shape};
-        let base = Arc::new(sample::sample_image());
+        let base = sample::sample_image();
+        let frame = [0, 0, base.width() as i32, base.height() as i32];
         let red = Color32::from_rgb(0xe0, 0x1b, 0x24);
         let pic = Arc::new(render::Picture::new(sample::bg_preset(1)));
         let shapes = vec![
+            opened(&base),
             Shape::Pen { pts: vec![[100.0, 100.0], [140.0, 130.0], [200.0, 150.0]], color: Color32::BLACK, width: 8.0 },
             Shape::Pen { pts: vec![[50.0, 50.0]], color: Color32::BLACK, width: 8.0 },
             Shape::Highlight { pts: vec![[100.0, 300.0], [400.0, 300.0]], color: Color32::from_rgba_unmultiplied(246, 211, 45, 102), width: 24.0 },
             Shape::Line { a: [100.0, 400.0], b: [300.0, 420.0], color: red, width: 5.0 },
             Shape::Arrow { a: [450.0, 450.0], b: [650.0, 300.0], color: red, width: 5.0 },
             Shape::Arrow { a: [10.0, 10.0], b: [10.0, 10.0], color: red, width: 5.0 },
-            Shape::Rect { a: [300.0, 80.0], b: [500.0, 200.0], color: red, width: 4.0, fill: Color32::TRANSPARENT },
-            Shape::Oval { a: [520.0, 480.0], b: [700.0, 600.0], color: red, width: 4.0, fill: Color32::from_rgb(0x99, 0xc1, 0xf1) },
-            Shape::Censor { a: [650.0, 100.0], b: [900.0, 350.0], block: 12.0 },
-            Shape::Censor { a: [1050.0, 600.0], b: [1300.0, 900.0], block: 9.0 },
-            Shape::Censor { a: [20.0, 20.0], b: [21.0, 21.0], block: 9.0 },
-            Shape::Censor { a: [-50.0, -50.0], b: [-10.0, -10.0], block: 9.0 },
-            Shape::Text { pos: [120.0, 480.0], text: "Hello, world!\nSecond line".into(), color: Color32::BLACK, size: 30.0, fill: Color32::WHITE, outline: Color32::from_rgb(0xf6, 0x61, 0x51), font: FontChoice::SansBold },
-            Shape::Text { pos: [120.0, 560.0], text: String::new(), color: Color32::BLACK, size: 30.0, fill: Color32::WHITE, outline: Color32::TRANSPARENT, font: FontChoice::Sans },
-            Shape::Text { pos: [400.0, 560.0], text: "mono".into(), color: Color32::WHITE, size: 22.0, fill: Color32::TRANSPARENT, outline: Color32::TRANSPARENT, font: FontChoice::Mono },
+            Shape::Rect { a: [300.0, 80.0], b: [500.0, 200.0], color: red, width: 4.0, fill: Color32::TRANSPARENT, angle: 0.0 },
+            Shape::Oval { a: [520.0, 480.0], b: [700.0, 600.0], color: red, width: 4.0, fill: Color32::from_rgb(0x99, 0xc1, 0xf1), angle: 0.0 },
+            Shape::Censor { a: [650.0, 100.0], b: [900.0, 350.0], block: 12.0, angle: 0.0 },
+            Shape::Censor { a: [1050.0, 600.0], b: [1300.0, 900.0], block: 9.0, angle: 0.0 },
+            Shape::Censor { a: [20.0, 20.0], b: [21.0, 21.0], block: 9.0, angle: 0.0 },
+            Shape::Censor { a: [-50.0, -50.0], b: [-10.0, -10.0], block: 9.0, angle: 0.0 },
+            Shape::Text { pos: [120.0, 480.0], text: "Hello, world!\nSecond line".into(), color: Color32::BLACK, size: 30.0, fill: Color32::WHITE, outline: Color32::from_rgb(0xf6, 0x61, 0x51), font: FontChoice::SansBold, area: [0.0, 0.0], angle: 0.0 },
+            Shape::Text { pos: [120.0, 560.0], text: String::new(), color: Color32::BLACK, size: 30.0, fill: Color32::WHITE, outline: Color32::TRANSPARENT, font: FontChoice::Sans, area: [0.0, 0.0], angle: 0.0 },
+            Shape::Text { pos: [400.0, 560.0], text: "mono".into(), color: Color32::WHITE, size: 22.0, fill: Color32::TRANSPARENT, outline: Color32::TRANSPARENT, font: FontChoice::Mono, area: [0.0, 0.0], angle: 0.0 },
+            // turned shapes: a square on its corner, an oval, a censor block and a picture
+            Shape::Rect { a: [330.0, 470.0], b: [430.0, 570.0], color: red, width: 4.0, fill: Color32::from_rgb(0xf9, 0xf0, 0x6b), angle: 45.0 },
+            Shape::Oval { a: [720.0, 20.0], b: [900.0, 90.0], color: red, width: 4.0, fill: Color32::TRANSPARENT, angle: -20.0 },
+            Shape::Censor { a: [100.0, 330.0], b: [260.0, 430.0], block: 10.0, angle: 30.0 },
+            Shape::Image { a: [560.0, 330.0], b: [680.0, 405.0], pic: pic.clone(), src: [0.0, 0.0, pic.width() as f32, pic.height() as f32], angle: 25.0 },
+            // a turned text, with a fill and an outline
+            Shape::Text { pos: [60.0, 205.0], text: "Turned text\nПовёрнутый".into(), color: Color32::BLACK, size: 26.0, fill: Color32::WHITE, outline: Color32::from_rgb(0xf6, 0x61, 0x51), font: FontChoice::SansBold, area: [0.0, 0.0], angle: -30.0 },
+            // a text in a box: the lines are broken to its width, and the fill covers its height
+            Shape::Text { pos: [760.0, 420.0], text: "A longer note that does not fit on one line and so is broken. Перенос строк".into(), color: Color32::BLACK, size: 22.0, fill: Color32::WHITE, outline: Color32::TRANSPARENT, font: FontChoice::Sans, area: [220.0, 150.0], angle: 0.0 },
             Shape::Number { pos: [960.0, 520.0], radius: 18.0, color: Color32::BLACK, fill: Color32::from_rgb(0xf6, 0x61, 0x51), border: Color32::TRANSPARENT },
             Shape::Number { pos: [1010.0, 520.0], radius: 18.0, color: Color32::WHITE, fill: Color32::TRANSPARENT, border: Color32::WHITE },
             // a picture object: whole and shrunk, then a cropped part of it, enlarged
-            Shape::Image { a: [1000.0, 80.0], b: [1240.0, 230.0], pic: pic.clone(), src: [0.0, 0.0, pic.width() as f32, pic.height() as f32] },
-            Shape::Image { a: [1000.0, 260.0], b: [1300.0, 410.0], pic: pic.clone(), src: [200.0, 100.0, 300.0, 150.0] },
+            Shape::Image { a: [1000.0, 80.0], b: [1240.0, 230.0], pic: pic.clone(), src: [0.0, 0.0, pic.width() as f32, pic.height() as f32], angle: 0.0 },
+            Shape::Image { a: [1000.0, 260.0], b: [1300.0, 410.0], pic: pic.clone(), src: [200.0, 100.0, 300.0, 150.0], angle: 0.0 },
         ];
         let mut s = render::Settings::default();
         s.mode = render::BgMode::Solid;
-        let (img, _) = render::render(&base, &shapes, None, &s);
+        let (img, _) = render::render(&shapes, frame, Color32::WHITE, &s);
         img.save("shots/test-shapes.png").unwrap();
-        let (img, layout) = render::render(&base, &shapes, Some([300, 50, 600, 400]), &s);
+        let (img, layout) = render::render(&shapes, [300, 50, 600, 400], Color32::WHITE, &s);
         assert!(layout.out_w > 600);
         img.save("shots/test-shapes-crop.png").unwrap();
-        let (img, _) = render::render(&base, &shapes, Some([1099, 639, 1, 1]), &s);
+        let (img, _) = render::render(&shapes, [1099, 639, 1, 1], Color32::WHITE, &s);
         assert!(img.width() > 0);
+        // a frame that reaches past the picture on every side
+        let (img, layout) = render::render(&shapes, [-200, -100, 1500, 840], Color32::WHITE, &s);
+        assert!(layout.out_w > 1500);
+        img.save("shots/test-shapes-wider.png").unwrap();
     }
 }

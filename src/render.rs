@@ -8,6 +8,13 @@ use tiny_skia as sk;
 
 pub type P = [f32; 2];
 
+/// The part of the sheet that is shown and saved: left, top, width, height, in the sheet's
+/// pixels. It may reach past the picture that was opened, which makes the sheet larger.
+pub type Frame = [i32; 4];
+
+/// A sheet is never made longer than this on a side.
+pub const MAX_SHEET: i32 = 16384;
+
 // ---------------------------------------------------------------- fonts
 
 static INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
@@ -119,16 +126,21 @@ pub enum Shape {
     Highlight { pts: Vec<P>, color: Color32, width: f32 },
     Line { a: P, b: P, color: Color32, width: f32 },
     Arrow { a: P, b: P, color: Color32, width: f32 },
-    Rect { a: P, b: P, color: Color32, width: f32, fill: Color32 },
-    Oval { a: P, b: P, color: Color32, width: f32, fill: Color32 },
-    Censor { a: P, b: P, block: f32 },
-    Text { pos: P, text: String, color: Color32, size: f32, fill: Color32, outline: Color32, font: FontChoice },
+    /// A rectangle, an oval, a censor block and a picture lie between `a` and `b` and are
+    /// turned by `angle` degrees, clockwise, about the middle between the two.
+    Rect { a: P, b: P, color: Color32, width: f32, fill: Color32, angle: f32 },
+    Oval { a: P, b: P, color: Color32, width: f32, fill: Color32, angle: f32 },
+    Censor { a: P, b: P, block: f32, angle: f32 },
+    /// `area` is the box the text is laid out in: lines wider than `area[0]` are broken, and
+    /// the box is at least `area[1]` high. A zero leaves that side to the text itself.
+    /// `angle` turns the text about the middle of its frame, in degrees, clockwise.
+    Text { pos: P, text: String, color: Color32, size: f32, fill: Color32, outline: Color32, font: FontChoice, area: P, angle: f32 },
     Number { pos: P, radius: f32, color: Color32, fill: Color32, border: Color32 },
     /// A picture laid over the screenshot. `a` is the top left and `b` the bottom right corner
     /// of where it is drawn; `src` is the part of the picture shown there (left, top, right,
     /// bottom, in the picture's own pixels). Cropping changes only `src`, so the rest of the
     /// picture is never lost.
-    Image { a: P, b: P, pic: Arc<Picture>, src: [f32; 4] },
+    Image { a: P, b: P, pic: Arc<Picture>, src: [f32; 4], angle: f32 },
 }
 
 /// The pixels of a picture placed as an object, shared by every copy of the object (the undo
@@ -139,12 +151,15 @@ pub struct Picture {
     /// The picture at a half, a quarter, an eighth... of its size, made the first time it is
     /// drawn small, so that a strongly shrunk picture stays smooth and costs nothing to redraw.
     halves: OnceLock<Vec<sk::Pixmap>>,
+    /// Nothing shows through any pixel of it, so it can be copied over what lies under it.
+    opaque: bool,
 }
 
 impl Picture {
-    /// A longer side than this is scaled down when the picture is taken in.
-    pub const MAX_SIDE: u32 = 4096;
+    /// A longer side than this is scaled down when a picture is laid over the sheet.
+    pub const MAX_SIDE: u32 = 8192;
 
+    /// A picture to lay over the sheet: one with a very long side is scaled down.
     pub fn new(img: RgbaImage) -> Picture {
         let longer = img.width().max(img.height());
         let img = if longer > Self::MAX_SIDE {
@@ -154,7 +169,38 @@ impl Picture {
         } else {
             img
         };
-        Picture { full: to_pixmap(&img), halves: OnceLock::new() }
+        Self::whole(&img)
+    }
+
+    /// A picture taken in as it is, with every pixel of it: the screenshot itself.
+    pub fn whole(img: &RgbaImage) -> Picture {
+        Self::from_pixmap(to_pixmap(img))
+    }
+
+    pub fn from_pixmap(full: sk::Pixmap) -> Picture {
+        let opaque = full.data().chunks_exact(4).all(|p| p[3] == 255);
+        Picture { full, halves: OnceLock::new(), opaque }
+    }
+
+    /// Whether nothing shows through it anywhere.
+    pub fn opaque(&self) -> bool {
+        self.opaque
+    }
+
+    /// The same picture after a quarter turn.
+    pub fn turned(&self, clockwise: bool) -> Picture {
+        let (w, h) = (self.full.width() as usize, self.full.height() as usize);
+        let mut out = sk::Pixmap::new(h as u32, w as u32).unwrap();
+        let s = self.full.data();
+        let d = out.data_mut();
+        for y in 0..h {
+            for x in 0..w {
+                let (nx, ny) = if clockwise { (h - 1 - y, x) } else { (y, w - 1 - x) };
+                let (i, o) = ((y * w + x) * 4, (ny * h + nx) * 4);
+                d[o..o + 4].copy_from_slice(&s[i..i + 4]);
+            }
+        }
+        Picture { full: out, halves: OnceLock::new(), opaque: self.opaque }
     }
 
     pub fn width(&self) -> u32 {
@@ -223,6 +269,35 @@ fn halve(src: &sk::Pixmap) -> sk::Pixmap {
     out
 }
 
+/// The point `p` turned about `c` by `angle` degrees, clockwise as seen on the sheet.
+pub fn turned(p: P, c: P, angle: f32) -> P {
+    if angle == 0.0 {
+        return p;
+    }
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let (dx, dy) = (p[0] - c[0], p[1] - c[1]);
+    [c[0] + dx * cos - dy * sin, c[1] + dx * sin + dy * cos]
+}
+
+/// The middle of the rectangle `r` (left, top, right, bottom).
+pub fn middle(r: [f32; 4]) -> P {
+    [(r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0]
+}
+
+/// The corners of the rectangle `r` turned about its middle by `angle`: top left, top right,
+/// bottom left, bottom right, as they are numbered in `handle_points`.
+pub fn frame_corners(r: [f32; 4], angle: f32) -> [P; 4] {
+    let c = middle(r);
+    [[r[0], r[1]], [r[2], r[1]], [r[0], r[3]], [r[2], r[3]]].map(|p| turned(p, c, angle))
+}
+
+/// An angle brought into the range from -180 (not included) to 180 degrees.
+pub fn normal_angle(angle: f32) -> f32 {
+    let a = angle.rem_euclid(360.0);
+    // the sum takes the sign off a zero, which would be written "-0"
+    (if a > 180.0 { a - 360.0 } else { a }) + 0.0
+}
+
 /// The eight handles of an image object: the corners 0..4 (top left, top right, bottom left,
 /// bottom right), then the middles of the sides 4..8 (top, right, bottom, left).
 pub fn handle_points(r: [f32; 4]) -> [P; 8] {
@@ -270,10 +345,32 @@ pub fn resize_rect(r: [f32; 4], handle: u8, p: P, keep_ratio: bool, min: f32) ->
     o
 }
 
-/// The crop frame `r` of a picture `size` pixels large after its handle is dragged by `d`.
-/// The handles are those of `handle_points`; 8 moves the whole frame. The frame stays inside
-/// the picture and never gets smaller than `min`.
-pub fn drag_crop(r: [f32; 4], handle: u8, d: P, size: P, min: f32) -> [f32; 4] {
+/// Which handle of the frame `r` (left, top, right, bottom) the point `p` catches: a corner
+/// (0..4) when it is near one, otherwise a side (4..8) when it is within `reach` of its line.
+/// A side is caught anywhere along it, not only at its middle. The handles are numbered as in
+/// `handle_points`.
+pub fn frame_hit(r: [f32; 4], p: P, reach: f32) -> Option<u8> {
+    let corners = [[r[0], r[1]], [r[2], r[1]], [r[0], r[3]], [r[2], r[3]]];
+    let mut best: Option<(u8, f32)> = None;
+    for (k, c) in corners.iter().enumerate() {
+        let d = (c[0] - p[0]).hypot(c[1] - p[1]);
+        if d <= reach * 1.5 && best.is_none_or(|b| d < b.1) {
+            best = Some((k as u8, d));
+        }
+    }
+    if let Some((k, _)) = best {
+        return Some(k);
+    }
+    let along_x = p[0] >= r[0] - reach && p[0] <= r[2] + reach;
+    let along_y = p[1] >= r[1] - reach && p[1] <= r[3] + reach;
+    let sides = [(4u8, (p[1] - r[1]).abs(), along_x), (5, (p[0] - r[2]).abs(), along_y), (6, (p[1] - r[3]).abs(), along_x), (7, (p[0] - r[0]).abs(), along_y)];
+    sides.iter().filter(|s| s.2 && s.1 <= reach).min_by(|a, b| a.1.total_cmp(&b.1)).map(|s| s.0)
+}
+
+/// The crop frame `r` after its handle is dragged by `d`. The handles are those of
+/// `handle_points`; 8 moves the whole frame. The frame stays inside `within` (left, top,
+/// right, bottom) and never gets smaller than `min`.
+pub fn drag_crop(r: [f32; 4], handle: u8, d: P, within: [f32; 4], min: f32) -> [f32; 4] {
     let mut o = r;
     let (left, top, right, bottom) = match handle {
         0 => (true, true, false, false),
@@ -286,24 +383,24 @@ pub fn drag_crop(r: [f32; 4], handle: u8, d: P, size: P, min: f32) -> [f32; 4] {
         7 => (true, false, false, false),
         _ => {
             let (w, h) = (r[2] - r[0], r[3] - r[1]);
-            o[0] = (r[0] + d[0]).clamp(0.0, (size[0] - w).max(0.0));
-            o[1] = (r[1] + d[1]).clamp(0.0, (size[1] - h).max(0.0));
+            o[0] = (r[0] + d[0]).clamp(within[0], (within[2] - w).max(within[0]));
+            o[1] = (r[1] + d[1]).clamp(within[1], (within[3] - h).max(within[1]));
             o[2] = o[0] + w;
             o[3] = o[1] + h;
             return o;
         }
     };
     if left {
-        o[0] = (r[0] + d[0]).clamp(0.0, (r[2] - min).max(0.0));
+        o[0] = (r[0] + d[0]).clamp(within[0], (r[2] - min).max(within[0]));
     }
     if right {
-        o[2] = (r[2] + d[0]).clamp((r[0] + min).min(size[0]), size[0]);
+        o[2] = (r[2] + d[0]).clamp((r[0] + min).min(within[2]), within[2]);
     }
     if top {
-        o[1] = (r[1] + d[1]).clamp(0.0, (r[3] - min).max(0.0));
+        o[1] = (r[1] + d[1]).clamp(within[1], (r[3] - min).max(within[1]));
     }
     if bottom {
-        o[3] = (r[3] + d[1]).clamp((r[1] + min).min(size[1]), size[1]);
+        o[3] = (r[3] + d[1]).clamp((r[1] + min).min(within[3]), within[3]);
     }
     o
 }
@@ -319,7 +416,25 @@ pub fn crop_object(a: P, b: P, src: [f32; 4], new_src: [f32; 4]) -> (P, P) {
 }
 
 impl Shape {
+    /// The room the shape takes on the sheet (left, top, right, bottom): for a turned shape,
+    /// the upright room around its turned frame.
     pub fn bounds(&self) -> [f32; 4] {
+        let (r, angle) = self.frame();
+        if angle == 0.0 {
+            return r;
+        }
+        let c = frame_corners(r, angle);
+        let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        for p in c {
+            b = [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])];
+        }
+        b
+    }
+
+    /// The frame of the shape as it stands before it is turned (left, top, right, bottom), and
+    /// the angle it is turned by about the middle of that frame. Strokes and lines keep no
+    /// angle: a turn moves their points, and their frame is always upright.
+    pub fn frame(&self) -> ([f32; 4], f32) {
         fn pts_bounds(pts: &[P], pad: f32) -> [f32; 4] {
             let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
             for p in pts {
@@ -330,18 +445,53 @@ impl Shape {
             }
             [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad]
         }
-        match self {
+        let r = match self {
             Shape::Pen { pts, width, .. } | Shape::Highlight { pts, width, .. } => pts_bounds(pts, width / 2.0),
             Shape::Line { a, b, width, .. } | Shape::Arrow { a, b, width, .. } => pts_bounds(&[*a, *b], width * 2.0),
             Shape::Rect { a, b, width, .. } | Shape::Oval { a, b, width, .. } => pts_bounds(&[*a, *b], width / 2.0),
             Shape::Censor { a, b, .. } | Shape::Image { a, b, .. } => pts_bounds(&[*a, *b], 0.0),
-            Shape::Text { pos, text, size, font, .. } => {
-                let (w, h) = measure_text(text, *size, *font);
-                let pad = size * 0.3;
+            Shape::Text { pos, text, size, font, area, .. } => {
+                let (_, w, h) = lay_text(text, *size, *font, *area);
+                let pad = text_pad(*size);
                 [pos[0] - pad, pos[1] - pad, pos[0] + w + pad, pos[1] + h + pad]
             }
             Shape::Number { pos, radius, .. } => [pos[0] - radius, pos[1] - radius, pos[0] + radius, pos[1] + radius],
+        };
+        (r, self.angle())
+    }
+
+    /// The angle the shape is turned by, for the shapes that keep one.
+    pub fn angle(&self) -> f32 {
+        match self {
+            Shape::Rect { angle, .. } | Shape::Oval { angle, .. } | Shape::Censor { angle, .. } | Shape::Image { angle, .. } | Shape::Text { angle, .. } => *angle,
+            _ => 0.0,
         }
+    }
+
+    pub fn angle_mut(&mut self) -> Option<&mut f32> {
+        match self {
+            Shape::Rect { angle, .. } | Shape::Oval { angle, .. } | Shape::Censor { angle, .. } | Shape::Image { angle, .. } | Shape::Text { angle, .. } => Some(angle),
+            _ => None,
+        }
+    }
+
+    /// Whether the shape can be turned. A numbered marker is round, and its number is meant
+    /// to be read: a turn would show nothing or spoil it.
+    pub fn turns(&self) -> bool {
+        !matches!(self, Shape::Number { .. })
+    }
+
+    /// The frame of a text and its angle. Nothing for other shapes.
+    pub fn text_frame(&self) -> Option<([f32; 4], f32)> {
+        matches!(self, Shape::Text { .. }).then(|| self.frame())
+    }
+
+    /// Whether the point `p` is on the shape or within `tol` of it. A turned shape is caught
+    /// by its turned frame, not by the upright room around it.
+    pub fn hit(&self, p: P, tol: f32) -> bool {
+        let (b, angle) = self.frame();
+        let p = turned(p, middle(b), -angle);
+        p[0] >= b[0] - tol && p[0] <= b[2] + tol && p[1] >= b[1] - tol && p[1] <= b[3] + tol
     }
 
     pub fn translate(&mut self, d: P) {
@@ -377,6 +527,14 @@ impl Shape {
     }
 
     pub fn map_points(&mut self, f: &dyn Fn(P) -> P) {
+        // a text stays as it stands, upright or at its angle, and keeps its size: it goes
+        // where its middle goes, so it stays over what it was written on
+        if let Some((r, _)) = self.text_frame() {
+            let c = middle(r);
+            let n = f(c);
+            self.translate([n[0] - c[0], n[1] - c[1]]);
+            return;
+        }
         let ap = |p: &mut P| *p = f(*p);
         match self {
             Shape::Pen { pts, .. } | Shape::Highlight { pts, .. } => pts.iter_mut().for_each(ap),
@@ -388,7 +546,8 @@ impl Shape {
                 ap(a);
                 ap(b);
             }
-            Shape::Text { pos, .. } | Shape::Number { pos, .. } => ap(pos),
+            Shape::Number { pos, .. } => ap(pos),
+            Shape::Text { .. } => {}
             // like text, a picture stays upright and keeps its size: only its place changes
             Shape::Image { a, b, .. } => {
                 let (w, h) = (b[0] - a[0], b[1] - a[1]);
@@ -396,6 +555,34 @@ impl Shape {
                 *a = [c[0] - w / 2.0, c[1] - h / 2.0];
                 *b = [c[0] + w / 2.0, c[1] + h / 2.0];
             }
+        }
+    }
+}
+
+/// Turns everything on a sheet `w` wide and `h` high by a quarter. Pictures turn with the
+/// sheet; text and numbered markers stay upright and only change their place.
+pub fn turn_shapes(shapes: &mut [Shape], clockwise: bool, w: f32, h: f32) {
+    let f = move |p: P| if clockwise { [h - p[1], p[0]] } else { [p[1], w - p[0]] };
+    // a picture shared by several objects is turned once
+    let mut turned: Vec<(Arc<Picture>, Arc<Picture>)> = Vec::new();
+    for s in shapes {
+        if let Shape::Image { a, b, pic, src, .. } = s {
+            let (pa, pb) = (f(*a), f(*b));
+            *a = [pa[0].min(pb[0]), pa[1].min(pb[1])];
+            *b = [pa[0].max(pb[0]), pa[1].max(pb[1])];
+            let (pw, ph) = (pic.width() as f32, pic.height() as f32);
+            *src = if clockwise { [ph - src[3], src[0], ph - src[1], src[2]] } else { [src[1], pw - src[2], src[3], pw - src[0]] };
+            let new = match turned.iter().find(|(old, _)| Arc::ptr_eq(old, pic)) {
+                Some((_, new)) => new.clone(),
+                None => {
+                    let new = Arc::new(pic.turned(clockwise));
+                    turned.push((pic.clone(), new.clone()));
+                    new
+                }
+            };
+            *pic = new;
+        } else {
+            s.map_points(&f);
         }
     }
 }
@@ -631,6 +818,314 @@ pub fn draw_text(pm: &mut sk::Pixmap, text: &str, x: f32, y: f32, size: f32, fon
     }
 }
 
+/// How far the frame of a text lies from its letters.
+fn text_pad(size: f32) -> f32 {
+    size * 0.3
+}
+
+/// Breaks the lines of `text` that are wider than `width`: between words where there is a
+/// gap to break at, inside a word when the word alone is too wide. The gap a line is broken
+/// at is left out, and a line always keeps at least one letter.
+pub fn wrap_text(text: &str, size: f32, font: FontChoice, width: f32) -> String {
+    let f = font.font();
+    let sf = f.as_scaled(PxScale::from(size));
+    // the frame is worked out from the width and back, which may lose the last bit of it
+    let width = width + size * 0.02;
+    let mut out = String::with_capacity(text.len() + 8);
+    for (n, para) in text.split('\n').enumerate() {
+        if n > 0 {
+            out.push('\n');
+        }
+        // the line being filled: its text, its width, its last letter and its last gap
+        let mut cur = String::new();
+        let mut lw = 0.0f32;
+        let mut prev = None;
+        let mut gap: Option<(usize, usize)> = None;
+        for ch in para.chars() {
+            let id = sf.glyph_id(ch);
+            let step = |prev: Option<ab_glyph::GlyphId>| sf.h_advance(id) + prev.map_or(0.0, |p| sf.kern(p, id));
+            if ch.is_whitespace() {
+                // a gap never starts a line of its own: it hangs past the edge
+                gap = match gap {
+                    Some((from, to)) if to == cur.len() => Some((from, to + ch.len_utf8())),
+                    _ => Some((cur.len(), cur.len() + ch.len_utf8())),
+                };
+                lw += step(prev);
+                cur.push(ch);
+                prev = Some(id);
+                continue;
+            }
+            if lw + step(prev) > width && !cur.is_empty() {
+                // what stands after the last gap goes down with the letter that did not fit;
+                // a line that starts with its only gap has nothing to leave behind
+                let rest = match gap.filter(|g| g.0 > 0) {
+                    Some((from, to)) => {
+                        let rest = cur[to..].to_string();
+                        cur.truncate(from);
+                        rest
+                    }
+                    None => String::new(),
+                };
+                out.push_str(&cur);
+                out.push('\n');
+                cur = rest;
+                gap = None;
+                lw = 0.0;
+                prev = None;
+                for c in cur.chars() {
+                    let i = sf.glyph_id(c);
+                    lw += sf.h_advance(i) + prev.map_or(0.0, |p| sf.kern(p, i));
+                    prev = Some(i);
+                }
+                if lw + step(prev) > width && !cur.is_empty() {
+                    out.push_str(&cur);
+                    out.push('\n');
+                    cur.clear();
+                    lw = 0.0;
+                    prev = None;
+                }
+            }
+            lw += step(prev);
+            cur.push(ch);
+            prev = Some(id);
+        }
+        out.push_str(&cur);
+    }
+    out
+}
+
+/// A text as it is drawn in its box `area`: its lines, and the width and the height it takes.
+fn lay_text(text: &str, size: f32, font: FontChoice, area: P) -> (std::borrow::Cow<'_, str>, f32, f32) {
+    let lines = if area[0] > 0.0 { std::borrow::Cow::Owned(wrap_text(text, size, font, area[0])) } else { std::borrow::Cow::Borrowed(text) };
+    let (w, h) = measure_text(&lines, size, font);
+    (lines, if area[0] > 0.0 { area[0] } else { w }, h.max(area[1]))
+}
+
+/// Applies `change` to a shape and, if the shape is turned, moves it so that the point `held`
+/// picks on its upright frame stays where it was on the sheet. A turned shape turns about
+/// the middle of its frame, and that middle moves whenever the frame changes its size: what
+/// stays in place by itself on an upright shape has to be put back on a turned one.
+fn keeping(shape: &mut Shape, held: impl Fn(&Shape) -> P, change: impl FnOnce(&mut Shape)) {
+    let on_sheet = |s: &Shape| {
+        let (r, angle) = s.frame();
+        (angle != 0.0).then(|| turned(held(s), middle(r), angle))
+    };
+    let was = on_sheet(shape);
+    change(shape);
+    if let (Some(was), Some(now)) = (was, on_sheet(shape)) {
+        shape.translate([was[0] - now[0], was[1] - now[1]]);
+    }
+}
+
+/// The corner of a frame that stays when its handle `handle` is pulled: across from a corner
+/// handle; for a side, an end of the side across. Numbered as in `handle_points`.
+fn corner_across(handle: u8) -> usize {
+    match handle {
+        0 => 3,
+        1 | 4 => 2,
+        2 | 7 => 1,
+        _ => 0,
+    }
+}
+
+fn frame_corner(s: &Shape, k: usize) -> P {
+    let r = s.frame().0;
+    [[r[0], r[1]], [r[2], r[1]], [r[0], r[3]], [r[2], r[3]]][k]
+}
+
+/// Moves the handle `handle` (numbered as in `handle_points`) of the frame of a text to `p`.
+/// A side changes the width or the height alone, a corner both. The lines are broken to fit
+/// the new width, the letters keep their size, and the box never gets lower than its lines:
+/// a box made lower than that follows the text again. A turned text is resized along its own
+/// sides, and the corner across from the handle keeps its place on the sheet.
+pub fn resize_text(shape: &mut Shape, handle: u8, p: P) {
+    let Some((b, angle)) = shape.text_frame() else { return };
+    // the pointer as the text sees it, standing upright
+    let p = turned(p, middle(b), -angle);
+    let stays = corner_across(handle);
+    keeping(shape, |s| frame_corner(s, stays), |shape| {
+        let Shape::Text { pos, text, size, font, area, .. } = shape else { return };
+        let pad = text_pad(*size);
+        let r = resize_rect(b, handle, p, false, *size + pad * 2.0);
+        if !matches!(handle, 4 | 6) {
+            area[0] = r[2] - r[0] - pad * 2.0;
+            pos[0] = r[0] + pad;
+        }
+        if !matches!(handle, 5 | 7) {
+            area[1] = (r[3] - r[1] - pad * 2.0).max(1.0);
+        }
+        let (_, _, h) = lay_text(text, *size, *font, *area);
+        // a handle on the top edge leaves the bottom edge where it was
+        if matches!(handle, 0 | 1 | 4) {
+            pos[1] = b[3] - pad - h;
+        }
+    });
+}
+
+/// Moves the handle `handle` (numbered as in `handle_points`) of a picture to `p`. A side
+/// changes the width or the height alone; a corner changes both and, with `keep_ratio`, keeps
+/// the proportions. A turned picture is resized along its own sides, and the corner across
+/// from the handle keeps its place on the sheet.
+pub fn resize_picture(shape: &mut Shape, handle: u8, p: P, keep_ratio: bool, min: f32) {
+    let (r, angle) = shape.frame();
+    let p = turned(p, middle(r), -angle);
+    let stays = corner_across(handle);
+    keeping(shape, |s| frame_corner(s, stays), |shape| {
+        if let Shape::Image { a, b, .. } = shape {
+            let n = resize_rect([a[0], a[1], b[0], b[1]], handle, p, keep_ratio, min);
+            *a = [n[0], n[1]];
+            *b = [n[2], n[3]];
+        }
+    });
+}
+
+/// Moves an end of a shape drawn between two points to `p`: its first point when `second` is
+/// false, its second otherwise. The other end keeps its place on the sheet, also when the
+/// shape is turned.
+pub fn resize_ends(shape: &mut Shape, second: bool, p: P) {
+    let (r, angle) = shape.frame();
+    let p = turned(p, middle(r), -angle);
+    let other = |s: &Shape| match s {
+        Shape::Line { a, b, .. } | Shape::Arrow { a, b, .. } | Shape::Rect { a, b, .. } | Shape::Oval { a, b, .. } | Shape::Censor { a, b, .. } => {
+            if second {
+                *a
+            } else {
+                *b
+            }
+        }
+        _ => [0.0, 0.0],
+    };
+    keeping(shape, other, |shape| {
+        if let Some((a, b)) = shape.ends_mut() {
+            *(if second { b } else { a }) = p;
+        }
+    });
+}
+
+/// Changes what a text says or how it is set (its words, size, font or box) with `change`.
+/// A turned text is put back so that its first line starts where it did, as an upright text
+/// does by itself. Not for changing the angle, which is meant to turn about the middle.
+pub fn edit_text(shape: &mut Shape, change: impl FnOnce(&mut Shape)) {
+    let start = |s: &Shape| match s {
+        Shape::Text { pos, .. } => *pos,
+        _ => [0.0, 0.0],
+    };
+    keeping(shape, start, change);
+}
+
+/// Keeps the part `new_src` of a picture object (see `crop_object`). What is kept stays where
+/// it was on the sheet, also when the picture is turned.
+pub fn crop_picture(shape: &mut Shape, new_src: [f32; 4]) {
+    // a point of the picture that is kept: the middle of the new part, in the upright layout
+    let kept = |s: &Shape| match s {
+        Shape::Image { a, b, src, .. } => {
+            let (na, nb) = crop_object(*a, *b, *src, new_src);
+            [(na[0] + nb[0]) / 2.0, (na[1] + nb[1]) / 2.0]
+        }
+        _ => [0.0, 0.0],
+    };
+    keeping(shape, kept, |shape| {
+        if let Shape::Image { a, b, src, .. } = shape {
+            let (na, nb) = crop_object(*a, *b, *src, new_src);
+            (*a, *b, *src) = (na, nb, new_src);
+        }
+    });
+}
+
+/// The shape `orig` turned so that the handle above its top edge points at `p`, and the angle
+/// to show for it. The angle is in whole degrees, or in steps of fifteen with `steps`. A
+/// shape that keeps an angle gets that angle; a stroke or a line is turned by it from how it
+/// was, its points going round the middle of its frame. Always from the shape as it was when
+/// the handle was caught, so that a long pull adds up to no error.
+pub fn turn_shape(orig: &Shape, p: P, steps: bool) -> Option<(Shape, f32)> {
+    if !orig.turns() {
+        return None;
+    }
+    let c = middle(orig.frame().0);
+    if (p[0] - c[0]).hypot(p[1] - c[1]) < 1.0 {
+        return None;
+    }
+    // upright, the handle is straight above the middle
+    let a = (p[1] - c[1]).atan2(p[0] - c[0]).to_degrees() + 90.0;
+    let a = normal_angle(if steps { (a / 15.0).round() * 15.0 } else { a.round() });
+    let mut shape = orig.clone();
+    match &mut shape {
+        Shape::Pen { pts, .. } | Shape::Highlight { pts, .. } => pts.iter_mut().for_each(|q| *q = turned(*q, c, a)),
+        Shape::Line { a: from, b: to, .. } | Shape::Arrow { a: from, b: to, .. } => {
+            *from = turned(*from, c, a);
+            *to = turned(*to, c, a);
+        }
+        other => {
+            if let Some(angle) = other.angle_mut() {
+                *angle = a;
+            }
+        }
+    }
+    Some((shape, a))
+}
+
+/// The outlines of the letters of a text with its top left at (x, y), as `draw_text` sets them.
+fn text_path(text: &str, x: f32, y: f32, size: f32, font: FontChoice) -> Option<sk::Path> {
+    use ab_glyph::OutlineCurve::{Cubic, Line, Quad};
+    let f = font.font();
+    let sf = f.as_scaled(PxScale::from(size));
+    let line_h = sf.height() + sf.line_gap();
+    let (kx, ky) = (sf.h_scale_factor(), sf.v_scale_factor());
+    let mut pb = sk::PathBuilder::new();
+    for (li, line) in text.split('\n').enumerate() {
+        let mut cx = x;
+        let base = y + sf.ascent() + li as f32 * line_h;
+        let mut prev = None;
+        for ch in line.chars() {
+            let id = sf.glyph_id(ch);
+            if let Some(p) = prev {
+                cx += sf.kern(p, id);
+            }
+            if let Some(o) = f.outline(id) {
+                // the font counts up from the line the letters stand on
+                let at = |p: &ab_glyph::Point| (cx + p.x * kx, base - p.y * ky);
+                let mut end: Option<ab_glyph::Point> = None;
+                for curve in &o.curves {
+                    let (from, to) = match curve {
+                        Line(a, b) => (a, b),
+                        Quad(a, _, c) => (a, c),
+                        Cubic(a, _, _, d) => (a, d),
+                    };
+                    // a curve that does not go on from the last one starts a new outline
+                    if end != Some(*from) {
+                        if end.is_some() {
+                            pb.close();
+                        }
+                        let (x, y) = at(from);
+                        pb.move_to(x, y);
+                    }
+                    match curve {
+                        Line(_, b) => {
+                            let (x, y) = at(b);
+                            pb.line_to(x, y);
+                        }
+                        Quad(_, b, c) => {
+                            let ((x1, y1), (x, y)) = (at(b), at(c));
+                            pb.quad_to(x1, y1, x, y);
+                        }
+                        Cubic(_, b, c, d) => {
+                            let ((x1, y1), (x2, y2), (x, y)) = (at(b), at(c), at(d));
+                            pb.cubic_to(x1, y1, x2, y2, x, y);
+                        }
+                    }
+                    end = Some(*to);
+                }
+                if end.is_some() {
+                    pb.close();
+                }
+            }
+            cx += sf.h_advance(id);
+            prev = Some(id);
+        }
+    }
+    pb.finish()
+}
+
 // ---------------------------------------------------------------- shapes
 
 fn pixelate(pm: &mut sk::Pixmap, a: P, b: P, block: f32) {
@@ -675,12 +1170,79 @@ fn pixelate(pm: &mut sk::Pixmap, a: P, b: P, block: f32) {
     }
 }
 
-/// Draws the part `src` of a picture into the rectangle from `a` to `b`.
-fn draw_picture(pm: &mut sk::Pixmap, pic: &Picture, a: P, b: P, src: [f32; 4]) {
+/// A censor block turned by `angle` about its middle: its squares run along its own sides.
+/// Every pixel whose middle lies in the turned block takes the mean colour of its square.
+fn pixelate_turned(pm: &mut sk::Pixmap, a: P, b: P, block: f32, angle: f32) {
+    let (x, y, w, h) = norm_rect(a, b);
+    let c = [x + w / 2.0, y + h / 2.0];
+    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+    // the upright room around the turned block, on the picture
+    let corners = frame_corners([x, y, x + w, y + h], angle);
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for p in corners {
+        (x0, y0, x1, y1) = (x0.min(p[0]), y0.min(p[1]), x1.max(p[0]), y1.max(p[1]));
+    }
+    let (x0, y0) = ((x0.floor() as i32).clamp(0, pw), (y0.floor() as i32).clamp(0, ph));
+    let (x1, y1) = ((x1.ceil() as i32).clamp(0, pw), (y1.ceil() as i32).clamp(0, ph));
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let bs = block.max(2.0).round();
+    let (cols, rows) = ((w / bs).ceil().max(1.0) as usize, (h / bs).ceil().max(1.0) as usize);
+    let mut sums = vec![[0u32; 4]; cols * rows];
+    let mut counts = vec![0u32; cols * rows];
+    // which square each pixel of that room belongs to, if any
+    let (rw, rh) = ((x1 - x0) as usize, (y1 - y0) as usize);
+    let mut square = vec![u32::MAX; rw * rh];
+    let data = pm.data_mut();
+    // turning back by the angle, worked out once for all the pixels
+    let (sin, cos) = (-angle).to_radians().sin_cos();
+    for yy in y0..y1 {
+        for xx in x0..x1 {
+            // the pixel's middle as the block sees it, standing upright
+            let (dx, dy) = (xx as f32 + 0.5 - c[0], yy as f32 + 0.5 - c[1]);
+            let (lx, ly) = (c[0] + dx * cos - dy * sin - x, c[1] + dx * sin + dy * cos - y);
+            if lx < 0.0 || ly < 0.0 || lx >= w || ly >= h {
+                continue;
+            }
+            let k = ((ly / bs) as usize).min(rows - 1) * cols + ((lx / bs) as usize).min(cols - 1);
+            square[(yy - y0) as usize * rw + (xx - x0) as usize] = k as u32;
+            let i = ((yy * pw + xx) * 4) as usize;
+            for n in 0..4 {
+                sums[k][n] += data[i + n] as u32;
+            }
+            counts[k] += 1;
+        }
+    }
+    for yy in y0..y1 {
+        for xx in x0..x1 {
+            let k = square[(yy - y0) as usize * rw + (xx - x0) as usize];
+            if k == u32::MAX {
+                continue;
+            }
+            let (sum, n) = (sums[k as usize], counts[k as usize].max(1));
+            let i = ((yy * pw + xx) * 4) as usize;
+            for m in 0..4 {
+                data[i + m] = (sum[m] / n) as u8;
+            }
+        }
+    }
+}
+
+/// Draws the part `src` of a picture into the rectangle from `a` to `b`, turned by `angle`
+/// about the middle of that rectangle.
+fn draw_picture(pm: &mut sk::Pixmap, pic: &Picture, a: P, b: P, src: [f32; 4], angle: f32) {
     let (x, y, w, h) = norm_rect(a, b);
     let Some(dest) = sk::Rect::from_xywh(x, y, w, h) else { return };
     let kx = w / (src[2] - src[0]).max(0.001);
     let ky = h / (src[3] - src[1]).max(0.001);
+    if angle == 0.0 && (w - (src[2] - src[0])).abs() < 0.5 && (h - (src[3] - src[1])).abs() < 0.5 {
+        // at its real size a picture is put on whole pixels and copied, so that moving it
+        // never blurs it
+        let part = [src[0].round() as i32, src[1].round() as i32, src[2].round() as i32, src[3].round() as i32];
+        blit(pm, pic, x.round() as i32 - part[0], y.round() as i32 - part[1], part);
+        return;
+    }
     // a picture drawn smaller than half its size is taken from a copy already made smaller,
     // which leaves the sampling below less than a factor of two to cover
     let k = kx.min(ky);
@@ -692,7 +1254,45 @@ fn draw_picture(pm: &mut sk::Pixmap, pic: &Picture, a: P, b: P, src: [f32; 4]) {
     let mut paint = sk::Paint::default();
     paint.anti_alias = true;
     paint.shader = sk::Pattern::new(pic.level(level).as_ref(), sk::SpreadMode::Pad, sk::FilterQuality::Bilinear, 1.0, t);
-    pm.fill_rect(dest, &paint, sk::Transform::identity(), None);
+    // the turn is applied to the rectangle and to the picture in it alike
+    let turn = if angle == 0.0 { sk::Transform::identity() } else { sk::Transform::from_rotate_at(angle, x + w / 2.0, y + h / 2.0) };
+    pm.fill_rect(dest, &paint, turn, None);
+}
+
+/// Copies the part `part` (left, top, right, bottom, in the picture's pixels) of a picture so
+/// that the picture's pixel (0, 0) would land on (`ox`, `oy`).
+fn blit(pm: &mut sk::Pixmap, pic: &Picture, ox: i32, oy: i32, part: [i32; 4]) {
+    let (pw, ph) = (pic.full.width() as i32, pic.full.height() as i32);
+    let (dw, dh) = (pm.width() as i32, pm.height() as i32);
+    // in the picture's pixels: what is asked for, what there is, and what lands on the target
+    let (x0, x1) = (part[0].max(0).max(-ox), part[2].min(pw).min(dw - ox));
+    let (y0, y1) = (part[1].max(0).max(-oy), part[3].min(ph).min(dh - oy));
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let s = pic.full.data();
+    let d = pm.data_mut();
+    let n = ((x1 - x0) * 4) as usize;
+    for y in y0..y1 {
+        let si = ((y * pw + x0) * 4) as usize;
+        let di = (((y + oy) * dw + x0 + ox) * 4) as usize;
+        if pic.opaque {
+            d[di..di + n].copy_from_slice(&s[si..si + n]);
+            continue;
+        }
+        for (dp, sp) in d[di..di + n].chunks_exact_mut(4).zip(s[si..si + n].chunks_exact(4)) {
+            match sp[3] {
+                255 => dp.copy_from_slice(sp),
+                0 => {}
+                a => {
+                    let inv = 255 - a as u32;
+                    for k in 0..4 {
+                        dp[k] = (sp[k] as u32 + (dp[k] as u32 * inv + 127) / 255).min(255) as u8;
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub fn number_text_color(fill: Color32, color: Color32) -> Color32 {
@@ -747,8 +1347,10 @@ pub fn draw_shape(pm: &mut sk::Pixmap, shape: &Shape, number: usize) {
                 pm.stroke_path(&path, &paint_of(*color), &st, t, None);
             }
         }
-        Shape::Rect { a, b, color, width, fill } | Shape::Oval { a, b, color, width, fill } => {
+        Shape::Rect { a, b, color, width, fill, angle } | Shape::Oval { a, b, color, width, fill, angle } => {
             let (x, y, w, h) = norm_rect(*a, *b);
+            // a turned shape turns about its middle; an upright one is drawn as it always was
+            let t = if *angle == 0.0 { t } else { sk::Transform::from_rotate_at(*angle, x + w / 2.0, y + h / 2.0) };
             let path = if matches!(shape, Shape::Rect { .. }) {
                 sk::Rect::from_xywh(x, y, w, h).map(sk::PathBuilder::from_rect)
             } else {
@@ -764,15 +1366,32 @@ pub fn draw_shape(pm: &mut sk::Pixmap, shape: &Shape, number: usize) {
                 }
             }
         }
-        Shape::Censor { a, b, block } => pixelate(pm, *a, *b, *block),
-        Shape::Image { a, b, pic, src } => draw_picture(pm, pic, *a, *b, *src),
-        Shape::Text { pos, text, color, size, fill, outline, font } => {
-            let (w, h) = measure_text(text, *size, *font);
+        Shape::Censor { a, b, block, angle } if *angle == 0.0 => pixelate(pm, *a, *b, *block),
+        Shape::Censor { a, b, block, angle } => pixelate_turned(pm, *a, *b, *block, *angle),
+        Shape::Image { a, b, pic, src, angle } => draw_picture(pm, pic, *a, *b, *src, *angle),
+        Shape::Text { pos, text, color, size, fill, outline, font, area, angle } => {
+            let (lines, w, h) = lay_text(text, *size, *font, *area);
+            let text = lines.as_ref();
             let pad = size * 0.25;
+            // an upright text is drawn as it always was; a turned one from the outlines of
+            // its letters, about the middle of its frame
+            let t = if *angle == 0.0 { t } else { sk::Transform::from_rotate_at(*angle, pos[0] + w / 2.0, pos[1] + h / 2.0) };
             if fill.a() > 0 {
                 if let Some(path) = rounded_rect_path(pos[0] - pad, pos[1] - pad * 0.6, w + pad * 2.0, h + pad * 1.2, size * 0.25) {
                     pm.fill_path(&path, &paint_of(*fill), sk::FillRule::Winding, t, None);
                 }
+            }
+            if *angle != 0.0 {
+                if let Some(path) = text_path(text, pos[0], pos[1], *size, *font) {
+                    if outline.a() > 0 {
+                        let o = (size / 14.0).max(1.0);
+                        for (dx, dy) in [(-o, 0.0), (o, 0.0), (0.0, -o), (0.0, o), (-o, -o), (o, o), (-o, o), (o, -o)] {
+                            pm.fill_path(&path, &paint_of(*outline), sk::FillRule::Winding, t.pre_translate(dx, dy), None);
+                        }
+                    }
+                    pm.fill_path(&path, &paint_of(*color), sk::FillRule::Winding, t, None);
+                }
+                return;
             }
             if outline.a() > 0 {
                 let o = (size / 14.0).max(1.0);
@@ -800,15 +1419,25 @@ pub fn draw_shape(pm: &mut sk::Pixmap, shape: &Shape, number: usize) {
     }
 }
 
-/// Base image with every annotation drawn on it.
-pub fn annotate(base: &RgbaImage, shapes: &[Shape]) -> sk::Pixmap {
-    let mut pm = to_pixmap(base);
+/// The part `frame` of the sheet: the sheet's own colour with everything drawn on it.
+pub fn annotate(shapes: &[Shape], frame: Frame, sheet: Color32) -> sk::Pixmap {
+    let mut pm = sk::Pixmap::new(frame[2].clamp(1, MAX_SHEET) as u32, frame[3].clamp(1, MAX_SHEET) as u32).unwrap();
+    if sheet.a() > 0 {
+        pm.fill(sk_color(sheet));
+    }
+    let d = [-(frame[0] as f32), -(frame[1] as f32)];
     let mut n = 0;
     for s in shapes {
         if matches!(s, Shape::Number { .. }) {
             n += 1;
         }
-        draw_shape(&mut pm, s, n);
+        if d == [0.0, 0.0] {
+            draw_shape(&mut pm, s, n);
+        } else {
+            let mut moved = s.clone();
+            moved.translate(d);
+            draw_shape(&mut pm, &moved, n);
+        }
     }
     pm
 }
@@ -1015,18 +1644,9 @@ fn draw_shadow(canvas: &mut sk::Pixmap, x: f32, y: f32, w: f32, h: f32, radius: 
 
 // ---------------------------------------------------------------- the whole picture
 
-pub fn compose(annotated: &sk::Pixmap, crop: Option<[u32; 4]>, s: &Settings) -> (sk::Pixmap, Layout) {
-    let mut off = [0.0f32, 0.0];
-    // crop
-    let mut img = match crop {
-        Some([x, y, w, h]) if w > 0 && h > 0 => {
-            let mut c = sk::Pixmap::new(w, h).unwrap();
-            c.draw_pixmap(-(x as i32), -(y as i32), annotated.as_ref(), &sk::PixmapPaint::default(), sk::Transform::identity(), None);
-            off = [-(x as f32), -(y as f32)];
-            c
-        }
-        _ => annotated.clone(),
-    };
+/// Puts the drawn sheet `img`, whose top left pixel is the sheet's `origin`, on its background.
+pub fn compose(mut img: sk::Pixmap, origin: P, s: &Settings) -> (sk::Pixmap, Layout) {
+    let mut off = [-origin[0], -origin[1]];
     if s.auto_balance {
         let (b, o) = auto_balance(&img);
         img = b;
@@ -1076,10 +1696,256 @@ pub fn compose(annotated: &sk::Pixmap, crop: Option<[u32; 4]>, s: &Settings) -> 
     (canvas, Layout { out_w: cwi, out_h: chi, off })
 }
 
-pub fn render(base: &RgbaImage, shapes: &[Shape], crop: Option<[u32; 4]>, s: &Settings) -> (RgbaImage, Layout) {
-    let annotated = annotate(base, shapes);
-    let (pm, l) = compose(&annotated, crop, s);
+/// The finished picture: the part `frame` of a sheet of the colour `sheet`, with everything
+/// that lies on it, on the background chosen in `s`.
+pub fn render(shapes: &[Shape], frame: Frame, sheet: Color32, s: &Settings) -> (RgbaImage, Layout) {
+    let annotated = annotate(shapes, frame, sheet);
+    let (pm, l) = compose(annotated, [frame[0] as f32, frame[1] as f32], s);
     (from_pixmap(pm), l)
+}
+
+// ---------------------------------------------------------------- cutting a band out
+
+/// How the two edges left by a cut look.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CutEdge {
+    /// The two parts are joined with no trace.
+    Straight,
+    /// Both edges are ragged like torn paper, with a narrow gap between them.
+    Torn,
+}
+
+/// A band taken out of the sheet from `from` to `to`: of lines when `rows` (a band across
+/// the sheet), otherwise of columns (a band down it).
+#[derive(Clone, Copy, Debug)]
+pub struct Cut {
+    pub rows: bool,
+    pub from: f32,
+    pub to: f32,
+    pub edge: CutEdge,
+}
+
+/// Takes a band out of the sheet and joins what is left. Returns the new objects and the new
+/// frame, or nothing when the band is empty or would leave nothing.
+///
+/// Pictures the band crosses lose that part. Drawn shapes are pulled together: their points
+/// beyond the band move up to it, and a shape lying wholly inside the band goes away with it.
+pub fn cut_out(shapes: &[Shape], frame: Frame, cut: &Cut) -> Option<(Vec<Shape>, Frame)> {
+    let ax = if cut.rows { 1 } else { 0 };
+    let (start, len) = (frame[ax], frame[ax + 2]);
+    let lo = (cut.from.min(cut.to).round() as i32).clamp(start, start + len);
+    let hi = (cut.from.max(cut.to).round() as i32).clamp(start, start + len);
+    let n = hi - lo;
+    if n < 1 || len - n < 1 {
+        return None;
+    }
+    // how deep a torn edge is ragged, which is also the gap left between the two parts
+    let amp = match cut.edge {
+        CutEdge::Straight => 0,
+        CutEdge::Torn => ((frame[2].min(frame[3]) as f32 * 0.022).round() as i32).clamp(5, 24),
+    };
+    let gap = amp.min(n);
+    let shift = (n - gap) as f32;
+    let (lo_f, hi_f) = (lo as f32, hi as f32);
+    let pull = |v: f32| {
+        if v <= lo_f {
+            v
+        } else if v >= hi_f {
+            v - shift
+        } else {
+            lo_f + gap as f32 * (v - lo_f) / (hi_f - lo_f)
+        }
+    };
+    let mut out = Vec::with_capacity(shapes.len());
+    for s in shapes {
+        let b = s.bounds();
+        let (b0, b1) = (b[ax], b[ax + 2]);
+        if b1 <= lo_f {
+            out.push(s.clone());
+        } else if b0 >= hi_f {
+            let mut moved = s.clone();
+            let mut d = [0.0, 0.0];
+            d[ax] = -shift;
+            moved.translate(d);
+            out.push(moved);
+        } else if matches!(s, Shape::Image { .. }) {
+            out.extend(cut_picture(s, cut.rows, lo, hi, gap, amp));
+        } else if let Shape::Pen { pts, .. } | Shape::Highlight { pts, .. } = s {
+            // a stroke loses what it had inside the band and falls into the pieces left
+            let mut piece: Vec<P> = Vec::new();
+            let mut pieces: Vec<Vec<P>> = Vec::new();
+            for p in pts {
+                if p[ax] > lo_f && p[ax] < hi_f {
+                    pieces.push(std::mem::take(&mut piece));
+                } else {
+                    let mut q = *p;
+                    q[ax] = pull(p[ax]);
+                    piece.push(q);
+                }
+            }
+            pieces.push(piece);
+            for piece in pieces.into_iter().filter(|p| !p.is_empty()) {
+                let mut part = s.clone();
+                if let Shape::Pen { pts, .. } | Shape::Highlight { pts, .. } = &mut part {
+                    *pts = piece;
+                }
+                out.push(part);
+            }
+        } else if !(b0 >= lo_f && b1 <= hi_f) {
+            let mut pulled = s.clone();
+            if s.angle() != 0.0 && !matches!(s, Shape::Text { .. }) {
+                // the two points of a turned box are not the corners that show: pulled apart
+                // they would bend it. It goes where its middle goes and keeps its size
+                let c = middle(s.frame().0);
+                let mut d = [0.0, 0.0];
+                d[ax] = pull(c[ax]) - c[ax];
+                pulled.translate(d);
+            } else {
+                pulled.map_points(&|p: P| {
+                    let mut q = p;
+                    q[ax] = pull(p[ax]);
+                    q
+                });
+            }
+            out.push(pulled);
+        }
+    }
+    let mut new_frame = frame;
+    new_frame[ax + 2] = len - (n - gap);
+    Some((out, new_frame))
+}
+
+/// A picture object the band from `lo` to `hi` reaches into, without that part: drawn as it
+/// lies on the sheet, cut, and made a picture again. Nothing when the band takes all of it.
+fn cut_picture(s: &Shape, rows: bool, lo: i32, hi: i32, gap: i32, amp: i32) -> Option<Shape> {
+    let b = s.bounds();
+    let (x0, y0) = (b[0].floor() as i32, b[1].floor() as i32);
+    let (w, h) = ((b[2].ceil() as i32 - x0).clamp(1, MAX_SHEET), (b[3].ceil() as i32 - y0).clamp(1, MAX_SHEET));
+    let mut pm = annotate(std::slice::from_ref(s), [x0, y0, w, h], Color32::TRANSPARENT);
+    // from here on the band is one of lines; a band of columns is cut with the picture laid
+    // on its side
+    let (start, along) = if rows { (y0, x0) } else { (x0, y0) };
+    if !rows {
+        pm = transposed(&pm);
+    }
+    let len = pm.height() as i32;
+    let (from, to) = ((lo - start).clamp(0, len), (hi - start).clamp(0, len));
+    let (upper, lower) = (from, len - to);
+    if upper == 0 && lower == 0 {
+        return None;
+    }
+    let between = if upper > 0 && lower > 0 { gap } else { 0 };
+    let new_len = upper + between + lower;
+    let mut out = sk::Pixmap::new(pm.width(), new_len as u32)?;
+    {
+        let row = pm.width() as usize * 4;
+        let (sd, dd) = (pm.data(), out.data_mut());
+        dd[..upper as usize * row].copy_from_slice(&sd[..upper as usize * row]);
+        let at = (upper + between) as usize * row;
+        dd[at..at + lower as usize * row].copy_from_slice(&sd[to as usize * row..]);
+    }
+    if amp > 0 {
+        tear(&mut out, (upper > 0).then_some(upper), (lower > 0).then_some(upper + between), amp, along, lo);
+    }
+    if !rows {
+        out = transposed(&out);
+    }
+    // the part above the band stays where it was; a picture that began inside the band now
+    // begins right after the gap
+    let new_start = if upper > 0 { start } else { lo + gap };
+    let (a, b) = if rows {
+        ([x0 as f32, new_start as f32], [(x0 + w) as f32, (new_start + new_len) as f32])
+    } else {
+        ([new_start as f32, y0 as f32], [(new_start + new_len) as f32, (y0 + h) as f32])
+    };
+    let pic = Arc::new(Picture::from_pixmap(out));
+    let src = [0.0, 0.0, pic.width() as f32, pic.height() as f32];
+    Some(Shape::Image { a, b, pic, src, angle: 0.0 })
+}
+
+fn transposed(pm: &sk::Pixmap) -> sk::Pixmap {
+    let (w, h) = (pm.width() as usize, pm.height() as usize);
+    let mut out = sk::Pixmap::new(h as u32, w as u32).unwrap();
+    let (s, d) = (pm.data(), out.data_mut());
+    for y in 0..h {
+        for x in 0..w {
+            let (i, o) = ((y * w + x) * 4, (x * h + y) * 4);
+            d[o..o + 4].copy_from_slice(&s[i..i + 4]);
+        }
+    }
+    out
+}
+
+/// A number from 0 to 1 that is always the same for the same `i` and `seed`.
+fn noise(i: i32, seed: i32) -> f32 {
+    let mut v = (i as u32).wrapping_mul(0x9E37_79B1) ^ (seed as u32).wrapping_mul(0x85EB_CA6B);
+    v ^= v >> 15;
+    v = v.wrapping_mul(0x2C1B_3C6D);
+    v ^= v >> 12;
+    v = v.wrapping_mul(0x297A_2D39);
+    v ^= v >> 15;
+    (v & 0xFFFF) as f32 / 65535.0
+}
+
+/// How far, from 0 to `amp`, a torn edge is eaten into at the column `x` of the sheet: long
+/// swells with small teeth on them.
+fn torn_depth(x: i32, seed: i32, amp: i32) -> f32 {
+    let swell = |period: f32, seed: i32| {
+        let t = x as f32 / period;
+        let i = t.floor();
+        let (a, b) = (noise(i as i32, seed), noise(i as i32 + 1, seed));
+        a + (b - a) * (t - i)
+    };
+    let a = amp as f32;
+    (0.5 * swell(a * 4.0, seed) + 0.3 * swell(a * 1.2, seed + 1) + 0.2 * noise(x, seed + 2)) * a
+}
+
+/// Makes the edges left by a cut ragged: the lower edge of the part that ends at the line
+/// `upper_end`, and the upper edge of the part that begins at the line `lower_start`. The
+/// upper part throws a soft shadow on what shows through below it. `along` is the sheet's
+/// column of the picture's first one, so that pictures lying on each other tear alike.
+fn tear(pm: &mut sk::Pixmap, upper_end: Option<i32>, lower_start: Option<i32>, amp: i32, along: i32, seed: i32) {
+    let (w, h) = (pm.width() as i32, pm.height() as i32);
+    let data = pm.data_mut();
+    let fade = |data: &mut [u8], x: i32, y: i32, k: f32| {
+        let i = ((y * w + x) * 4) as usize;
+        for v in &mut data[i..i + 4] {
+            *v = (*v as f32 * k).round() as u8;
+        }
+    };
+    for x in 0..w {
+        let upper_edge = upper_end.map(|end| end as f32 - torn_depth(along + x, seed, amp));
+        if let (Some(end), Some(edge)) = (upper_end, upper_edge) {
+            for y in (end - amp - 1).max(0)..end {
+                let cover = (edge - y as f32).clamp(0.0, 1.0);
+                if cover < 1.0 {
+                    fade(data, x, y, cover);
+                }
+            }
+        }
+        if let Some(start) = lower_start {
+            let edge = start as f32 + torn_depth(along + x, seed + 7919, amp);
+            for y in start..(start + amp + 1).min(h) {
+                let cover = (y as f32 + 1.0 - edge).clamp(0.0, 1.0);
+                if cover < 1.0 {
+                    fade(data, x, y, cover);
+                }
+            }
+        }
+        if let (Some(end), Some(edge)) = (upper_end, upper_edge) {
+            for y in (edge.floor() as i32).max(0)..(end + amp).min(h) {
+                let below = y as f32 + 0.5 - edge;
+                let dark = 0.35 * (1.0 - below / amp as f32);
+                if below <= 0.0 || dark <= 0.0 {
+                    continue;
+                }
+                // the shadow lies under the picture: it shows only where the pixel lets it
+                let i = ((y * w + x) * 4 + 3) as usize;
+                let a = data[i] as f32 / 255.0;
+                data[i] = ((a + dark * (1.0 - a)) * 255.0).round().min(255.0) as u8;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1128,7 +1994,7 @@ mod tests {
 
     #[test]
     fn the_crop_frame_stays_inside_the_picture() {
-        let size = [400.0, 300.0];
+        let size = [0.0, 0.0, 400.0, 300.0];
         let r = [10.0, 10.0, 110.0, 60.0];
         assert_eq!(drag_crop(r, 8, [1000.0, 1000.0], size, 4.0), [300.0, 250.0, 400.0, 300.0]);
         assert_eq!(drag_crop(r, 8, [-1000.0, 5.0], size, 4.0), [0.0, 15.0, 100.0, 65.0]);
@@ -1155,21 +2021,21 @@ mod tests {
 
     #[test]
     fn a_picture_object_is_drawn_where_it_lies() {
-        let base = RgbaImage::from_pixel(400, 300, Rgba([255, 255, 255, 255]));
+        let sheet = [0, 0, 400, 300];
         let pic = picture(200, 100, |x, _| if x < 100 { RED } else { BLUE });
-        let whole = Shape::Image { a: [50.0, 50.0], b: [250.0, 150.0], pic: pic.clone(), src: [0.0, 0.0, 200.0, 100.0] };
-        let pm = annotate(&base, &[whole]);
+        let whole = Shape::Image { a: [50.0, 50.0], b: [250.0, 150.0], pic: pic.clone(), src: [0.0, 0.0, 200.0, 100.0], angle: 0.0 };
+        let pm = annotate(&[whole], sheet, Color32::WHITE);
         assert_eq!(rgb(&pm, 60, 100), [255, 0, 0]);
         assert_eq!(rgb(&pm, 240, 100), [0, 0, 255]);
         assert_eq!(rgb(&pm, 20, 20), [255, 255, 255]);
         assert_eq!(rgb(&pm, 260, 100), [255, 255, 255]);
         // only its right half, enlarged to the same place
-        let half = Shape::Image { a: [50.0, 50.0], b: [250.0, 150.0], pic: pic.clone(), src: [100.0, 0.0, 200.0, 100.0] };
-        let pm = annotate(&base, &[half]);
+        let half = Shape::Image { a: [50.0, 50.0], b: [250.0, 150.0], pic: pic.clone(), src: [100.0, 0.0, 200.0, 100.0], angle: 0.0 };
+        let pm = annotate(&[half], sheet, Color32::WHITE);
         assert_eq!(rgb(&pm, 60, 100), [0, 0, 255]);
         // partly outside the screenshot: what is inside is drawn, nothing breaks
-        let outside = Shape::Image { a: [-100.0, -40.0], b: [100.0, 60.0], pic, src: [0.0, 0.0, 200.0, 100.0] };
-        let pm = annotate(&base, &[outside]);
+        let outside = Shape::Image { a: [-100.0, -40.0], b: [100.0, 60.0], pic, src: [0.0, 0.0, 200.0, 100.0], angle: 0.0 };
+        let pm = annotate(&[outside], sheet, Color32::WHITE);
         assert_eq!(rgb(&pm, 90, 10), [0, 0, 255]);
     }
 
@@ -1178,8 +2044,7 @@ mod tests {
         // one-pixel black and white stripes: drawn sixteen times smaller they must come out
         // grey, where taking single pixels would give black or white
         let pic = picture(1024, 512, |x, _| if x % 2 == 0 { [0, 0, 0, 255] } else { [255, 255, 255, 255] });
-        let base = RgbaImage::from_pixel(200, 100, Rgba([255, 0, 0, 255]));
-        let pm = annotate(&base, &[Shape::Image { a: [20.0, 20.0], b: [84.0, 52.0], pic, src: [0.0, 0.0, 1024.0, 512.0] }]);
+        let pm = annotate(&[Shape::Image { a: [20.0, 20.0], b: [84.0, 52.0], pic, src: [0.0, 0.0, 1024.0, 512.0], angle: 0.0 }], [0, 0, 200, 100], Color32::RED);
         for x in 24..80 {
             let [r, g, b] = rgb(&pm, x, 36);
             assert!((110..=145).contains(&r) && r == g && g == b, "pixel {x}: {r} {g} {b}");
@@ -1188,18 +2053,865 @@ mod tests {
 
     #[test]
     fn a_huge_picture_is_scaled_down_when_taken_in() {
-        let pic = Picture::new(RgbaImage::from_pixel(5000, 10, Rgba(RED)));
+        let pic = Picture::new(RgbaImage::from_pixel(10000, 10, Rgba(RED)));
         assert_eq!((pic.width(), pic.height()), (Picture::MAX_SIDE, 8));
         let (small, k) = pic.within(1024);
-        assert_eq!((small.width(), k), (1024, 0.25));
+        assert_eq!((small.width(), k), (1024, 0.125));
     }
 
     #[test]
-    fn a_picture_object_keeps_its_size_when_the_screenshot_is_turned() {
-        let pic = picture(20, 10, |_, _| RED);
-        let mut s = Shape::Image { a: [100.0, 100.0], b: [300.0, 200.0], pic, src: [0.0, 0.0, 20.0, 10.0] };
-        // a quarter turn clockwise of a 1000 × 600 screenshot
-        s.map_points(&|p: P| [600.0 - p[1], p[0]]);
-        assert_eq!(s.bounds(), [350.0, 150.0, 550.0, 250.0]);
+    fn a_whole_picture_is_never_scaled_down() {
+        let pic = Picture::whole(&RgbaImage::from_pixel(5000, 10, Rgba(RED)));
+        assert_eq!((pic.width(), pic.height()), (5000, 10));
+        assert!(pic.opaque());
+        assert!(!Picture::whole(&RgbaImage::from_pixel(4, 4, Rgba([255, 0, 0, 128]))).opaque());
+    }
+
+    /// A sheet that is one picture at its real size, as when a screenshot is opened.
+    fn opened(img: &RgbaImage) -> (Vec<Shape>, Frame) {
+        let (w, h) = (img.width(), img.height());
+        let pic = Arc::new(Picture::whole(img));
+        (vec![Shape::Image { a: [0.0, 0.0], b: [w as f32, h as f32], pic, src: [0.0, 0.0, w as f32, h as f32], angle: 0.0 }], [0, 0, w as i32, h as i32])
+    }
+
+    fn noisy(w: u32, h: u32) -> RgbaImage {
+        RgbaImage::from_fn(w, h, |x, y| Rgba([(x * 7 + y * 3) as u8, (x ^ y) as u8, (x * y) as u8, 255]))
+    }
+
+    #[test]
+    fn an_opened_picture_comes_out_exactly_as_it_went_in() {
+        let img = noisy(97, 61);
+        let (shapes, frame) = opened(&img);
+        let s = Settings::default();
+        assert_eq!(render(&shapes, frame, Color32::WHITE, &s).0, img);
+        // and a part of it is that part, pixel for pixel
+        let part = render(&shapes, [10, 20, 30, 25], Color32::WHITE, &s).0;
+        assert_eq!(part, image::imageops::crop_imm(&img, 10, 20, 30, 25).to_image());
+    }
+
+    #[test]
+    fn a_picture_with_see_through_parts_keeps_them_on_a_clear_sheet() {
+        let img = RgbaImage::from_fn(8, 8, |x, _| if x < 4 { Rgba([0, 0, 0, 0]) } else { Rgba([10, 200, 30, 255]) });
+        let (shapes, frame) = opened(&img);
+        assert_eq!(render(&shapes, frame, Color32::TRANSPARENT, &Settings::default()).0, img);
+        // on a white sheet the clear part shows the sheet
+        let on_white = render(&shapes, frame, Color32::WHITE, &Settings::default()).0;
+        assert_eq!(on_white.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        assert_eq!(on_white.get_pixel(5, 0).0, [10, 200, 30, 255]);
+    }
+
+    #[test]
+    fn a_frame_past_the_picture_makes_the_sheet_larger() {
+        let img = RgbaImage::from_pixel(20, 10, Rgba(RED));
+        let (shapes, _) = opened(&img);
+        // ten pixels more on the left and above, five on the right and below
+        let (out, layout) = render(&shapes, [-10, -10, 35, 25], Color32::WHITE, &Settings::default());
+        assert_eq!((out.width(), out.height()), (35, 25));
+        assert_eq!(layout.off, [10.0, 10.0]);
+        assert_eq!(out.get_pixel(0, 0).0, [255, 255, 255, 255]);
+        assert_eq!(out.get_pixel(10, 10).0, RED);
+        assert_eq!(out.get_pixel(29, 19).0, RED);
+        assert_eq!(out.get_pixel(30, 19).0, [255, 255, 255, 255]);
+        assert_eq!(out.get_pixel(34, 24).0, [255, 255, 255, 255]);
+        // a clear sheet leaves the added part clear
+        let (out, _) = render(&shapes, [-10, -10, 35, 25], Color32::TRANSPARENT, &Settings::default());
+        assert_eq!(out.get_pixel(0, 0).0[3], 0);
+        assert_eq!(out.get_pixel(10, 10).0, RED);
+    }
+
+    #[test]
+    fn a_picture_moved_by_part_of_a_pixel_is_not_blurred() {
+        let img = noisy(40, 30);
+        let pic = Arc::new(Picture::whole(&img));
+        let moved = Shape::Image { a: [3.4, 2.6], b: [43.4, 32.6], pic, src: [0.0, 0.0, 40.0, 30.0], angle: 0.0 };
+        let out = render(&[moved], [0, 0, 50, 40], Color32::WHITE, &Settings::default()).0;
+        // it lands on the nearest whole pixel, every pixel as it was
+        assert_eq!(image::imageops::crop_imm(&out, 3, 3, 40, 30).to_image(), img);
+    }
+
+    #[test]
+    fn a_side_of_the_frame_is_caught_anywhere_along_it() {
+        let r = [100.0, 100.0, 400.0, 300.0];
+        assert_eq!(frame_hit(r, [103.0, 98.0], 8.0), Some(0));
+        assert_eq!(frame_hit(r, [398.0, 303.0], 8.0), Some(3));
+        // far from the middle of a side, and from either corner
+        assert_eq!(frame_hit(r, [150.0, 104.0], 8.0), Some(4));
+        assert_eq!(frame_hit(r, [405.0, 270.0], 8.0), Some(5));
+        assert_eq!(frame_hit(r, [330.0, 296.0], 8.0), Some(6));
+        assert_eq!(frame_hit(r, [94.0, 140.0], 8.0), Some(7));
+        // inside and well outside nothing is caught
+        assert_eq!(frame_hit(r, [250.0, 200.0], 8.0), None);
+        assert_eq!(frame_hit(r, [250.0, 80.0], 8.0), None);
+        assert_eq!(frame_hit(r, [500.0, 100.0], 8.0), None);
+    }
+
+    #[test]
+    fn the_crop_frame_may_leave_the_picture_but_not_its_limits() {
+        // a picture 400 × 300 with room of a hundred pixels around it
+        let within = [-100.0, -100.0, 500.0, 400.0];
+        let r = [0.0, 0.0, 400.0, 300.0];
+        assert_eq!(drag_crop(r, 7, [-60.0, 0.0], within, 4.0), [-60.0, 0.0, 400.0, 300.0]);
+        assert_eq!(drag_crop(r, 3, [70.0, 1000.0], within, 4.0), [0.0, 0.0, 470.0, 400.0]);
+        assert_eq!(drag_crop(r, 8, [-1000.0, 50.0], within, 4.0), [-100.0, 50.0, 300.0, 350.0]);
+    }
+
+    #[test]
+    fn a_picture_turns_with_the_sheet() {
+        // 4 × 2: red on the left half, blue on the right; on a sheet 10 × 6 at (2, 1)
+        let pic = picture(4, 2, |x, _| if x < 2 { RED } else { BLUE });
+        let mut shapes = vec![Shape::Image { a: [2.0, 1.0], b: [6.0, 3.0], pic, src: [0.0, 0.0, 4.0, 2.0], angle: 0.0 }];
+        let before = annotate(&shapes, [0, 0, 10, 6], Color32::WHITE);
+        turn_shapes(&mut shapes, true, 10.0, 6.0);
+        // clockwise: the sheet is now 6 × 10, and what was at (x, y) is at (6 − y, x)
+        assert_eq!(shapes[0].bounds(), [3.0, 2.0, 5.0, 6.0]);
+        let after = annotate(&shapes, [0, 0, 6, 10], Color32::WHITE);
+        for y in 0..6u32 {
+            for x in 0..10u32 {
+                assert_eq!(rgb(&before, x, y), rgb(&after, 5 - y, x), "pixel {x}, {y}");
+            }
+        }
+        // and back again
+        turn_shapes(&mut shapes, false, 6.0, 10.0);
+        assert_eq!(shapes[0].bounds(), [2.0, 1.0, 6.0, 3.0]);
+        let back = annotate(&shapes, [0, 0, 10, 6], Color32::WHITE);
+        assert_eq!(before.data(), back.data());
+    }
+
+    #[test]
+    fn a_cropped_picture_shows_the_same_part_after_a_turn() {
+        let pic = picture(8, 4, |x, y| [(x * 30) as u8, (y * 60) as u8, 0, 255]);
+        let mut shapes = vec![Shape::Image { a: [1.0, 1.0], b: [4.0, 3.0], pic, src: [2.0, 1.0, 5.0, 3.0], angle: 0.0 }];
+        let before = annotate(&shapes, [0, 0, 6, 5], Color32::WHITE);
+        turn_shapes(&mut shapes, false, 6.0, 5.0);
+        // counter-clockwise: what was at (x, y) is at (y, 6 − x)
+        let after = annotate(&shapes, [0, 0, 5, 6], Color32::WHITE);
+        for y in 0..5u32 {
+            for x in 0..6u32 {
+                assert_eq!(rgb(&before, x, y), rgb(&after, y, 5 - x), "pixel {x}, {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_band_of_lines_is_taken_out_and_the_rest_joined() {
+        // every line of the picture has its own colour
+        let img = RgbaImage::from_fn(30, 100, |_, y| Rgba([y as u8, 0, 0, 255]));
+        let (shapes, frame) = opened(&img);
+        let cut = Cut { rows: true, from: 60.0, to: 40.0, edge: CutEdge::Straight };
+        let (shapes, frame) = cut_out(&shapes, frame, &cut).unwrap();
+        assert_eq!(frame, [0, 0, 30, 80]);
+        let out = render(&shapes, frame, Color32::WHITE, &Settings::default()).0;
+        assert_eq!((out.width(), out.height()), (30, 80));
+        for y in 0..80u32 {
+            let was = if y < 40 { y } else { y + 20 };
+            assert_eq!(out.get_pixel(7, y).0, [was as u8, 0, 0, 255], "line {y}");
+        }
+    }
+
+    #[test]
+    fn a_band_of_columns_is_taken_out_too() {
+        let img = RgbaImage::from_fn(100, 20, |x, _| Rgba([x as u8, 0, 0, 255]));
+        let (shapes, frame) = opened(&img);
+        let cut = Cut { rows: false, from: 10.0, to: 35.0, edge: CutEdge::Straight };
+        let (shapes, frame) = cut_out(&shapes, frame, &cut).unwrap();
+        assert_eq!(frame, [0, 0, 75, 20]);
+        let out = render(&shapes, frame, Color32::WHITE, &Settings::default()).0;
+        for x in 0..75u32 {
+            let was = if x < 10 { x } else { x + 25 };
+            assert_eq!(out.get_pixel(x, 11).0, [was as u8, 0, 0, 255], "column {x}");
+        }
+    }
+
+    #[test]
+    fn what_lies_beyond_a_cut_moves_up_to_it_and_what_lies_inside_goes() {
+        let img = RgbaImage::from_pixel(200, 200, Rgba(RED));
+        let (mut shapes, frame) = opened(&img);
+        let line = |y: f32| Shape::Line { a: [10.0, y], b: [50.0, y], color: Color32::BLACK, width: 2.0 };
+        shapes.push(line(20.0)); // above the band
+        shapes.push(line(100.0)); // inside it
+        shapes.push(line(180.0)); // below it
+        // a rectangle that begins above the band and ends below it
+        shapes.push(Shape::Rect { a: [60.0, 50.0], b: [120.0, 170.0], color: Color32::BLACK, width: 2.0, fill: Color32::TRANSPARENT, angle: 0.0 });
+        let n = Shape::Number { pos: [150.0, 190.0], radius: 6.0, color: Color32::BLACK, fill: Color32::WHITE, border: Color32::BLACK };
+        shapes.push(n);
+        let cut = Cut { rows: true, from: 80.0, to: 140.0, edge: CutEdge::Straight };
+        let (out, frame) = cut_out(&shapes, frame, &cut).unwrap();
+        assert_eq!(frame, [0, 0, 200, 140]);
+        // the picture, two lines, the rectangle and the marker are left, in the same order
+        assert_eq!(out.len(), 5);
+        assert!(matches!(&out[0], Shape::Image { b, .. } if *b == [200.0, 140.0]));
+        assert!(matches!(&out[1], Shape::Line { a, .. } if a[1] == 20.0));
+        assert!(matches!(&out[2], Shape::Line { a, .. } if a[1] == 120.0));
+        assert!(matches!(&out[3], Shape::Rect { a, b, .. } if a[1] == 50.0 && b[1] == 110.0));
+        assert!(matches!(&out[4], Shape::Number { pos, .. } if pos[1] == 130.0));
+    }
+
+    #[test]
+    fn a_stroke_across_a_cut_falls_into_the_pieces_left() {
+        let img = RgbaImage::from_pixel(200, 200, Rgba(RED));
+        let (mut shapes, frame) = opened(&img);
+        // down the sheet, slanting: twenty points from (10, 5) to (105, 195)
+        let pts: Vec<P> = (0..20).map(|i| [10.0 + i as f32 * 5.0, 5.0 + i as f32 * 10.0]).collect();
+        shapes.push(Shape::Pen { pts, color: Color32::BLACK, width: 2.0 });
+        let cut = Cut { rows: true, from: 80.0, to: 140.0, edge: CutEdge::Straight };
+        let (out, _) = cut_out(&shapes, frame, &cut).unwrap();
+        // the picture and two strokes: nothing is left lying along the seam
+        assert_eq!(out.len(), 3);
+        let Shape::Pen { pts: upper, .. } = &out[1] else { panic!("{:?}", out[1]) };
+        let Shape::Pen { pts: lower, .. } = &out[2] else { panic!("{:?}", out[2]) };
+        assert_eq!((upper.first(), upper.last()), (Some(&[10.0, 5.0]), Some(&[45.0, 75.0])));
+        // the first point below the band was at (80, 145): it is now five below the seam
+        assert_eq!((lower.first(), lower.last()), (Some(&[80.0, 85.0]), Some(&[105.0, 135.0])));
+    }
+
+    #[test]
+    fn a_cut_changes_only_the_pictures_it_reaches() {
+        let img = RgbaImage::from_pixel(200, 200, Rgba(RED));
+        let (mut shapes, frame) = opened(&img);
+        let small = picture(20, 20, |_, _| BLUE);
+        let at = |y: f32| Shape::Image { a: [30.0, y], b: [50.0, y + 20.0], pic: small.clone(), src: [0.0, 0.0, 20.0, 20.0], angle: 0.0 };
+        shapes.extend([at(10.0), at(90.0), at(150.0), at(70.0), at(110.0)]);
+        let cut = Cut { rows: true, from: 80.0, to: 120.0, edge: CutEdge::Straight };
+        let (out, _) = cut_out(&shapes, frame, &cut).unwrap();
+        // the one wholly inside the band is gone
+        assert_eq!(out.len(), 5);
+        let same = |s: &Shape| matches!(s, Shape::Image { pic, .. } if Arc::ptr_eq(pic, &small));
+        // above and below: the very same picture, the lower one moved up by forty
+        assert!(same(&out[1]) && out[1].bounds() == [30.0, 10.0, 50.0, 30.0]);
+        assert!(same(&out[2]) && out[2].bounds() == [30.0, 110.0, 50.0, 130.0]);
+        // reaching in from above: its upper half is left in place
+        assert!(!same(&out[3]) && out[3].bounds() == [30.0, 70.0, 50.0, 80.0]);
+        // reaching in from below: its lower half is left, right under the cut
+        assert!(!same(&out[4]) && out[4].bounds() == [30.0, 80.0, 50.0, 90.0]);
+    }
+
+    #[test]
+    fn a_torn_cut_leaves_a_ragged_gap() {
+        let img = RgbaImage::from_pixel(400, 300, Rgba(RED));
+        let (shapes, frame) = opened(&img);
+        let cut = Cut { rows: true, from: 100.0, to: 200.0, edge: CutEdge::Torn };
+        let (shapes, frame) = cut_out(&shapes, frame, &cut).unwrap();
+        // the gap is 2.2% of the shorter side: 7 of the 100 lines are left as the gap
+        assert_eq!(frame, [0, 0, 400, 207]);
+        let out = render(&shapes, frame, Color32::TRANSPARENT, &Settings::default()).0;
+        let red = |x: u32, y: u32| out.get_pixel(x, y).0 == RED;
+        // well away from the cut nothing changed
+        assert!((0..400).all(|x| red(x, 88) && red(x, 118)));
+        // in the gap the sheet shows through in every column, and never the full red
+        let mut depths = std::collections::BTreeSet::new();
+        for x in 0..400 {
+            let clear: Vec<u32> = (90..116).filter(|y| !red(x, *y)).collect();
+            assert!(clear.len() >= 7, "column {x}: {clear:?}");
+            depths.insert(clear[0]);
+        }
+        // the edge is not a straight line
+        assert!(depths.len() >= 3, "{depths:?}");
+    }
+
+    #[test]
+    fn a_cut_that_would_leave_nothing_is_refused() {
+        let img = RgbaImage::from_pixel(50, 50, Rgba(RED));
+        let (shapes, frame) = opened(&img);
+        assert!(cut_out(&shapes, frame, &Cut { rows: true, from: -10.0, to: 500.0, edge: CutEdge::Straight }).is_none());
+        assert!(cut_out(&shapes, frame, &Cut { rows: true, from: 20.2, to: 20.4, edge: CutEdge::Straight }).is_none());
+        // a band drawn past the sheet's edge takes only what is on the sheet
+        let (_, frame) = cut_out(&shapes, frame, &Cut { rows: false, from: 30.0, to: 900.0, edge: CutEdge::Straight }).unwrap();
+        assert_eq!(frame, [0, 0, 30, 50]);
+    }
+
+    #[test]
+    fn a_stronger_censor_leaves_fewer_and_larger_squares() {
+        // a picture with a different colour in every pixel
+        let pic = picture(240, 120, |x, y| [x as u8, (y * 2) as u8, ((x * 7 + y * 3) % 256) as u8, 255]);
+        let colours = |block: f32| {
+            let shapes = [Shape::Image { a: [0.0, 0.0], b: [240.0, 120.0], pic: pic.clone(), src: [0.0, 0.0, 240.0, 120.0], angle: 0.0 }, Shape::Censor { a: [0.0, 0.0], b: [240.0, 120.0], block, angle: 0.0 }];
+            let pm = annotate(&shapes, [0, 0, 240, 120], Color32::WHITE);
+            pm.pixels().iter().map(|p| [p.red(), p.green(), p.blue()]).collect::<std::collections::BTreeSet<_>>().len()
+        };
+        // 240 by 120 in squares of 4, of 12 and of 40
+        assert_eq!((colours(4.0), colours(12.0), colours(40.0)), (1800, 200, 18));
+    }
+
+    fn note(text: &str, area: P) -> Shape {
+        Shape::Text { pos: [100.0, 100.0], text: text.into(), color: Color32::BLACK, size: 20.0, fill: Color32::WHITE, outline: Color32::TRANSPARENT, font: FontChoice::Sans, area, angle: 0.0 }
+    }
+
+    fn width_of(text: &str) -> f32 {
+        measure_text(text, 20.0, FontChoice::Sans).0
+    }
+
+    #[test]
+    fn lines_too_wide_for_the_box_are_broken_between_words() {
+        let wide = width_of("one two") + 1.0;
+        assert_eq!(wrap_text("one two three four", 20.0, FontChoice::Sans, wide), "one two\nthree\nfour");
+        // a line that fits is left alone, at its own width too
+        assert_eq!(wrap_text("one two", 20.0, FontChoice::Sans, width_of("one two")), "one two");
+        // the lines the writer broke stay broken, empty ones included
+        assert_eq!(wrap_text("one\n\ntwo three four", 20.0, FontChoice::Sans, wide), "one\n\ntwo\nthree\nfour");
+        // every line fits the box
+        let text = wrap_text("Перенос строк работает и для длинных русских предложений", 20.0, FontChoice::Sans, 150.0);
+        assert!(text.lines().count() > 2);
+        assert!(text.lines().all(|l| width_of(l) <= 150.5), "{text}");
+        assert_eq!(text.replace('\n', " "), "Перенос строк работает и для длинных русских предложений");
+    }
+
+    #[test]
+    fn a_word_wider_than_the_box_is_broken_inside() {
+        let text = wrap_text("Достопримечательность", 20.0, FontChoice::Sans, 60.0);
+        assert!(text.lines().count() > 2, "{text}");
+        assert!(text.lines().all(|l| width_of(l) <= 60.5), "{text}");
+        assert_eq!(text.replace('\n', ""), "Достопримечательность");
+        // a box narrower than a letter still takes a letter a line
+        assert_eq!(wrap_text("абв г", 20.0, FontChoice::Sans, 1.0), "а\nб\nв\nг");
+        // a word that follows a gap goes down whole before it is broken
+        let text = wrap_text("я Достопримечательность", 20.0, FontChoice::Sans, 60.0);
+        assert!(text.starts_with("я\n"), "{text}");
+    }
+
+    #[test]
+    fn a_text_with_no_box_takes_the_size_of_its_lines() {
+        let (w, h) = measure_text("one two three", 20.0, FontChoice::Sans);
+        assert_eq!(note("one two three", [0.0, 0.0]).bounds(), [94.0, 94.0, 100.0 + w + 6.0, 100.0 + h + 6.0]);
+    }
+
+    #[test]
+    fn a_box_sets_the_width_and_is_never_lower_than_its_lines() {
+        let (_, line) = measure_text("one", 20.0, FontChoice::Sans);
+        let lines = measure_text("one\ntwo\nthree", 20.0, FontChoice::Sans).1;
+        // the box is wider and higher than the text: it keeps its own size
+        assert_eq!(note("one", [300.0, 200.0]).bounds(), [94.0, 94.0, 406.0, 306.0]);
+        // too low for its three lines: it grows down to hold them
+        let b = note("one two three", [width_of("three") + 1.0, 5.0]).bounds();
+        assert_eq!(b[3], 100.0 + lines + 6.0);
+        assert!(lines > line * 2.5);
+        // the fill covers the box, the letters start at its top left
+        let pm = annotate(&[note("one", [300.0, 200.0])], [0, 0, 500, 400], Color32::from_rgb(0, 0, 255));
+        assert_eq!(rgb(&pm, 380, 280), [255, 255, 255]);
+        assert_eq!(rgb(&pm, 420, 280), [0, 0, 255]);
+        assert!((100..140).any(|x| (100..125).any(|y| rgb(&pm, x, y) == [0, 0, 0])));
+        assert!((250..400).all(|x| (150..300).all(|y| rgb(&pm, x, y) == [255, 255, 255])));
+    }
+
+    #[test]
+    fn a_handle_of_a_text_changes_its_box_and_not_its_letters() {
+        let mut s = note("one two three four five", [0.0, 0.0]);
+        let b = s.bounds();
+        // a handle let go where it was caught changes nothing that shows
+        for k in 0..8 {
+            let mut same = s.clone();
+            resize_text(&mut same, k, handle_points(b)[k as usize]);
+            let nb = same.bounds();
+            assert!((0..4).all(|i| (nb[i] - b[i]).abs() < 0.01), "handle {k}: {nb:?} and {b:?}");
+        }
+        // the right side pulled in: narrower, more lines, the top left stays
+        resize_text(&mut s, 5, [200.0, 0.0]);
+        let n = s.bounds();
+        assert_eq!([n[0], n[1], n[2]], [94.0, 94.0, 200.0]);
+        assert!(n[3] > b[3] + 20.0);
+        let Shape::Text { size, area, .. } = &s else { unreachable!() };
+        assert_eq!((*size, area[1]), (20.0, 0.0));
+        // the bottom pulled down: higher, the width stays
+        resize_text(&mut s, 6, [0.0, 400.0]);
+        assert_eq!(s.bounds(), [94.0, 94.0, 200.0, 400.0]);
+        // the top pulled far down: the box stops at its lines and the bottom stays
+        resize_text(&mut s, 4, [0.0, 390.0]);
+        let low = s.bounds();
+        assert_eq!(low[3], 400.0);
+        assert!((low[3] - low[1] - (n[3] - n[1])).abs() < 0.01, "{low:?} {n:?}");
+        // wider again: the lines join, and the box, left that low, follows them
+        resize_text(&mut s, 5, [900.0, 0.0]);
+        let wide = s.bounds();
+        assert!((wide[3] - wide[1] - (b[3] - b[1])).abs() < 0.01, "{wide:?} {b:?}");
+        // the left side moves the left edge and leaves the right one
+        resize_text(&mut s, 7, [500.0, 0.0]);
+        let left = s.bounds();
+        assert!((left[0] - 500.0).abs() < 0.01 && (left[2] - 900.0).abs() < 0.01, "{left:?}");
+        // it does not get narrower than a letter with its margins
+        resize_text(&mut s, 5, [-900.0, 0.0]);
+        let narrow = s.bounds();
+        assert!((narrow[2] - narrow[0] - 32.0).abs() < 0.01, "{narrow:?}");
+    }
+
+    fn turned_note(text: &str, area: P, angle: f32) -> Shape {
+        let mut s = note(text, area);
+        if let Shape::Text { angle: a, .. } = &mut s {
+            *a = angle;
+        }
+        s
+    }
+
+    /// The smallest box around the pixels of `pm` for which `ink` holds.
+    fn ink_box(pm: &sk::Pixmap, ink: impl Fn([u8; 3]) -> bool) -> [u32; 4] {
+        let mut b = [u32::MAX, u32::MAX, 0, 0];
+        for y in 0..pm.height() {
+            for x in 0..pm.width() {
+                if ink(rgb(pm, x, y)) {
+                    b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+                }
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn a_point_turns_clockwise_as_the_drawing_does() {
+        let near = |a: P, b: P| (a[0] - b[0]).abs() < 0.001 && (a[1] - b[1]).abs() < 0.001;
+        // a quarter clockwise takes "to the right" to "down", the sheet counting down
+        assert!(near(turned([110.0, 50.0], [100.0, 50.0], 90.0), [100.0, 60.0]));
+        assert!(near(turned([110.0, 50.0], [100.0, 50.0], -90.0), [100.0, 40.0]));
+        assert!(near(turned(turned([7.0, 3.0], [1.0, 2.0], 37.0), [1.0, 2.0], -37.0), [7.0, 3.0]));
+        // and it is the turn the drawing library makes
+        for angle in [30.0, 90.0, -45.0, 200.0] {
+            let mut p = sk::Point::from_xy(110.0, 70.0);
+            sk::Transform::from_rotate_at(angle, 100.0, 50.0).map_point(&mut p);
+            assert!(near(turned([110.0, 70.0], [100.0, 50.0], angle), [p.x, p.y]), "{angle}");
+        }
+        // no "-0" is ever shown
+        assert!(normal_angle(-0.0).is_sign_positive() && normal_angle(-0.4f32.round()).is_sign_positive() && format!("{:.0}", normal_angle(-0.0)) == "0");
+        assert_eq!([normal_angle(190.0), normal_angle(-190.0), normal_angle(180.0), normal_angle(-180.0), normal_angle(720.0), normal_angle(45.0)], [-170.0, 170.0, 180.0, 180.0, 0.0, 45.0]);
+    }
+
+    #[test]
+    fn the_outlines_of_the_letters_lie_where_the_letters_are_drawn() {
+        let text = "Hg Жщ\nline two";
+        let mut drawn = sk::Pixmap::new(300, 120).unwrap();
+        drawn.fill(sk::Color::WHITE);
+        let mut filled = drawn.clone();
+        draw_text(&mut drawn, text, 20.0, 15.0, 30.0, FontChoice::Sans, Color32::BLACK);
+        let path = text_path(text, 20.0, 15.0, 30.0, FontChoice::Sans).unwrap();
+        filled.fill_path(&path, &paint_of(Color32::BLACK), sk::FillRule::Winding, sk::Transform::identity(), None);
+        let dark = |c: [u8; 3]| c[0] < 128;
+        let (a, b) = (ink_box(&drawn, dark), ink_box(&filled, dark));
+        assert!((0..4).all(|k| a[k].abs_diff(b[k]) <= 1), "{a:?} and {b:?}");
+        // the same letters, not only the same room: as much ink, and in the same places
+        let ink = |pm: &sk::Pixmap, x: u32, y: u32| 255 - rgb(pm, x, y)[0] as i64;
+        let all = || (0..120u32).flat_map(|y| (0..300u32).map(move |x| (x, y)));
+        let (a, b): (i64, i64) = (all().map(|(x, y)| ink(&drawn, x, y)).sum(), all().map(|(x, y)| ink(&filled, x, y)).sum());
+        let apart: i64 = all().map(|(x, y)| (ink(&drawn, x, y) - ink(&filled, x, y)).abs()).sum();
+        assert!(a > 200_000 && (a - b).abs() * 50 < a && apart * 10 < a, "ink {a} and {b}, apart {apart}");
+    }
+
+    #[test]
+    fn a_turned_text_is_drawn_turned_about_the_middle_of_its_frame() {
+        // a box 200 wide and 40 high with a white fill, on blue; its middle is at (200, 120)
+        let blue = Color32::from_rgb(0, 0, 255);
+        let white = |c: [u8; 3]| c == [255, 255, 255];
+        let upright = annotate(&[turned_note("", [200.0, 40.0], 0.0)], [0, 0, 400, 300], blue);
+        let quarter = annotate(&[turned_note("", [200.0, 40.0], 90.0)], [0, 0, 400, 300], blue);
+        let (u, q) = (ink_box(&upright, white), ink_box(&quarter, white));
+        // lying it is 210 by 46; a quarter turn makes it 46 by 210 about the same middle
+        assert_eq!(u, [95, 97, 304, 142]);
+        assert!(q[0].abs_diff(177) <= 1 && q[1].abs_diff(15) <= 1 && q[2].abs_diff(222) <= 1 && q[3].abs_diff(224) <= 1, "{q:?}");
+        // the letters turn with it: at 90° the first line runs down the right side
+        let text = annotate(&[turned_note("lllllllllll", [200.0, 40.0], 90.0)], [0, 0, 400, 300], blue);
+        let k = ink_box(&text, |c| c[2] < 100);
+        assert!(k[0] > 200 && k[3] - k[1] > 2 * (k[2] - k[0]), "{k:?}");
+        // turned a little, the edges are smooth and the frame is the room of the turned box
+        let b = turned_note("", [200.0, 40.0], 30.0).bounds();
+        let (hw, hh) = (106.0f32, 26.0f32);
+        let (sin, cos) = 30f32.to_radians().sin_cos();
+        let (ew, eh) = (hw * cos + hh * sin, hw * sin + hh * cos);
+        assert!((b[0] - (200.0 - ew)).abs() < 0.01 && (b[3] - (120.0 + eh)).abs() < 0.01, "{b:?}");
+    }
+
+    #[test]
+    fn a_turned_text_is_caught_by_its_turned_frame() {
+        // 212 by 52 about (200, 120), turned by 45°
+        let s = turned_note("", [200.0, 40.0], 45.0);
+        assert!(s.hit([200.0, 120.0], 0.0));
+        // along the turned box, far from where the upright one would reach
+        assert!(s.hit([200.0 + 60.0, 120.0 + 60.0], 0.0));
+        assert!(!s.hit([200.0 + 60.0, 120.0 - 60.0], 2.0));
+        // the corners of the upright room around it are empty
+        let b = s.bounds();
+        assert!(!s.hit([b[0] + 5.0, b[1] + 5.0], 2.0) && !s.hit([b[2] - 5.0, b[1] + 5.0], 2.0));
+        // an upright text is caught as before
+        let s = turned_note("", [200.0, 40.0], 0.0);
+        assert!(s.hit([95.0, 95.0], 0.0) && !s.hit([93.0, 95.0], 0.0) && s.hit([93.0, 95.0], 2.0));
+    }
+
+    #[test]
+    fn a_turned_text_is_resized_along_its_own_sides() {
+        let across = [3usize, 2, 1, 0, 2, 0, 0, 1];
+        let near = |a: P, b: P| (a[0] - b[0]).hypot(a[1] - b[1]) < 0.02;
+        for angle in [30.0f32, 90.0, -45.0, 135.0, 180.0] {
+            let s = turned_note("one two three four five", [0.0, 0.0], angle);
+            let (r, _) = s.text_frame().unwrap();
+            let c = middle(r);
+            let handles = handle_points(r).map(|h| turned(h, c, angle));
+            let corners = frame_corners(r, angle);
+            for k in 0..8u8 {
+                // a handle let go where it was caught changes nothing that shows
+                let mut same = s.clone();
+                resize_text(&mut same, k, handles[k as usize]);
+                let (nr, _) = same.text_frame().unwrap();
+                assert!((0..4).all(|i| (nr[i] - r[i]).abs() < 0.02), "{angle}° handle {k}: {nr:?} and {r:?}");
+                // pulled outwards along the frame's own way, the corner across stays on the sheet
+                let out = [handles[k as usize][0] - c[0], handles[k as usize][1] - c[1]];
+                let mut pulled = s.clone();
+                for step in 1..=40 {
+                    let t = step as f32 * 0.02;
+                    resize_text(&mut pulled, k, [handles[k as usize][0] + out[0] * t, handles[k as usize][1] + out[1] * t]);
+                }
+                let (pr, _) = pulled.text_frame().unwrap();
+                assert!(near(frame_corners(pr, angle)[across[k as usize]], corners[across[k as usize]]), "{angle}° handle {k}");
+                // and the box did grow, the way that handle grows it
+                let (dw, dh) = ((pr[2] - pr[0]) - (r[2] - r[0]), (pr[3] - pr[1]) - (r[3] - r[1]));
+                assert!(if matches!(k, 4 | 6) { dw.abs() < 0.02 && dh > 5.0 } else { dw > 5.0 }, "{angle}° handle {k}: {dw} {dh}");
+            }
+            // the right side pulled in towards the middle: narrower, more lines, the top left stays
+            let mut narrow = s.clone();
+            resize_text(&mut narrow, 5, turned([r[0] + 110.0, c[1]], c, angle));
+            let (nr, _) = narrow.text_frame().unwrap();
+            assert!((nr[2] - nr[0] - 110.0).abs() < 0.02 && nr[3] - nr[1] > r[3] - r[1] + 20.0, "{angle}°: {nr:?}");
+            assert!(near(frame_corners(nr, angle)[0], corners[0]), "{angle}°");
+        }
+    }
+
+    #[test]
+    fn the_round_handle_turns_a_text_to_where_the_pointer_is() {
+        fn turn_text(s: &mut Shape, p: P, steps: bool) {
+            if let Some((turned, _)) = turn_shape(s, p, steps) {
+                *s = turned;
+            }
+        }
+        let mut s = note("one two", [0.0, 0.0]);
+        let c = middle(s.text_frame().unwrap().0);
+        let angle = |s: &Shape| s.text_frame().unwrap().1;
+        // straight above the middle is upright; to the right a quarter clockwise
+        turn_text(&mut s, [c[0], c[1] - 80.0], false);
+        assert_eq!(angle(&s), 0.0);
+        turn_text(&mut s, [c[0] + 80.0, c[1]], false);
+        assert_eq!(angle(&s), 90.0);
+        turn_text(&mut s, [c[0], c[1] + 80.0], false);
+        assert_eq!(angle(&s), 180.0);
+        turn_text(&mut s, [c[0] - 80.0, c[1]], false);
+        assert_eq!(angle(&s), -90.0);
+        turn_text(&mut s, [c[0] + 80.0, c[1] - 80.0], false);
+        assert_eq!(angle(&s), 45.0);
+        // whole degrees by hand, steps of fifteen when asked
+        turn_text(&mut s, [c[0] + 30.0, c[1] - 80.0], false);
+        assert_eq!(angle(&s), 21.0);
+        turn_text(&mut s, [c[0] + 30.0, c[1] - 80.0], true);
+        assert_eq!(angle(&s), 15.0);
+        // the middle stays where it was, whatever the angle
+        let now = middle(s.text_frame().unwrap().0);
+        assert_eq!(now, c);
+        // a pointer on the middle itself says nothing
+        turn_text(&mut s, c, false);
+        assert_eq!(angle(&s), 15.0);
+    }
+
+    #[test]
+    fn a_turned_text_stays_where_it_starts_when_what_it_says_changes() {
+        let start = |s: &Shape| {
+            let Shape::Text { pos, .. } = s else { unreachable!() };
+            let (r, angle) = s.text_frame().unwrap();
+            turned(*pos, middle(r), angle)
+        };
+        let near = |a: P, b: P| (a[0] - b[0]).hypot(a[1] - b[1]) < 0.02;
+        for angle in [0.0f32, 30.0, 90.0, -45.0, 180.0] {
+            let s = turned_note("one two", [0.0, 0.0], angle);
+            let was = start(&s);
+            // more words, another line, larger letters, another font, a box: the start stays
+            let changes: [fn(&mut Shape); 5] = [
+                |s| if let Shape::Text { text, .. } = s { text.push_str(" three four five") },
+                |s| if let Shape::Text { text, .. } = s { text.push_str("\nand a second line") },
+                |s| if let Shape::Text { size, .. } = s { *size = 44.0 },
+                |s| if let Shape::Text { font, .. } = s { *font = FontChoice::Mono },
+                |s| if let Shape::Text { area, .. } = s { *area = [40.0, 300.0] },
+            ];
+            for (n, change) in changes.into_iter().enumerate() {
+                let mut edited = s.clone();
+                edit_text(&mut edited, change);
+                assert!(near(start(&edited), was), "{angle}°, change {n}");
+                assert_ne!(edited.text_frame().unwrap().0, s.text_frame().unwrap().0, "{angle}°, change {n}");
+                // without the care a turned text slides: that is what the care is for
+                let mut plain = s.clone();
+                change(&mut plain);
+                assert_eq!(near(start(&plain), was), angle == 0.0, "{angle}°, change {n}");
+            }
+        }
+        // an upright text is not touched at all
+        let mut s = note("one two", [0.0, 0.0]);
+        edit_text(&mut s, |s| if let Shape::Text { text, .. } = s { text.push_str(" three") });
+        let Shape::Text { pos, .. } = s else { unreachable!() };
+        assert_eq!(pos, [100.0, 100.0]);
+    }
+
+    fn close(a: P, b: P) -> bool {
+        (a[0] - b[0]).hypot(a[1] - b[1]) < 0.02
+    }
+
+    fn square(angle: f32) -> Shape {
+        Shape::Rect { a: [100.0, 100.0], b: [200.0, 200.0], color: Color32::TRANSPARENT, width: 0.0, fill: Color32::from_rgb(255, 0, 0), angle }
+    }
+
+    #[test]
+    fn a_square_turned_by_half_a_quarter_stands_on_its_corner() {
+        let red = |c: [u8; 3]| c == [255, 0, 0];
+        let upright = annotate(&[square(0.0)], [0, 0, 300, 300], Color32::WHITE);
+        assert_eq!(ink_box(&upright, red), [100, 100, 199, 199]);
+        let diamond = annotate(&[square(45.0)], [0, 0, 300, 300], Color32::WHITE);
+        // a hundred across, its diagonal is 141: from 79 to 221 about the same middle
+        let b = ink_box(&diamond, red);
+        assert!(b[0].abs_diff(81) <= 2 && b[1].abs_diff(81) <= 2 && b[2].abs_diff(218) <= 2 && b[3].abs_diff(218) <= 2, "{b:?}");
+        // red in the middle and at the top corner, white where the square's own corners were
+        assert_eq!(rgb(&diamond, 150, 150), [255, 0, 0]);
+        assert_eq!(rgb(&diamond, 150, 86), [255, 0, 0]);
+        assert_eq!(rgb(&diamond, 104, 104), [255, 255, 255]);
+        // the room it takes and where it is caught follow the turn
+        let s = square(45.0);
+        let r = s.bounds();
+        assert!((r[0] - (150.0 - 50.0 * 2f32.sqrt())).abs() < 0.01 && (r[3] - (150.0 + 50.0 * 2f32.sqrt())).abs() < 0.01, "{r:?}");
+        assert!(s.hit([150.0, 85.0], 0.0) && !s.hit([104.0, 104.0], 2.0) && square(0.0).hit([104.0, 104.0], 0.0));
+        // an oval and its outline turn too: lying it is wide, turned a quarter it is tall
+        let oval = |angle| Shape::Oval { a: [60.0, 120.0], b: [240.0, 180.0], color: Color32::from_rgb(255, 0, 0), width: 4.0, fill: Color32::TRANSPARENT, angle };
+        let (lying, standing) = (annotate(&[oval(0.0)], [0, 0, 300, 300], Color32::WHITE), annotate(&[oval(90.0)], [0, 0, 300, 300], Color32::WHITE));
+        let (l, t) = (ink_box(&lying, red), ink_box(&standing, red));
+        assert!(l[2] - l[0] > 170 && l[3] - l[1] < 70 && t[3] - t[1] > 170 && t[2] - t[0] < 70, "{l:?} {t:?}");
+    }
+
+    #[test]
+    fn a_turned_picture_shows_its_own_content_turned() {
+        // the left half red, the right half blue; 80 by 40 about (100, 100)
+        let pic = picture(80, 40, |x, _| if x < 40 { RED } else { BLUE });
+        let at = |angle: f32| {
+            let s = Shape::Image { a: [60.0, 80.0], b: [140.0, 120.0], pic: pic.clone(), src: [0.0, 0.0, 80.0, 40.0], angle };
+            annotate(&[s], [0, 0, 200, 200], Color32::WHITE)
+        };
+        let (red, blue, white) = ([255, 0, 0], [0, 0, 255], [255, 255, 255]);
+        let up = at(0.0);
+        assert_eq!([rgb(&up, 70, 100), rgb(&up, 130, 100), rgb(&up, 100, 70)], [red, blue, white]);
+        // a quarter clockwise: what was left is at the top, what was right at the bottom
+        let quarter = at(90.0);
+        assert_eq!([rgb(&quarter, 100, 70), rgb(&quarter, 100, 130), rgb(&quarter, 70, 100), rgb(&quarter, 130, 100)], [red, blue, white, white]);
+        // half a turn: left and right change places
+        let half = at(180.0);
+        assert_eq!([rgb(&half, 70, 100), rgb(&half, 130, 100), rgb(&half, 100, 70)], [blue, red, white]);
+        // a quarter the other way
+        let back = at(-90.0);
+        assert_eq!([rgb(&back, 100, 70), rgb(&back, 100, 130)], [blue, red]);
+        // a part of the picture, enlarged and turned: only that part shows
+        let part = Shape::Image { a: [60.0, 80.0], b: [140.0, 120.0], pic: pic.clone(), src: [0.0, 0.0, 40.0, 20.0], angle: 90.0 };
+        let pm = annotate(&[part], [0, 0, 200, 200], Color32::WHITE);
+        assert_eq!([rgb(&pm, 100, 70), rgb(&pm, 100, 130)], [red, red]);
+    }
+
+    #[test]
+    fn a_turned_censor_block_hides_what_lies_under_its_turned_frame() {
+        // a different colour in every pixel
+        let pic = picture(200, 200, |x, y| [x as u8, y as u8, ((x * 7 + y * 3) % 256) as u8, 255]);
+        let under = Shape::Image { a: [0.0, 0.0], b: [200.0, 200.0], pic, src: [0.0, 0.0, 200.0, 200.0], angle: 0.0 };
+        let plain = annotate(std::slice::from_ref(&under), [0, 0, 200, 200], Color32::WHITE);
+        let block = Shape::Censor { a: [50.0, 80.0], b: [150.0, 120.0], block: 10.0, angle: 45.0 };
+        let pm = annotate(&[under, block.clone()], [0, 0, 200, 200], Color32::WHITE);
+        let mut inside = std::collections::BTreeSet::new();
+        for y in 0..200u32 {
+            for x in 0..200u32 {
+                let changed = rgb(&pm, x, y) != rgb(&plain, x, y);
+                let within = block.hit([x as f32 + 0.5, y as f32 + 0.5], 0.0);
+                // nothing outside the turned frame is touched, the upright room around it included
+                assert!(within || !changed, "({x}, {y})");
+                if within {
+                    inside.insert(rgb(&pm, x, y));
+                }
+            }
+        }
+        // 100 by 40 in squares of 10: forty squares, each of one colour
+        assert_eq!(inside.len(), 40);
+        // and the squares run along the block: two pixels a step apart along its long side
+        // share a square, two as far apart across it do not
+        let step = 2f32.sqrt() / 2.0;
+        let on = |along: f32, across: f32| rgb(&pm, (100.0 + (along - across) * step) as u32, (100.0 + (along + across) * step) as u32);
+        assert_eq!(on(1.0, 5.0), on(8.0, 5.0));
+        assert_ne!(on(1.0, 5.0), on(1.0, -5.0));
+    }
+
+    #[test]
+    fn strokes_and_lines_are_turned_by_moving_their_points() {
+        // a line from left to right, turned a quarter about its middle, runs from top to bottom
+        let line = Shape::Line { a: [100.0, 200.0], b: [300.0, 200.0], color: Color32::BLACK, width: 4.0 };
+        let (down, shown) = turn_shape(&line, [400.0, 200.0], false).unwrap();
+        let Shape::Line { a, b, .. } = down else { unreachable!() };
+        assert!(shown == 90.0 && close(a, [200.0, 100.0]) && close(b, [200.0, 300.0]), "{a:?} {b:?}");
+        // an arrow keeps its length and its middle at any angle
+        let arrow = Shape::Arrow { a: [100.0, 200.0], b: [300.0, 240.0], color: Color32::BLACK, width: 4.0 };
+        for to in [[250.0, 100.0], [100.0, 300.0], [50.0, 220.0]] {
+            let (t, _) = turn_shape(&arrow, to, false).unwrap();
+            let Shape::Arrow { a, b, .. } = t else { unreachable!() };
+            assert!(((a[0] - b[0]).hypot(a[1] - b[1]) - 200f32.hypot(40.0)).abs() < 0.01);
+            assert!(close([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0], [200.0, 220.0]));
+        }
+        // a stroke goes round the middle of its frame, every point of it
+        let pen = Shape::Pen { pts: vec![[100.0, 100.0], [200.0, 100.0], [200.0, 160.0]], color: Color32::BLACK, width: 6.0 };
+        let (t, shown) = turn_shape(&pen, [150.0, 400.0], false).unwrap();
+        let Shape::Pen { pts, .. } = &t else { unreachable!() };
+        assert!(shown == 180.0 && close(pts[0], [200.0, 160.0]) && close(pts[1], [100.0, 160.0]) && close(pts[2], [100.0, 100.0]), "{pts:?}");
+        // steps of fifteen
+        let (_, shown) = turn_shape(&pen, [150.0 + 40.0, 130.0 - 100.0], true).unwrap();
+        assert_eq!(shown, 15.0);
+        // always from the shape as it was caught: a long way round ends where one step does
+        let mut last = pen.clone();
+        for k in 0..=360 {
+            let a = (k as f32).to_radians();
+            last = turn_shape(&pen, [150.0 + 200.0 * a.sin(), 130.0 - 200.0 * a.cos()], false).unwrap().0;
+        }
+        let Shape::Pen { pts: round, .. } = &last else { unreachable!() };
+        let Shape::Pen { pts: orig, .. } = &pen else { unreachable!() };
+        assert!(round.iter().zip(orig).all(|(a, b)| close(*a, *b)), "{round:?}");
+        // a shape that keeps an angle gets the angle and stays between the same two points
+        let (t, shown) = turn_shape(&square(0.0), [250.0, 50.0], false).unwrap();
+        let Shape::Rect { a, b, angle, .. } = t else { unreachable!() };
+        assert_eq!((a, b, angle, shown), ([100.0, 100.0], [200.0, 200.0], 45.0, 45.0));
+        // a numbered marker is not turned
+        let number = Shape::Number { pos: [50.0, 50.0], radius: 10.0, color: Color32::BLACK, fill: Color32::WHITE, border: Color32::BLACK };
+        assert!(turn_shape(&number, [90.0, 50.0], false).is_none());
+    }
+
+    #[test]
+    fn a_turned_picture_is_resized_along_its_own_sides() {
+        let pic = picture(80, 40, |_, _| RED);
+        let across = [3usize, 2, 1, 0, 2, 0, 0, 1];
+        for angle in [0.0f32, 30.0, 90.0, -45.0, 135.0, 180.0] {
+            let s = Shape::Image { a: [100.0, 100.0], b: [260.0, 180.0], pic: pic.clone(), src: [0.0, 0.0, 80.0, 40.0], angle };
+            let (r, _) = s.frame();
+            let c = middle(r);
+            let handles = handle_points(r).map(|h| turned(h, c, angle));
+            let corners = frame_corners(r, angle);
+            for k in 0..8u8 {
+                // a handle let go where it was caught changes nothing
+                let mut same = s.clone();
+                resize_picture(&mut same, k, handles[k as usize], true, 8.0);
+                assert!((0..4).all(|i| (same.frame().0[i] - r[i]).abs() < 0.02), "{angle}° handle {k}");
+                // pulled outwards in many small steps: larger, and the corner across stays
+                let out = [handles[k as usize][0] - c[0], handles[k as usize][1] - c[1]];
+                let mut pulled = s.clone();
+                for step in 1..=40 {
+                    let t = step as f32 * 0.02;
+                    resize_picture(&mut pulled, k, [handles[k as usize][0] + out[0] * t, handles[k as usize][1] + out[1] * t], true, 8.0);
+                }
+                let pr = pulled.frame().0;
+                assert!(close(frame_corners(pr, angle)[across[k as usize]], corners[across[k as usize]]), "{angle}° handle {k}");
+                assert!((pr[2] - pr[0]) * (pr[3] - pr[1]) > 160.0 * 80.0 * 1.3, "{angle}° handle {k}: {pr:?}");
+                assert_eq!(pulled.angle(), angle);
+            }
+            // a corner keeps the proportions, a side does not
+            let mut wide = s.clone();
+            resize_picture(&mut wide, 5, turned([r[2] + 80.0, c[1]], c, angle), true, 8.0);
+            let wr = wide.frame().0;
+            assert!((wr[2] - wr[0] - 240.0).abs() < 0.02 && (wr[3] - wr[1] - 80.0).abs() < 0.02, "{angle}°: {wr:?}");
+        }
+    }
+
+    #[test]
+    fn an_end_of_a_turned_shape_goes_to_the_pointer_and_the_other_stays() {
+        for angle in [0.0f32, 30.0, 45.0, 90.0, -120.0] {
+            let s = Shape::Rect { a: [100.0, 100.0], b: [260.0, 180.0], color: Color32::BLACK, width: 4.0, fill: Color32::TRANSPARENT, angle };
+            let c = middle(s.frame().0);
+            let ends = |s: &Shape| {
+                let Shape::Rect { a, b, .. } = s else { unreachable!() };
+                let c = middle(s.frame().0);
+                [turned(*a, c, s.angle()), turned(*b, c, s.angle())]
+            };
+            let was = ends(&s);
+            for second in [false, true] {
+                let (pulled, kept) = if second { (1, 0) } else { (0, 1) };
+                // let go where it was caught: nothing changes
+                let mut same = s.clone();
+                resize_ends(&mut same, second, was[pulled]);
+                assert!(close(ends(&same)[0], was[0]) && close(ends(&same)[1], was[1]), "{angle}°");
+                // pulled away in steps: the end is under the pointer, the other where it was
+                let mut t = s.clone();
+                let mut to = was[pulled];
+                for _ in 0..30 {
+                    to = [to[0] + 3.0, to[1] - 2.0];
+                    resize_ends(&mut t, second, to);
+                }
+                let now = ends(&t);
+                assert!(close(now[pulled], to) && close(now[kept], was[kept]), "{angle}° {second}: {now:?}");
+                assert_eq!(t.angle(), angle);
+            }
+            let _ = c;
+        }
+        // a line has no angle: its end simply goes to the pointer
+        let mut line = Shape::Line { a: [10.0, 10.0], b: [50.0, 10.0], color: Color32::BLACK, width: 2.0 };
+        resize_ends(&mut line, true, [70.0, 40.0]);
+        let Shape::Line { a, b, .. } = line else { unreachable!() };
+        assert_eq!((a, b), ([10.0, 10.0], [70.0, 40.0]));
+    }
+
+    #[test]
+    fn what_is_kept_of_a_turned_picture_stays_where_it_was() {
+        let pic = picture(200, 100, |_, _| RED);
+        // where the pixel `q` of the picture shows on the sheet
+        let shows = |s: &Shape, q: P| {
+            let Shape::Image { a, b, src, angle, .. } = s else { unreachable!() };
+            let (kx, ky) = ((b[0] - a[0]) / (src[2] - src[0]), (b[1] - a[1]) / (src[3] - src[1]));
+            turned([a[0] + (q[0] - src[0]) * kx, a[1] + (q[1] - src[1]) * ky], middle(s.frame().0), *angle)
+        };
+        for angle in [0.0f32, 30.0, 90.0, -45.0, 180.0] {
+            // drawn at twice its size
+            let s = Shape::Image { a: [100.0, 100.0], b: [500.0, 300.0], pic: pic.clone(), src: [0.0, 0.0, 200.0, 100.0], angle };
+            let mut cropped = s.clone();
+            crop_picture(&mut cropped, [120.0, 10.0, 190.0, 60.0]);
+            for q in [[120.0, 10.0], [190.0, 60.0], [150.0, 30.0]] {
+                assert!(close(shows(&cropped, q), shows(&s, q)), "{angle}°: {q:?}");
+            }
+            let Shape::Image { a, b, src, .. } = &cropped else { unreachable!() };
+            assert_eq!((*src, cropped.angle()), ([120.0, 10.0, 190.0, 60.0], angle));
+            assert!((b[0] - a[0] - 140.0).abs() < 0.01 && (b[1] - a[1] - 100.0).abs() < 0.01, "{angle}°");
+            // widened again, the picture is back exactly where it was
+            let mut back = cropped.clone();
+            crop_picture(&mut back, [0.0, 0.0, 200.0, 100.0]);
+            assert!(close(shows(&back, [0.0, 0.0]), shows(&s, [0.0, 0.0])) && close(shows(&back, [200.0, 100.0]), shows(&s, [200.0, 100.0])), "{angle}°");
+        }
+    }
+
+    #[test]
+    fn turned_shapes_turn_with_the_sheet_as_a_whole() {
+        // a sheet 300 by 200 with a turned square, a turned oval and a turned picture
+        let pic = picture(60, 30, |x, _| if x < 30 { RED } else { BLUE });
+        let shapes = vec![
+            Shape::Rect { a: [40.0, 40.0], b: [120.0, 100.0], color: Color32::BLACK, width: 4.0, fill: Color32::from_rgb(0, 200, 0), angle: 30.0 },
+            Shape::Oval { a: [150.0, 20.0], b: [270.0, 70.0], color: Color32::BLACK, width: 4.0, fill: Color32::TRANSPARENT, angle: -20.0 },
+            Shape::Image { a: [160.0, 110.0], b: [280.0, 170.0], pic, src: [0.0, 0.0, 60.0, 30.0], angle: 50.0 },
+        ];
+        let before = annotate(&shapes, [0, 0, 300, 200], Color32::WHITE);
+        for clockwise in [true, false] {
+            let mut turned_shapes = shapes.clone();
+            turn_shapes(&mut turned_shapes, clockwise, 300.0, 200.0);
+            let after = annotate(&turned_shapes, [0, 0, 200, 300], Color32::WHITE);
+            // the same drawing as the first, turned by a quarter: edges may differ by a shade
+            let mut off = 0;
+            for y in 0..200u32 {
+                for x in 0..300u32 {
+                    let (tx, ty) = if clockwise { (199 - y, x) } else { (y, 299 - x) };
+                    let (a, b) = (rgb(&before, x, y), rgb(&after, tx, ty));
+                    if (0..3).any(|k| a[k].abs_diff(b[k]) > 48) {
+                        off += 1;
+                    }
+                }
+            }
+            assert!(off < 120, "{clockwise}: {off} pixels differ");
+        }
+    }
+
+    #[test]
+    fn a_turned_shape_across_a_cut_moves_as_a_whole() {
+        let img = RgbaImage::from_pixel(400, 300, Rgba(RED));
+        let (mut shapes, frame) = opened(&img);
+        let turned_rect = Shape::Rect { a: [100.0, 150.0], b: [300.0, 250.0], color: Color32::BLACK, width: 2.0, fill: Color32::TRANSPARENT, angle: 30.0 };
+        shapes.push(turned_rect.clone());
+        // a band above its middle: the middle lies beyond the band and moves up by its height
+        let (out, _) = cut_out(&shapes, frame, &Cut { rows: true, from: 110.0, to: 150.0, edge: CutEdge::Straight }).unwrap();
+        let Shape::Rect { a, b, angle, .. } = out.last().unwrap() else { unreachable!() };
+        assert_eq!((*a, *b, *angle), ([100.0, 110.0], [300.0, 210.0], 30.0));
+        // an upright one is pulled by its two points, as it was
+        let Shape::Rect { angle, .. } = &mut shapes[1] else { unreachable!() };
+        *angle = 0.0;
+        let (out, _) = cut_out(&shapes, frame, &Cut { rows: true, from: 170.0, to: 210.0, edge: CutEdge::Straight }).unwrap();
+        let Shape::Rect { a, b, .. } = out.last().unwrap() else { unreachable!() };
+        assert_eq!((*a, *b), ([100.0, 150.0], [300.0, 210.0]));
     }
 }
