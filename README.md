@@ -81,8 +81,11 @@ The name is the Russian diminutive of "screenshot".
   two edges look: joined with no trace, straight with a gap, torn, cut in teeth, wavy or
   frayed, the last four with a gap as well. Teeth and waves fit into each other across the
   gap, the upper part throws a soft shadow into it, and the sheet shows through it: its
-  colour, or nothing when the sheet is clear. Shapes drawn over the picture are pulled
-  together with it.
+  colour, or nothing when the sheet is clear. The picture remembers where it was cut: a
+  later band across an earlier gap cuts the paper alone, so where two gaps cross the sheet
+  is bare and no shadow falls. A band that reaches the end of the sheet leaves its shaped
+  edge there, with its shadow under it. Shapes drawn over the picture are pulled together
+  with it.
 - **Zoom** — a picture opens at its real size, pixel for pixel, and is made smaller only
   when it does not fit into the window.
 - **Text extraction** — reads the text in a picture (or in its cropped part) with the built-in

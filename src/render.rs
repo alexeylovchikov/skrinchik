@@ -1988,7 +1988,10 @@ fn cut_picture(s: &Shape, rows: bool, lo: i32, hi: i32, gap: i32, look: EdgeLook
     });
     // and this one. With nothing below, the shadow has the gap alone to fade out in
     let reach = if lower > 0 { look.shadow } else { look.shadow.min(between) };
-    if upper > 0 && between > 0 && reach > 0 {
+    // a band that begins in the gap of an earlier cut, close under its edge, leaves that
+    // edge the one above the gap: it has its mark, and a second would double its shadow
+    let marked = marks.iter().any(|m| m.rows == rows && m.end <= upper && m.end > upper - look.amp - 2);
+    if upper > 0 && between > 0 && reach > 0 && !marked {
         marks.push(CutMark { rows, end: upper, amp: look.amp, len: reach, grain: look.edge == CutEdge::Torn });
     }
     // the part above the band stays where it was; a picture that began inside the band now
@@ -2783,6 +2786,25 @@ mod tests {
         let (out, new) = cut_out(&torn, frame, &Cut { rows: true, from: 150.0, to: 180.0, edge: CutEdge::Gap }).unwrap();
         assert!(matches!(marks(&out)[..], [a, b] if a.end == 100 && b.end == 150), "{:?}", marks(&out));
         assert!(under(&out, new, 200, 100) >= 40 && under(&out, new, 200, 150) >= 40);
+        // one that begins in its gap, right under its edge, leaves that edge with the one
+        // shadow it had: nowhere darker than the darkest of it was, and hardly any lighter
+        let shades = |shapes: &[Shape], frame: Frame| {
+            let out = render(shapes, frame, Color32::TRANSPARENT, &Settings::default()).0;
+            (0..400).map(|x| (92..125).map(|y| shade(&out, x, y)).max().unwrap()).collect::<Vec<u8>>()
+        };
+        let once = shades(&torn, frame);
+        let darkest = *once.iter().max().unwrap();
+        for from in [101.0, 103.0, 106.0] {
+            let (out, new) = cut_out(&torn, frame, &Cut { rows: true, from, to: 150.0, edge: CutEdge::Torn }).unwrap();
+            assert!(matches!(marks(&out)[..], [m] if m.end == 100), "from {from}: {:?}", marks(&out));
+            let twice = shades(&out, new);
+            assert!(twice.iter().all(|d| *d <= darkest + 2), "from {from}: {:?} over {darkest}", twice.iter().max());
+            assert!((0..400).filter(|x| twice[*x] + 2 >= once[*x]).count() >= 300, "from {from}");
+        }
+        // and so does a band to the end of the sheet made again from inside what the first left
+        let (end, at_end) = cut_out(&shapes, [0, 0, 400, 300], &Cut { rows: true, from: 200.0, to: 300.0, edge: CutEdge::Torn }).unwrap();
+        let (again, same) = cut_out(&end, at_end, &Cut { rows: true, from: 204.0, to: 214.0, edge: CutEdge::Torn }).unwrap();
+        assert_eq!((same, marks(&again)), (at_end, marks(&end)));
         // and one that takes the gap away takes its shadow too
         let (out, new) = cut_out(&torn, frame, &Cut { rows: true, from: 80.0, to: 130.0, edge: CutEdge::Straight }).unwrap();
         assert!(marks(&out).is_empty(), "{:?}", marks(&out));
