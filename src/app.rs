@@ -2078,11 +2078,11 @@ impl App {
         resp.on_hover_text("Cut Out (X)");
         // options for the current tool
         let tool = self.tool;
-        // a text that is selected or being written has the options of the Text tool, and they
-        // show what the text itself has
-        let target = self.text_target();
+        // a text that is being written, and a text, a rectangle, an oval or a marker that is
+        // selected, has the options of its own tool, and they show what the object itself has
+        let target = self.option_target();
         let own = target.and_then(|i| self.shapes.get(i));
-        let opts = if target.is_some() { Tool::Text } else { tool };
+        let opts = own.and_then(options_tool).unwrap_or(tool);
         let dimmed = matches!(opts, Tool::Select | Tool::Censor);
         let palette: Vec<Color32> = match opts {
             Tool::Text | Tool::Number => TEXT_PALETTE.to_vec(),
@@ -2095,6 +2095,14 @@ impl App {
             Some(Shape::Text { fill, outline, font, .. }) => (*fill, *outline, *font),
             _ => (self.text_fill, self.text_outline, self.text_font),
         };
+        let shape_fill = match own {
+            Some(Shape::Rect { fill, .. } | Shape::Oval { fill, .. }) => *fill,
+            _ => self.shape_fill,
+        };
+        let (num_fill, num_border) = match own {
+            Some(Shape::Number { fill, border, .. }) => (*fill, *border),
+            _ => (self.num_fill, self.num_border),
+        };
         for (i, c) in palette.iter().enumerate() {
             let center = pos2(row.left() + 18.0 + i as f32 * 40.0, row.center().y);
             let shown = if tool == Tool::Highlighter { soft(*c) } else { *c };
@@ -2105,7 +2113,7 @@ impl App {
                     self.tool_color[tool as usize] = c;
                 }
                 if target.is_some() {
-                    self.style_text(|s| set_shape_color(s, c));
+                    self.restyle(|s| set_shape_color(s, c));
                 } else {
                     self.apply_to_selected(|s| set_shape_color(s, c));
                 }
@@ -2119,15 +2127,17 @@ impl App {
         mr.on_hover_text("Custom colour");
         let (srow, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
         // for the censor the slider is the strength: how large the squares are. It sets it for
-        // the blocks to come, for the block just drawn and, with Select, for the selected one
-        let block = self.censor_target();
+        // the blocks to come and for the block just drawn. With Select it shows and sets what
+        // the selected object has: the squares of a censor block, the line of a rectangle or
+        // an oval, how large a marker is
+        let sized_i = self.size_target();
         let px = 1.0 / self.disp_scale;
-        let mut v = match block.and_then(|i| self.shapes.get(i)) {
-            Some(Shape::Censor { block, .. }) if tool == Tool::Select => censor_size(*block, px),
+        let mut v = match sized_i.and_then(|i| self.shapes.get(i)).and_then(|s| slider_size(s, px)) {
+            Some(own) if tool == Tool::Select => own,
             _ => self.tool_size[tool as usize],
         };
-        // the slider stays with the tool in hand: it is not what sets the size of a text
-        let sized = tool != Tool::Select || block.is_some();
+        // the slider is not what sets the size of a text
+        let sized = tool != Tool::Select || sized_i.is_some();
         // the frame the button is let go on still belongs to the pull
         if !ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
             self.size_pull = false;
@@ -2136,24 +2146,22 @@ impl App {
             if tool != Tool::Select {
                 self.tool_size[tool as usize] = v;
             }
-            // the slider shows a block's strength worked back from its squares, which is not
-            // to the last digit what it was set from: only a real change counts
-            let squares = censor_block(v, px);
-            let was = match block.and_then(|i| self.shapes.get(i)) {
-                Some(Shape::Censor { block, .. }) => Some(*block),
-                _ => None,
-            };
-            if let (Some(i), Some(was)) = (block, was) {
-                if (squares - was).abs() > 0.01 {
-                    // one pull of the slider is one step back, however far it goes
-                    if !self.size_pull {
-                        self.size_pull = true;
-                        self.push_undo();
-                    }
-                    if let Some(Shape::Censor { block, .. }) = self.shapes.get_mut(i) {
-                        *block = squares;
-                        self.dirty = true;
-                    }
+            // the slider shows what an object has worked back from it, which is not to the
+            // last digit what it was set from: only a real change counts
+            let change = sized_i.and_then(|i| {
+                let s = self.shapes.get(i)?;
+                let (was, now) = (slider_sets(s)?, sized_by_slider(s, v, px)?);
+                ((now - was).abs() > 0.01).then_some((i, now))
+            });
+            if let Some((i, now)) = change {
+                // one pull of the slider is one step back, however far it goes
+                if !self.size_pull {
+                    self.size_pull = true;
+                    self.push_undo();
+                }
+                if let Some(s) = self.shapes.get_mut(i) {
+                    set_by_slider(s, now);
+                    self.dirty = true;
                 }
             }
         }
@@ -2161,8 +2169,7 @@ impl App {
             Tool::Rect | Tool::Oval => {
                 ui.add_space(4.0);
                 let (r, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
-                let fill = self.shape_fill;
-                if self.fill_button(ui, r, "fill", "Fill", ic::PAINT_BUCKET, fill).clicked() {
+                if self.fill_button(ui, r, "fill", "Fill", ic::PAINT_BUCKET, shape_fill).clicked() {
                     self.toggle_pop(Pop::FillPick(FillTarget::Shape), r.left_bottom() + vec2(-6.0, 6.0));
                 }
                 ui.add_space(6.0);
@@ -2173,7 +2180,7 @@ impl App {
                 let half = (r.width() - 8.0) / 2.0;
                 let r1 = Rect::from_min_size(r.min, vec2(half, r.height()));
                 let r2 = Rect::from_min_size(r.min + vec2(half + 8.0, 0.0), vec2(half, r.height()));
-                let (f, b) = (self.num_fill, self.num_border);
+                let (f, b) = (num_fill, num_border);
                 if self.fill_button(ui, r1, "nfill", "Fill", ic::PAINT_BUCKET, f).clicked() {
                     self.toggle_pop(Pop::FillPick(FillTarget::NumFill), r1.left_bottom() + vec2(-6.0, 6.0));
                 }
@@ -2235,36 +2242,40 @@ impl App {
         resp
     }
 
-    /// The censor block the size slider acts on, if there is one: the selected block with the
-    /// Select tool; with the Censor tool the block drawn last, while it is still the top one.
-    fn censor_target(&self) -> Option<usize> {
+    /// The object the size slider acts on, if there is one: with the Select tool the selected
+    /// censor block, rectangle, oval or marker; with the Censor tool the block drawn last,
+    /// while it is still the top one.
+    fn size_target(&self) -> Option<usize> {
         let i = match self.tool {
             Tool::Select => self.selected?,
             Tool::Censor => self.fresh_censor.filter(|i| i + 1 == self.shapes.len())?,
             _ => return None,
         };
-        matches!(self.shapes.get(i), Some(Shape::Censor { .. })).then_some(i)
+        let s = self.shapes.get(i)?;
+        (slider_sets(s).is_some() && (self.tool == Tool::Select || matches!(s, Shape::Censor { .. }))).then_some(i)
     }
 
-    /// The text the options under the tools act on, if there is one: the text being written,
-    /// or the text selected with the Select tool.
-    fn text_target(&self) -> Option<usize> {
+    /// The object the options under the tools act on, if there is one: the text being written,
+    /// or the text, rectangle, oval or marker selected with the Select tool.
+    fn option_target(&self) -> Option<usize> {
         let i = self.editing_text.or(self.selected.filter(|_| self.tool == Tool::Select))?;
-        matches!(self.shapes.get(i), Some(Shape::Text { .. })).then_some(i)
+        self.shapes.get(i).and_then(options_tool).map(|_| i)
     }
 
-    /// Changes how the text the options act on looks. A selected text is remembered for undo
-    /// first; the text being written was when the writing began.
-    fn style_text(&mut self, change: impl FnOnce(&mut Shape)) {
-        let Some(i) = self.text_target() else { return };
+    /// Changes how the object the options act on looks. A selected object is remembered for
+    /// undo first; the text being written was when the writing began.
+    fn restyle(&mut self, change: impl FnOnce(&mut Shape)) {
+        let Some(i) = self.option_target() else { return };
         if self.editing_text != Some(i) {
             self.push_undo();
         }
-        if let Some(s) = self.shapes.get_mut(i) {
+        match self.shapes.get_mut(i) {
             // a turned text keeps the place where it starts
-            edit_text(s, change);
-            self.dirty = true;
+            Some(s @ Shape::Text { .. }) => edit_text(s, change),
+            Some(s) => change(s),
+            None => return,
         }
+        self.dirty = true;
     }
 
     fn apply_to_selected(&mut self, f: impl Fn(&mut Shape)) {
@@ -2727,8 +2738,8 @@ impl App {
                     Tool::Highlighter => self.drag = Some(Drag::Draw(Shape::Highlight { pts: vec![bp], color: hl_color(color), width: size * 1.6 * px })),
                     Tool::Line => self.drag = Some(Drag::Draw(Shape::Line { a: bp, b: bp, color, width: size * 0.75 * px })),
                     Tool::Arrow => self.drag = Some(Drag::Draw(Shape::Arrow { a: bp, b: bp, color, width: size * 0.75 * px })),
-                    Tool::Rect => self.drag = Some(Drag::Draw(Shape::Rect { a: bp, b: bp, color, width: size * 0.6 * px, fill: self.shape_fill, angle: 0.0 })),
-                    Tool::Oval => self.drag = Some(Drag::Draw(Shape::Oval { a: bp, b: bp, color, width: size * 0.6 * px, fill: self.shape_fill, angle: 0.0 })),
+                    Tool::Rect => self.drag = Some(Drag::Draw(Shape::Rect { a: bp, b: bp, color, width: outline_width(size, px), fill: self.shape_fill, angle: 0.0 })),
+                    Tool::Oval => self.drag = Some(Drag::Draw(Shape::Oval { a: bp, b: bp, color, width: outline_width(size, px), fill: self.shape_fill, angle: 0.0 })),
                     Tool::Censor => self.drag = Some(Drag::Draw(Shape::Censor { a: bp, b: bp, block: censor_block(size, px), angle: 0.0 })),
                     Tool::Text => {
                         let caught = self.editing_text.filter(|_| resp.drag_started()).and_then(|i| Some((i, self.frame_handle_at(i, p)?)));
@@ -2763,7 +2774,7 @@ impl App {
                         self.push_undo();
                         self.shapes.push(Shape::Number {
                             pos: bp,
-                            radius: (8.0 + size * 0.75) * px,
+                            radius: marker_radius(size, px),
                             color,
                             fill: self.num_fill,
                             border: self.num_border,
@@ -3462,17 +3473,17 @@ impl App {
     fn popovers(&mut self, ui: &mut Ui) {
         self.pop_rect = None;
         let Some((pop, at)) = self.pop else { return };
-        // with Select the options of a text are there for the selected text only: they go
-        // when it is no longer selected, as after a step back
-        let of_text = matches!(pop, Pop::Custom(ColorTarget::Tool) | Pop::FillPick(FillTarget::TextFill | FillTarget::TextOutline) | Pop::TextFont);
-        if of_text && self.tool == Tool::Select && self.text_target().is_none() {
+        // with Select the options are there for the selected object only: they go when it is
+        // no longer selected, as after a step back
+        let of_object = matches!(pop, Pop::Custom(ColorTarget::Tool) | Pop::FillPick(_) | Pop::TextFont);
+        if of_object && self.tool == Tool::Select && self.option_target().is_none() {
             self.pop = None;
             return;
         }
         let ctx = ui.ctx().clone();
         let mut close = false;
-        // what the selected text or the text being written has, for the options that set it
-        let own = self.text_target().and_then(|i| self.shapes.get(i)).cloned();
+        // what the selected object or the text being written has, for the options that set it
+        let own = self.option_target().and_then(|i| self.shapes.get(i)).cloned();
         let area = egui::Area::new(Id::new("popover")).order(egui::Order::Foreground).fixed_pos(at).constrain(true);
         let resp = area.show(&ctx, |ui| {
             let frame = egui::Frame::new()
@@ -3536,9 +3547,18 @@ impl App {
                             _ => &SOFT_PALETTE,
                         };
                         let cur = match target {
-                            FillTarget::Shape => self.shape_fill,
-                            FillTarget::NumFill => self.num_fill,
-                            FillTarget::NumBorder => self.num_border,
+                            FillTarget::Shape => match &own {
+                                Some(Shape::Rect { fill, .. } | Shape::Oval { fill, .. }) => *fill,
+                                _ => self.shape_fill,
+                            },
+                            FillTarget::NumFill => match &own {
+                                Some(Shape::Number { fill, .. }) => *fill,
+                                _ => self.num_fill,
+                            },
+                            FillTarget::NumBorder => match &own {
+                                Some(Shape::Number { border, .. }) => *border,
+                                _ => self.num_border,
+                            },
                             FillTarget::TextFill => match &own {
                                 Some(Shape::Text { fill, .. }) => *fill,
                                 _ => self.text_fill,
@@ -3557,37 +3577,43 @@ impl App {
                             if color_dot(ui, center, 13.0, Id::new(("fillpick", i)), *c, false, true).clicked() {
                                 let c = *c;
                                 match target {
+                                    // with Select only the selected object changes, not
+                                    // what its tool draws next
                                     FillTarget::Shape => {
-                                        self.shape_fill = c;
-                                        self.apply_to_selected(|s| {
+                                        if self.tool != Tool::Select {
+                                            self.shape_fill = c;
+                                        }
+                                        self.restyle(|s| {
                                             if let Shape::Rect { fill, .. } | Shape::Oval { fill, .. } = s {
                                                 *fill = c;
                                             }
                                         });
                                     }
                                     FillTarget::NumFill => {
-                                        self.num_fill = c;
-                                        self.apply_to_selected(|s| {
+                                        if self.tool != Tool::Select {
+                                            self.num_fill = c;
+                                        }
+                                        self.restyle(|s| {
                                             if let Shape::Number { fill, .. } = s {
                                                 *fill = c;
                                             }
                                         });
                                     }
                                     FillTarget::NumBorder => {
-                                        self.num_border = c;
-                                        self.apply_to_selected(|s| {
+                                        if self.tool != Tool::Select {
+                                            self.num_border = c;
+                                        }
+                                        self.restyle(|s| {
                                             if let Shape::Number { border, .. } = s {
                                                 *border = c;
                                             }
                                         });
                                     }
-                                    // with Select only the selected text changes, not what
-                                    // the Text tool writes next
                                     FillTarget::TextFill => {
                                         if self.tool != Tool::Select {
                                             self.text_fill = c;
                                         }
-                                        self.style_text(|s| {
+                                        self.restyle(|s| {
                                             if let Shape::Text { fill, .. } = s {
                                                 *fill = c;
                                             }
@@ -3597,7 +3623,7 @@ impl App {
                                         if self.tool != Tool::Select {
                                             self.text_outline = c;
                                         }
-                                        self.style_text(|s| {
+                                        self.restyle(|s| {
                                             if let Shape::Text { outline, .. } = s {
                                                 *outline = c;
                                             }
@@ -3615,7 +3641,7 @@ impl App {
                                 if self.tool != Tool::Select {
                                     self.text_font = f;
                                 }
-                                self.style_text(|s| {
+                                self.restyle(|s| {
                                     if let Shape::Text { font, .. } = s {
                                         *font = f;
                                     }
@@ -3769,7 +3795,7 @@ impl App {
                                     if self.tool != Tool::Select {
                                         self.tool_color[self.tool as usize] = c;
                                     }
-                                    match self.text_target() {
+                                    match self.option_target() {
                                         // the colour follows the pointer through the picker:
                                         // one opening of it is one step back
                                         Some(i) if self.editing_text != Some(i) => {
@@ -3781,7 +3807,7 @@ impl App {
                                                 set_shape_color(s, c);
                                             }
                                         }
-                                        Some(_) => self.style_text(|s| set_shape_color(s, c)),
+                                        Some(_) => self.restyle(|s| set_shape_color(s, c)),
                                         None => self.apply_to_selected(|s| set_shape_color(s, c)),
                                     }
                                 }
@@ -4497,6 +4523,75 @@ const CENSOR_SIZE: f32 = 6.0;
 
 /// The side of the squares of a censor block for the slider at `size`, in the picture's
 /// pixels; `px` is how many of them a point of the window covers.
+/// The tool whose options a shape has under the tools when it is selected, if it has them
+/// there: one line here gives another kind of shape its options.
+fn options_tool(s: &Shape) -> Option<Tool> {
+    match s {
+        Shape::Text { .. } => Some(Tool::Text),
+        Shape::Rect { .. } => Some(Tool::Rect),
+        Shape::Oval { .. } => Some(Tool::Oval),
+        Shape::Number { .. } => Some(Tool::Number),
+        _ => None,
+    }
+}
+
+/// How thick the line of a rectangle or an oval is with the slider at `size`, and back.
+fn outline_width(size: f32, px: f32) -> f32 {
+    size * 0.6 * px
+}
+
+fn outline_size(width: f32, px: f32) -> f32 {
+    (width / (0.6 * px)).clamp(SIZE_MIN, SIZE_MAX)
+}
+
+/// How large a numbered marker is with the slider at `size`, and back.
+fn marker_radius(size: f32, px: f32) -> f32 {
+    (8.0 + size * 0.75) * px
+}
+
+fn marker_size(radius: f32, px: f32) -> f32 {
+    ((radius / px - 8.0) / 0.75).clamp(SIZE_MIN, SIZE_MAX)
+}
+
+/// What the size slider sets of a shape, if it sets anything of it: the squares of a censor
+/// block, the line of a rectangle or an oval, the radius of a marker.
+fn slider_sets(s: &Shape) -> Option<f32> {
+    match s {
+        Shape::Censor { block, .. } => Some(*block),
+        Shape::Rect { width, .. } | Shape::Oval { width, .. } => Some(*width),
+        Shape::Number { radius, .. } => Some(*radius),
+        _ => None,
+    }
+}
+
+fn set_by_slider(s: &mut Shape, v: f32) {
+    match s {
+        Shape::Censor { block, .. } => *block = v,
+        Shape::Rect { width, .. } | Shape::Oval { width, .. } => *width = v,
+        Shape::Number { radius, .. } => *radius = v,
+        _ => {}
+    }
+}
+
+/// Where the slider stands for a shape, and what the shape gets with the slider at `size`.
+fn slider_size(s: &Shape, px: f32) -> Option<f32> {
+    let v = slider_sets(s)?;
+    Some(match s {
+        Shape::Censor { .. } => censor_size(v, px),
+        Shape::Number { .. } => marker_size(v, px),
+        _ => outline_size(v, px),
+    })
+}
+
+fn sized_by_slider(s: &Shape, size: f32, px: f32) -> Option<f32> {
+    slider_sets(s)?;
+    Some(match s {
+        Shape::Censor { .. } => censor_block(size, px),
+        Shape::Number { .. } => marker_radius(size, px),
+        _ => outline_width(size, px),
+    })
+}
+
 fn censor_block(size: f32, px: f32) -> f32 {
     (size * 1.5 * px).max(3.0)
 }
@@ -4624,6 +4719,42 @@ mod tests {
         // a block drawn at another zoom may lie past the ends of the slider
         assert_eq!(censor_size(400.0, 1.0), SIZE_MAX);
         assert_eq!(censor_size(1.0, 1.0), SIZE_MIN);
+    }
+
+    #[test]
+    fn the_slider_shows_and_sets_what_a_selected_shape_has() {
+        let red = Color32::RED;
+        let rect = Shape::Rect { a: [0.0, 0.0], b: [50.0, 50.0], color: red, width: 6.0, fill: Color32::TRANSPARENT, angle: 45.0 };
+        let oval = Shape::Oval { a: [0.0, 0.0], b: [50.0, 50.0], color: red, width: 4.0, fill: Color32::TRANSPARENT, angle: 0.0 };
+        let marker = Shape::Number { pos: [10.0, 10.0], radius: 22.0, color: red, fill: Color32::WHITE, border: Color32::TRANSPARENT };
+        let block = Shape::Censor { a: [0.0, 0.0], b: [50.0, 50.0], block: 18.0, angle: 0.0 };
+        // what the tools draw with is what the slider is worked back from
+        assert_eq!(outline_width(4.0, 1.0), 2.4);
+        assert_eq!(marker_radius(9.0, 1.0), 14.75);
+        for px in [1.0, 1.6, 2.0] {
+            for shape in [&rect, &oval, &marker, &block] {
+                // setting a shape to what the slider shows for it leaves it as it is
+                let shown = slider_size(shape, px).unwrap();
+                let same = sized_by_slider(shape, shown, px).unwrap();
+                assert!((same - slider_sets(shape).unwrap()).abs() < 0.001, "{shape:?} at {px}");
+                // and further along the slider it gets more of it
+                assert!(sized_by_slider(shape, SIZE_MAX, px).unwrap() > sized_by_slider(shape, SIZE_MIN, px).unwrap());
+            }
+        }
+        let mut wide = rect.clone();
+        set_by_slider(&mut wide, outline_width(SIZE_MAX, 1.0));
+        assert!(matches!(wide, Shape::Rect { width, angle, .. } if (width - 15.0).abs() < 0.001 && angle == 45.0));
+        // a line thinner than the slider goes, or a marker smaller, stands at its end
+        assert_eq!(outline_size(0.5, 1.0), SIZE_MIN);
+        assert_eq!(marker_size(9.0, 1.0), SIZE_MIN);
+        // the slider sets nothing of a text, a picture or a stroke
+        let pen = Shape::Pen { pts: vec![[0.0, 0.0], [5.0, 5.0]], color: red, width: 4.0 };
+        assert!(slider_size(&pen, 1.0).is_none() && sized_by_slider(&pen, 5.0, 1.0).is_none());
+        // and only these kinds have their options under the tools when selected
+        assert_eq!(options_tool(&rect), Some(Tool::Rect));
+        assert_eq!(options_tool(&marker), Some(Tool::Number));
+        assert_eq!(options_tool(&block), None);
+        assert_eq!(options_tool(&pen), None);
     }
 
     #[test]

@@ -51,6 +51,11 @@ The name is the Russian diminutive of "screenshot".
   are those of the Text tool and of the text being written, which stays open while they are
   set. With the Select tool they are shown for the selected text, show what that text has and
   change that text alone, not what the Text tool writes next.
+- **Look of a selected shape** — a rectangle, an oval or a numbered marker selected with the
+  Select tool has the options of its own tool under the tools: the colour, the fill, the
+  border of a marker, and on the slider how thick its line is or how large the marker is.
+  They show what the object has and change that object alone, one step back for each
+  change; what the tools draw next stays as it was.
 - **Turning objects** — every object but a numbered marker can stand at any angle: a
   rectangle (a square turned by 45° is a diamond), an oval, a censor block, a picture, a
   text, a line, an arrow and a stroke. The round handle above the frame of the selected
