@@ -139,6 +139,18 @@ struct CropState {
     drag: Option<(u8, P, [f32; 4])>,
 }
 
+/// Cropping one picture object. The frame is in the picture's own pixels.
+struct ObjCrop {
+    /// Which annotation it is.
+    idx: usize,
+    rect: [f32; 4],
+    /// The handle being dragged (`handle_points`; 8 moves the frame, 9 draws a new one), where
+    /// the drag began and the frame as it was then.
+    drag: Option<(u8, P, [f32; 4])>,
+    /// The whole picture for the screen, made on the first frame.
+    tex: Option<TextureHandle>,
+}
+
 struct Shot {
     path: PathBuf,
     frames: u32,
@@ -196,6 +208,7 @@ pub struct App {
     pop_opened_frame: u64,
     pop_just_closed: Option<Pop>,
     crop_mode: Option<CropState>,
+    obj_crop: Option<ObjCrop>,
     toast: Option<(String, f64)>,
     dialog: Option<Dialog>,
     clipboard: Option<arboard::Clipboard>,
@@ -296,6 +309,7 @@ impl App {
             img_rect: Rect::NOTHING,
             disp_scale: 1.0,
             drag: None,
+            obj_crop: None,
             selected: None,
             editing_text: None,
             text_buf: String::new(),
@@ -383,6 +397,24 @@ impl App {
                     self.selected = Some(1);
                     self.pop = Some((Pop::Context, pos2(640.0, 250.0)));
                 }
+                "insert" => {
+                    let pic = image::imageops::resize(&sample::bg_preset(1), 480, 300, image::imageops::FilterType::Triangle);
+                    self.insert_picture(pic);
+                }
+                "insert-crop" => {
+                    self.apply_demo_state("insert");
+                    if let Some(i) = self.selected {
+                        self.begin_obj_crop(i);
+                    }
+                    if let Some(oc) = &mut self.obj_crop {
+                        oc.rect = [70.0, 40.0, 400.0, 250.0];
+                    }
+                }
+                // the same crop confirmed: the kept part stays where it was
+                "insert-cropped" => {
+                    self.apply_demo_state("insert-crop");
+                    self.apply_obj_crop();
+                }
                 "capture" => self.demo_capture = true,
                 "menu" => {
                     self.pop = Some((Pop::Menu, pos2(126.0, 46.0)));
@@ -421,6 +453,7 @@ impl App {
         self.shapes.clear();
         self.crop = None;
         self.crop_mode = None;
+        self.obj_crop = None;
         self.selected = None;
         self.editing_text = None;
         self.file_name = name;
@@ -461,6 +494,7 @@ impl App {
         self.base = Some(s.base);
         self.shapes = s.shapes;
         self.crop = s.crop;
+        self.obj_crop = None;
         self.selected = None;
         self.editing_text = None;
         self.dirty = true;
@@ -486,6 +520,7 @@ impl App {
     }
 
     fn clear_all(&mut self) {
+        self.leave_obj_crop();
         if !self.shapes.is_empty() {
             self.push_undo();
             self.shapes.clear();
@@ -496,6 +531,7 @@ impl App {
     }
 
     fn duplicate_selected(&mut self) {
+        self.leave_obj_crop();
         let Some(i) = self.selected else { return };
         let Some(mut s) = self.shapes.get(i).cloned() else { return };
         self.push_undo();
@@ -508,6 +544,7 @@ impl App {
 
     /// Move the selected annotation to the top (`front`) or bottom of the stack.
     fn restack_selected(&mut self, front: bool) {
+        self.leave_obj_crop();
         let Some(i) = self.selected else { return };
         if i >= self.shapes.len() {
             return;
@@ -528,6 +565,7 @@ impl App {
     }
 
     fn delete_selected(&mut self) {
+        self.leave_obj_crop();
         if let Some(i) = self.selected.take() {
             if i < self.shapes.len() {
                 self.push_undo();
@@ -540,6 +578,7 @@ impl App {
     fn rotate(&mut self, clockwise: bool) {
         let Some(base) = self.base.clone() else { return };
         self.finish_text();
+        self.leave_obj_crop();
         self.push_undo();
         let (w, h) = (base.width() as f32, base.height() as f32);
         let img = if clockwise { image::imageops::rotate90(base.as_ref()) } else { image::imageops::rotate270(base.as_ref()) };
@@ -887,6 +926,127 @@ impl App {
         });
     }
 
+    /// Puts a picture over the screenshot as an object: in the middle of what is shown, no
+    /// larger than six tenths of it and never enlarged, selected and ready to be moved.
+    fn insert_picture(&mut self, img: RgbaImage) {
+        let Some(base) = self.base.clone() else { return };
+        if img.width() == 0 || img.height() == 0 {
+            return;
+        }
+        self.finish_text();
+        self.leave_obj_crop();
+        self.crop_mode = None;
+        let pic = Arc::new(Picture::new(img));
+        let (pw, ph) = (pic.width() as f32, pic.height() as f32);
+        let [vx, vy, vw, vh] = match self.crop {
+            Some([x, y, w, h]) => [x as f32, y as f32, w as f32, h as f32],
+            None => [0.0, 0.0, base.width() as f32, base.height() as f32],
+        };
+        let k = (vw * 0.6 / pw).min(vh * 0.6 / ph).min(1.0);
+        let (w, h) = (pw * k, ph * k);
+        let a = [vx + (vw - w) / 2.0, vy + (vh - h) / 2.0];
+        self.push_undo();
+        self.shapes.push(Shape::Image { a, b: [a[0] + w, a[1] + h], pic, src: [0.0, 0.0, pw, ph] });
+        self.tool = Tool::Select;
+        self.selected = Some(self.shapes.len() - 1);
+        self.dirty = true;
+    }
+
+    /// Asks for a picture file and puts it over the screenshot as an object. With no
+    /// screenshot open yet there is nothing to put it on, so the file is opened instead.
+    fn insert_image_dialog(&mut self) {
+        if self.base.is_none() {
+            self.open_dialog();
+            return;
+        }
+        let mut dlg = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "ico", "avif"]);
+        if let Some(d) = &self.file_dir {
+            dlg = dlg.set_directory(d);
+        }
+        if let Some(p) = dlg.pick_file() {
+            match image::open(&p) {
+                Ok(i) => self.insert_picture(i.to_rgba8()),
+                Err(e) => self.show_toast(format!("Couldn't open the image: {e}")),
+            }
+        }
+    }
+
+    /// The picture on the clipboard, put over the screenshot as an object.
+    fn paste_as_object(&mut self) {
+        if self.base.is_none() {
+            self.paste();
+            return;
+        }
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        let img = self.clipboard.as_mut().and_then(|cb| cb.get_image().ok());
+        match img.and_then(|i| RgbaImage::from_raw(i.width as u32, i.height as u32, i.bytes.into_owned())) {
+            Some(rgba) => self.insert_picture(rgba),
+            None => self.show_toast("There is no picture on the clipboard"),
+        }
+    }
+
+    fn leave_obj_crop(&mut self) {
+        if self.obj_crop.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    /// Starts cropping the picture object `i`.
+    fn begin_obj_crop(&mut self, i: usize) {
+        if self.editing_text.is_some() {
+            return;
+        }
+        let Some(Shape::Image { src, .. }) = self.shapes.get(i) else { return };
+        let rect = *src;
+        self.pop = None;
+        self.crop_mode = None;
+        self.drag = None;
+        self.tool = Tool::Select;
+        self.selected = Some(i);
+        self.obj_crop = Some(ObjCrop { idx: i, rect, drag: None, tex: None });
+        self.dirty = true;
+    }
+
+    /// Keeps the framed part of the picture object; what is kept stays where it was.
+    fn apply_obj_crop(&mut self) {
+        let Some(oc) = self.obj_crop.take() else { return };
+        self.dirty = true;
+        let Some(Shape::Image { a, b, pic, src }) = self.shapes.get(oc.idx) else { return };
+        let (a, b, src) = (*a, *b, *src);
+        let (pw, ph) = (pic.width() as f32, pic.height() as f32);
+        let x0 = oc.rect[0].round().clamp(0.0, (pw - 1.0).max(0.0));
+        let y0 = oc.rect[1].round().clamp(0.0, (ph - 1.0).max(0.0));
+        let new_src = [x0, y0, oc.rect[2].round().clamp(x0 + 1.0, pw.max(x0 + 1.0)), oc.rect[3].round().clamp(y0 + 1.0, ph.max(y0 + 1.0))];
+        self.selected = Some(oc.idx);
+        if new_src == src {
+            return;
+        }
+        let (na, nb) = crop_object(a, b, src, new_src);
+        self.push_undo();
+        if let Some(Shape::Image { a, b, src, .. }) = self.shapes.get_mut(oc.idx) {
+            *a = na;
+            *b = nb;
+            *src = new_src;
+        }
+    }
+
+    /// The handle of a picture object lying from `r[0], r[1]` to `r[2], r[3]` that is under
+    /// the pointer, if any.
+    fn image_handle_at(&self, r: [f32; 4], p: Pos2) -> Option<u8> {
+        let mut found = None;
+        let mut best = 10.0;
+        for (k, h) in handle_points(r).iter().enumerate() {
+            let d = (self.to_screen(*h) - p).length();
+            if d < best {
+                best = d;
+                found = Some(k as u8);
+            }
+        }
+        found
+    }
+
     fn open_dialog(&mut self) {
         let mut dlg = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "ico", "avif"]);
         if let Some(d) = &self.file_dir {
@@ -949,6 +1109,11 @@ impl App {
         let (img, layout) = if self.crop_mode.is_some() {
             let s = Settings { mode: BgMode::None, auto_balance: false, ..self.settings.clone() };
             render(&base, &self.shapes, None, &s)
+        } else if let Some(i) = self.obj_crop.as_ref().map(|c| c.idx).filter(|i| *i < self.shapes.len()) {
+            // the object being cropped is drawn by its crop view, whole
+            let mut rest = self.shapes.clone();
+            rest.remove(i);
+            render(&base, &rest, self.crop, &self.settings)
         } else {
             render(&base, &self.shapes, self.crop, &self.settings)
         };
@@ -981,6 +1146,8 @@ impl App {
                             Key::P => self.snippet.open = true,
                             Key::Comma => self.prefs_win.open = true,
                             Key::M => self.share(),
+                            // with Shift the window library hands the key over as it is
+                            Key::V if modifiers.shift && !typing => self.paste_as_object(),
                             Key::V if !typing && !pasted => {
                                 pasted = true;
                                 self.paste();
@@ -1009,6 +1176,8 @@ impl App {
                             Key::Escape => {
                                 if self.pop.is_some() {
                                     self.pop = None;
+                                } else if self.obj_crop.is_some() {
+                                    self.leave_obj_crop();
                                 } else if self.crop_mode.is_some() {
                                     self.crop_mode = None;
                                     self.dirty = true;
@@ -1023,7 +1192,9 @@ impl App {
                                 }
                             }
                             Key::Delete | Key::Backspace if !self.models_win.open => self.delete_selected(),
+                            Key::Enter if self.obj_crop.is_some() => self.apply_obj_crop(),
                             Key::Enter if self.crop_mode.is_some() => self.apply_crop(),
+                            Key::I if self.base.is_some() && !self.snippet.open && self.dialog.is_none() && !self.models_win.open && !self.prefs_win.open => self.insert_image_dialog(),
                             _ => {
                                 let t = match key {
                                     Key::Num0 | Key::S => Some(Tool::Select),
@@ -1067,6 +1238,7 @@ impl App {
 
     fn set_tool(&mut self, t: Tool) {
         self.finish_text();
+        self.leave_obj_crop();
         self.tool = t;
         if t != Tool::Select {
             self.selected = None;
@@ -1074,6 +1246,7 @@ impl App {
     }
 
     fn toggle_crop(&mut self) {
+        self.leave_obj_crop();
         let Some(base) = &self.base else { return };
         if self.crop_mode.is_some() {
             self.crop_mode = None;
@@ -1530,7 +1703,7 @@ impl App {
     fn tools_section(&mut self, ui: &mut Ui) {
         section_title(ui, "Annotation Tools");
         let w = ui.available_width();
-        let (grid, _) = ui.allocate_exact_size(vec2(w, 98.0), Sense::hover());
+        let (grid, _) = ui.allocate_exact_size(vec2(w, 147.0), Sense::hover());
         let glyphs = [ic::CURSOR, ic::PENCIL_SIMPLE, ic::TEXT_AA, ic::LINE_SEGMENT, ic::ARROW_UP_RIGHT, ic::SQUARE, ic::CIRCLE, ic::HIGHLIGHTER, ic::CHECKERBOARD, ic::NUMBER_CIRCLE_ONE];
         let step = (w - 40.0) / 4.0;
         for (i, t) in Tool::GRID.iter().enumerate() {
@@ -1543,6 +1716,13 @@ impl App {
             }
             resp.on_hover_text(format!("{} ({})", t.name(), t.key_hint()));
         }
+        // the third row adds something at once instead of choosing a tool
+        let c = pos2(grid.left() + 20.0, grid.top() + 24.5 + 2.0 * 49.0);
+        let resp = round_icon_button(ui, Rect::from_center_size(c, vec2(40.0, 40.0)), Id::new("tool-insert"), ic::IMAGE, 19.0, false, None, true);
+        if resp.clicked() {
+            self.insert_image_dialog();
+        }
+        resp.on_hover_text("Insert Image (I)");
         // options for the current tool
         let tool = self.tool;
         let dimmed = matches!(tool, Tool::Select | Tool::Censor);
@@ -1983,6 +2163,8 @@ impl App {
 
         if self.crop_mode.is_some() {
             self.crop_ui(ui, area, &cresp);
+        } else if self.obj_crop.is_some() {
+            self.obj_crop_ui(ui, area, &cresp);
         } else {
             self.annotate_input(ui, &cresp);
             self.annotation_overlay(ui, area);
@@ -1996,11 +2178,29 @@ impl App {
         let ptr = resp.interact_pointer_pos().or(resp.hover_pos());
         let middle = ctx.input(|i| i.pointer.middle_down());
         if resp.hovered() {
-            let c = match self.tool {
+            let mut c = match self.tool {
                 Tool::Select => egui::CursorIcon::Default,
                 Tool::Text => egui::CursorIcon::Text,
                 _ => egui::CursorIcon::Crosshair,
             };
+            if self.tool == Tool::Select {
+                // over a handle of the selected picture: say which way it resizes
+                let held = match self.drag {
+                    Some(Drag::Handle { idx, which, .. }) if matches!(self.shapes.get(idx), Some(Shape::Image { .. })) => Some(which),
+                    _ => None,
+                };
+                let over = held.or_else(|| match (self.selected.and_then(|i| self.shapes.get(i)), ptr) {
+                    (Some(Shape::Image { a, b, .. }), Some(p)) => self.image_handle_at([a[0], a[1], b[0], b[1]], p),
+                    _ => None,
+                });
+                c = match over {
+                    Some(0) | Some(3) => egui::CursorIcon::ResizeNwSe,
+                    Some(1) | Some(2) => egui::CursorIcon::ResizeNeSw,
+                    Some(4) | Some(6) => egui::CursorIcon::ResizeVertical,
+                    Some(5) | Some(7) => egui::CursorIcon::ResizeHorizontal,
+                    _ => c,
+                };
+            }
             ctx.set_cursor_icon(c);
         }
         let px = 1.0 / self.disp_scale;
@@ -2035,7 +2235,9 @@ impl App {
                         let mut hit_handle = None;
                         if let Some(i) = self.selected {
                             if let Some(s) = self.shapes.get(i) {
-                                if let Some((a, b)) = shape_ends(s) {
+                                if let Shape::Image { a, b, .. } = s {
+                                    hit_handle = self.image_handle_at([a[0], a[1], b[0], b[1]], p);
+                                } else if let Some((a, b)) = shape_ends(s) {
                                     for (k, e) in [a, b].iter().enumerate() {
                                         if (self.to_screen(*e) - p).length() < 10.0 {
                                             hit_handle = Some(k as u8);
@@ -2052,6 +2254,8 @@ impl App {
                             if let Some(i) = hit {
                                 if resp.double_clicked() && matches!(self.shapes[i], Shape::Text { .. }) {
                                     self.begin_text_edit(i);
+                                } else if resp.double_clicked() && matches!(self.shapes[i], Shape::Image { .. }) {
+                                    self.begin_obj_crop(i);
                                 } else if resp.drag_started() {
                                     self.drag = Some(Drag::Move { idx: i, last: bp, pushed: false });
                                 }
@@ -2177,7 +2381,13 @@ impl App {
                         }
                     }
                     if let Some(s) = self.shapes.get_mut(i) {
-                        if let Some((a, b)) = s.ends_mut() {
+                        if let Shape::Image { a, b, .. } = s {
+                            // a corner keeps the proportions unless Shift is held; a side
+                            // changes the width or the height alone
+                            let r = resize_rect([a[0], a[1], b[0], b[1]], w, bp, !shift, 8.0 * px);
+                            *a = [r[0], r[1]];
+                            *b = [r[2], r[3]];
+                        } else if let Some((a, b)) = s.ends_mut() {
                             if w == 0 {
                                 *a = bp;
                             } else {
@@ -2193,7 +2403,7 @@ impl App {
                 None => {}
             }
         }
-        let released = resp.drag_stopped() || (resp.clicked() && matches!(self.drag, Some(Drag::Draw(_))));
+        let released = resp.drag_stopped() || resp.clicked();
         if released {
             if let Some(Drag::Draw(shape)) = self.drag.take() {
                 let b = shape.bounds();
@@ -2296,9 +2506,12 @@ impl App {
         if let Some(i) = self.selected {
             if let Some(s) = self.shapes.get(i) {
                 let b = s.bounds();
-                let r = Rect::from_two_pos(self.to_screen([b[0], b[1]]), self.to_screen([b[2], b[3]])).expand(3.0);
+                let is_picture = matches!(s, Shape::Image { .. });
+                // the frame of a picture is its edge, where its handles are caught
+                let r = Rect::from_two_pos(self.to_screen([b[0], b[1]]), self.to_screen([b[2], b[3]])).expand(if is_picture { 0.0 } else { 3.0 });
                 painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.5, ACCENT), StrokeKind::Middle);
                 let handles: Vec<Pos2> = match shape_ends(s) {
+                    _ if is_picture => handle_points(b).iter().map(|h| self.to_screen(*h)).collect(),
                     Some((a, b)) => vec![self.to_screen(a), self.to_screen(b)],
                     None => vec![r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom()],
                 };
@@ -2429,8 +2642,117 @@ impl App {
         }
     }
 
+    /// The crop view of one picture object: the whole picture dimmed, the kept part bright
+    /// inside a frame with eight handles.
+    fn obj_crop_ui(&mut self, ui: &mut Ui, area: Rect, resp: &egui::Response) {
+        let ctx = ui.ctx().clone();
+        let Some(idx) = self.obj_crop.as_ref().map(|c| c.idx) else { return };
+        let Some(Shape::Image { a, b, pic, src }) = self.shapes.get(idx).cloned() else {
+            self.leave_obj_crop();
+            return;
+        };
+        let (pw, ph) = (pic.width() as f32, pic.height() as f32);
+        let kx = (b[0] - a[0]) / (src[2] - src[0]).max(0.001);
+        let ky = (b[1] - a[1]) / (src[3] - src[1]).max(0.001);
+        // where the picture's own top left corner is, in the screenshot's pixels
+        let (ox, oy) = (a[0] - src[0] * kx, a[1] - src[1] * ky);
+        let (origin, scale, off) = (self.img_rect.min, self.disp_scale, self.layout.off);
+        // a pixel of the picture on the screen, and back
+        let to_s = |p: P| origin + vec2(ox + p[0] * kx + off[0], oy + p[1] * ky + off[1]) * scale;
+        let to_pic = |p: Pos2| {
+            let o = (p - origin) / scale;
+            [(o.x - off[0] - ox) / kx, (o.y - off[1] - oy) / ky]
+        };
+        // eight screen pixels, in the picture's pixels
+        let min = (8.0 / (kx.min(ky) * scale).max(0.0001)).max(1.0).min(pw.min(ph));
+        let ptr = resp.interact_pointer_pos();
+        let Some(oc) = self.obj_crop.as_mut() else { return };
+        if oc.tex.is_none() {
+            let max_side = ctx.input(|i| i.max_texture_side).max(256) as u32;
+            let (pm, _) = pic.within(max_side);
+            let ci = egui::ColorImage::from_rgba_premultiplied([pm.width() as usize, pm.height() as usize], pm.data());
+            oc.tex = Some(ctx.load_texture("object-crop", ci, egui::TextureOptions::LINEAR));
+        }
+        if resp.drag_started() {
+            if let Some(p) = ptr {
+                let start = to_pic(p);
+                let mut which = None;
+                let mut best = 14.0;
+                for (k, h) in handle_points(oc.rect).iter().enumerate() {
+                    let d = (to_s(*h) - p).length();
+                    if d < best {
+                        best = d;
+                        which = Some(k as u8);
+                    }
+                }
+                let inside = Rect::from_two_pos(to_s([oc.rect[0], oc.rect[1]]), to_s([oc.rect[2], oc.rect[3]])).contains(p);
+                // a handle, the frame itself, or, outside it, a new frame drawn from here
+                oc.drag = Some((which.unwrap_or(if inside { 8 } else { 9 }), start, oc.rect));
+            }
+        }
+        if resp.dragged() {
+            if let (Some(p), Some((which, start, orig))) = (ptr, oc.drag) {
+                let now = to_pic(p);
+                oc.rect = if which == 9 {
+                    let c = |q: P| [q[0].clamp(0.0, pw), q[1].clamp(0.0, ph)];
+                    let (s, e) = (c(start), c(now));
+                    [s[0].min(e[0]), s[1].min(e[1]), s[0].max(e[0]), s[1].max(e[1])]
+                } else {
+                    drag_crop(orig, which, [now[0] - start[0], now[1] - start[1]], [pw, ph], min)
+                };
+            }
+        }
+        if resp.drag_stopped() {
+            if let Some((_, _, orig)) = oc.drag.take() {
+                // a frame too small to mean anything: the one before it stays
+                if oc.rect[2] - oc.rect[0] < min || oc.rect[3] - oc.rect[1] < min {
+                    oc.rect = orig;
+                }
+            }
+        }
+        let rect = oc.rect;
+        let tex = oc.tex.clone();
+        let painter = ui.painter().with_clip_rect(area);
+        painter.rect_filled(self.img_rect, CornerRadius::ZERO, Color32::from_black_alpha(120));
+        let whole = Rect::from_two_pos(to_s([0.0, 0.0]), to_s([pw, ph]));
+        let r = Rect::from_two_pos(to_s([rect[0], rect[1]]), to_s([rect[2], rect[3]]));
+        if let Some(tex) = &tex {
+            painter.image(tex.id(), whole, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::from_gray(70));
+            let uv = Rect::from_min_max(pos2(rect[0] / pw, rect[1] / ph), pos2(rect[2] / pw, rect[3] / ph));
+            painter.image(tex.id(), r, uv, Color32::WHITE);
+        }
+        painter.rect_stroke(whole, CornerRadius::ZERO, Stroke::new(1.0, Color32::from_white_alpha(60)), StrokeKind::Middle);
+        painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.5, Color32::WHITE), StrokeKind::Middle);
+        for k in 1..3 {
+            let x = r.left() + r.width() * k as f32 / 3.0;
+            let y = r.top() + r.height() * k as f32 / 3.0;
+            painter.vline(x, r.y_range(), Stroke::new(1.0, Color32::from_white_alpha(70)));
+            painter.hline(r.x_range(), y, Stroke::new(1.0, Color32::from_white_alpha(70)));
+        }
+        for (k, h) in handle_points(rect).iter().enumerate() {
+            painter.circle_filled(to_s(*h), if k < 4 { 7.0 } else { 5.0 }, Color32::WHITE);
+        }
+        let label = format!("{} × {}", (rect[2] - rect[0]).round(), (rect[3] - rect[1]).round());
+        painter.text(r.center_top() + vec2(0.0, -14.0), Align2::CENTER_CENTER, label, semibold(13.0), TEXT);
+        let cy = area.bottom() - 35.0;
+        let confirm = Rect::from_center_size(pos2(area.center().x, cy), vec2(120.0, 40.0));
+        if pill_button(ui, confirm, Id::new("objcrop-ok"), "Confirm", Some(ic::CHECK), ACCENT, ACCENT_HOVER, 20.0).clicked() {
+            self.apply_obj_crop();
+        }
+        let reset = Rect::from_center_size(pos2(area.center().x + 110.0, cy), vec2(40.0, 40.0));
+        if pill_button(ui, reset, Id::new("objcrop-reset"), "", Some(ic::ARROW_COUNTER_CLOCKWISE), PILL, BTN, 20.0).on_hover_text("The whole picture").clicked() {
+            if let Some(oc) = self.obj_crop.as_mut() {
+                oc.rect = [0.0, 0.0, pw, ph];
+            }
+        }
+        let back = Rect::from_center_size(pos2(area.center().x - 110.0, cy), vec2(40.0, 40.0));
+        if pill_button(ui, back, Id::new("objcrop-back"), "", Some(ic::X), PILL, BTN, 20.0).on_hover_text("Leave crop (Esc)").clicked() {
+            self.leave_obj_crop();
+        }
+    }
+
     fn canvas_toolbars(&mut self, ui: &mut Ui, area: Rect) {
-        if self.crop_mode.is_some() {
+        if self.crop_mode.is_some() || self.obj_crop.is_some() {
             return;
         }
         let y = area.bottom() - 12.0 - 23.0;
@@ -2445,7 +2767,14 @@ impl App {
             let r = Rect::from_center_size(c, vec2(32.0, 32.0));
             round_icon_button(ui, r, Id::new(id), g, 18.0, false, None, enabled).on_hover_text(tip).clicked()
         };
-        let n_left = if self.selected.is_some() { 3 } else { 2 };
+        let picture = self.selected.filter(|i| matches!(self.shapes.get(*i), Some(Shape::Image { .. })));
+        let n_left = if picture.is_some() {
+            4
+        } else if self.selected.is_some() {
+            3
+        } else {
+            2
+        };
         let gl = group(ui, area.left() + 13.0, n_left);
         if btn(ui, pos2(gl.left() + 24.0, y), "t-crop", ic::CROP, true, "Crop (Ctrl+R)") {
             self.toggle_crop();
@@ -2454,8 +2783,13 @@ impl App {
             let ctx = ui.ctx().clone();
             self.extract_text(&ctx);
         }
-        if n_left == 3 && btn(ui, pos2(gl.left() + 92.0, y), "t-erase", ic::ERASER, true, "Erase selected (Delete)") {
+        if n_left >= 3 && btn(ui, pos2(gl.left() + 92.0, y), "t-erase", ic::ERASER, true, "Erase selected (Delete)") {
             self.delete_selected();
+        }
+        if let Some(i) = picture {
+            if btn(ui, pos2(gl.left() + 126.0, y), "t-objcrop", ic::FRAME_CORNERS, true, "Crop this picture (double-click)") {
+                self.begin_obj_crop(i);
+            }
         }
         let gh = group(ui, area.right() - 12.0 - 116.0, 3);
         let can_undo = !self.undo.is_empty();
@@ -2507,9 +2841,10 @@ impl App {
                 match pop {
                     Pop::Menu => {
                         ui.set_width(220.0);
-                        let items: [(&str, &str, u8); 8] = [
+                        let items: [(&str, &str, u8); 9] = [
                             ("Open Image…", "Ctrl+O", 0),
                             ("Paste Image", "Ctrl+V", 1),
+                            ("Insert Image…", "I", 8),
                             ("Take a Screenshot", "Ctrl+A", 2),
                             ("Code Snippet", "Ctrl+P", 3),
                             ("Recognition Languages", "", 6),
@@ -2533,6 +2868,7 @@ impl App {
                                     4 => self.dialog = Some(Dialog::Shortcuts),
                                     6 => self.open_models(None),
                                     7 => self.prefs_win.open = true,
+                                    8 => self.insert_image_dialog(),
                                     _ => self.dialog = Some(Dialog::About),
                                 }
                             }
@@ -2685,7 +3021,8 @@ impl App {
                             return;
                         };
                         let is_text = matches!(self.shapes[sel], Shape::Text { .. });
-                        let has_color = !matches!(self.shapes[sel], Shape::Censor { .. });
+                        let is_picture = matches!(self.shapes[sel], Shape::Image { .. });
+                        let has_color = !matches!(self.shapes[sel], Shape::Censor { .. } | Shape::Image { .. });
                         if has_color {
                             let palette: &[Color32] = match self.shapes[sel] {
                                 Shape::Text { .. } | Shape::Number { .. } => &TEXT_PALETTE,
@@ -2709,6 +3046,10 @@ impl App {
                         if is_text && menu_item_icon(ui, ic::PENCIL_SIMPLE, "Edit Text", "Double-click") {
                             close = true;
                             self.begin_text_edit(sel);
+                        }
+                        if is_picture && menu_item_icon(ui, ic::CROP, "Crop Picture", "Double-click") {
+                            close = true;
+                            self.begin_obj_crop(sel);
                         }
                         if menu_item_icon(ui, ic::COPY_SIMPLE, "Duplicate", "Ctrl+D") {
                             close = true;
@@ -2854,6 +3195,9 @@ impl App {
                     ("Duplicate selected annotation", "Ctrl+D"),
                     ("Bring to front / send to back", "Ctrl+] / Ctrl+["),
                     ("Annotation menu", "right-click (Select tool)"),
+                    ("Insert a picture as an object", "I"),
+                    ("Paste a picture as an object", "Ctrl+Shift+V"),
+                    ("Crop an inserted picture", "double-click"),
                     ("Crop / reset crop", "Ctrl+R / Ctrl+Shift+R"),
                     ("Zoom in / out / reset", "Ctrl++ / Ctrl+− / Ctrl+0"),
                     ("Tools", "0–9 or S P T L A R O H C N"),
@@ -3358,7 +3702,7 @@ fn menu_item_icon_enabled(ui: &mut Ui, glyph: &str, label: &str, key: &str, enab
 fn shape_color(s: &Shape) -> Option<Color32> {
     match s {
         Shape::Pen { color, .. } | Shape::Highlight { color, .. } | Shape::Line { color, .. } | Shape::Arrow { color, .. } | Shape::Rect { color, .. } | Shape::Oval { color, .. } | Shape::Text { color, .. } | Shape::Number { color, .. } => Some(*color),
-        Shape::Censor { .. } => None,
+        Shape::Censor { .. } | Shape::Image { .. } => None,
     }
 }
 
@@ -3386,7 +3730,7 @@ fn set_shape_color(s: &mut Shape, c: Color32) {
     match s {
         Shape::Pen { color, .. } | Shape::Line { color, .. } | Shape::Arrow { color, .. } | Shape::Rect { color, .. } | Shape::Oval { color, .. } | Shape::Text { color, .. } | Shape::Number { color, .. } => *color = c,
         Shape::Highlight { color, .. } => *color = hl_color(c),
-        Shape::Censor { .. } => {}
+        Shape::Censor { .. } | Shape::Image { .. } => {}
     }
 }
 

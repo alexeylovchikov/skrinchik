@@ -39,6 +39,11 @@ The name is the Russian diminutive of "screenshot".
   ratios (1:1, 16:9, 4:3, 3:2, 21:9 and more).
 - **Annotations** — pen, highlighter, text, line, arrow, rectangle, oval, censor and numbered
   markers, with undo and redo.
+- **Pictures as objects** — a picture from a file (the picture button under the tools, or
+  the `I` key) or from the clipboard (Ctrl+Shift+V) is laid over the screenshot. It can be
+  moved, made wider or taller by the handles on its sides, resized by its corners (which keep
+  the proportions unless Shift is held) and cropped: a double-click opens its crop frame. A
+  crop only hides the rest of the picture, so the frame can be widened again later.
 - **Crop and zoom.**
 - **Text extraction** — reads the text in a picture (or in its cropped part) with the built-in
   Tesseract engine, in one language or several at once. Models for 123 languages are
@@ -172,6 +177,9 @@ first time you extract text with no model on the computer, that window opens by 
 |---|---|
 | Open image | Ctrl+O |
 | Paste image | Ctrl+V |
+| Insert a picture as an object | I |
+| Paste a picture as an object | Ctrl+Shift+V |
+| Crop an inserted picture | double-click |
 | Take a screenshot | Ctrl+A |
 | Code snippet | Ctrl+P |
 | Save | Ctrl+S |

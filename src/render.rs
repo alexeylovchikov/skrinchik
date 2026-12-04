@@ -3,7 +3,7 @@
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use egui::Color32;
 use image::RgbaImage;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tiny_skia as sk;
 
 pub type P = [f32; 2];
@@ -124,6 +124,198 @@ pub enum Shape {
     Censor { a: P, b: P, block: f32 },
     Text { pos: P, text: String, color: Color32, size: f32, fill: Color32, outline: Color32, font: FontChoice },
     Number { pos: P, radius: f32, color: Color32, fill: Color32, border: Color32 },
+    /// A picture laid over the screenshot. `a` is the top left and `b` the bottom right corner
+    /// of where it is drawn; `src` is the part of the picture shown there (left, top, right,
+    /// bottom, in the picture's own pixels). Cropping changes only `src`, so the rest of the
+    /// picture is never lost.
+    Image { a: P, b: P, pic: Arc<Picture>, src: [f32; 4] },
+}
+
+/// The pixels of a picture placed as an object, shared by every copy of the object (the undo
+/// history holds many).
+pub struct Picture {
+    /// Premultiplied, as tiny-skia draws them.
+    full: sk::Pixmap,
+    /// The picture at a half, a quarter, an eighth... of its size, made the first time it is
+    /// drawn small, so that a strongly shrunk picture stays smooth and costs nothing to redraw.
+    halves: OnceLock<Vec<sk::Pixmap>>,
+}
+
+impl Picture {
+    /// A longer side than this is scaled down when the picture is taken in.
+    pub const MAX_SIDE: u32 = 4096;
+
+    pub fn new(img: RgbaImage) -> Picture {
+        let longer = img.width().max(img.height());
+        let img = if longer > Self::MAX_SIDE {
+            let k = Self::MAX_SIDE as f32 / longer as f32;
+            let (w, h) = (((img.width() as f32 * k).round() as u32).max(1), ((img.height() as f32 * k).round() as u32).max(1));
+            image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle)
+        } else {
+            img
+        };
+        Picture { full: to_pixmap(&img), halves: OnceLock::new() }
+    }
+
+    pub fn width(&self) -> u32 {
+        self.full.width()
+    }
+
+    pub fn height(&self) -> u32 {
+        self.full.height()
+    }
+
+    fn halves(&self) -> &[sk::Pixmap] {
+        self.halves.get_or_init(|| {
+            let mut out: Vec<sk::Pixmap> = Vec::new();
+            loop {
+                let prev = out.last().unwrap_or(&self.full);
+                if prev.width() <= 1 && prev.height() <= 1 {
+                    break;
+                }
+                let half = halve(prev);
+                out.push(half);
+            }
+            out
+        })
+    }
+
+    /// The picture at 1 / 2^`level` of its size.
+    fn level(&self, level: usize) -> &sk::Pixmap {
+        if level == 0 { &self.full } else { &self.halves()[level - 1] }
+    }
+
+    /// The largest copy with no side longer than `max_side`, and how many times smaller than
+    /// the picture it is. For showing the picture on the screen.
+    pub fn within(&self, max_side: u32) -> (&sk::Pixmap, f32) {
+        let mut level = 0;
+        while (self.level(level).width() > max_side || self.level(level).height() > max_side) && level < self.halves().len() {
+            level += 1;
+        }
+        (self.level(level), 0.5f32.powi(level as i32))
+    }
+}
+
+impl std::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Picture {}×{}", self.full.width(), self.full.height())
+    }
+}
+
+/// Half the size, each pixel the average of the four it stands for.
+fn halve(src: &sk::Pixmap) -> sk::Pixmap {
+    let (w, h) = (src.width() as usize, src.height() as usize);
+    let (nw, nh) = (w.div_ceil(2).max(1), h.div_ceil(2).max(1));
+    let mut out = sk::Pixmap::new(nw as u32, nh as u32).unwrap();
+    let s = src.data();
+    let d = out.data_mut();
+    for y in 0..nh {
+        let (y0, y1) = (2 * y, (2 * y + 1).min(h - 1));
+        for x in 0..nw {
+            let (x0, x1) = (2 * x, (2 * x + 1).min(w - 1));
+            let at = [(y0 * w + x0) * 4, (y0 * w + x1) * 4, (y1 * w + x0) * 4, (y1 * w + x1) * 4];
+            let o = (y * nw + x) * 4;
+            for k in 0..4 {
+                d[o + k] = ((s[at[0] + k] as u32 + s[at[1] + k] as u32 + s[at[2] + k] as u32 + s[at[3] + k] as u32 + 2) / 4) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// The eight handles of an image object: the corners 0..4 (top left, top right, bottom left,
+/// bottom right), then the middles of the sides 4..8 (top, right, bottom, left).
+pub fn handle_points(r: [f32; 4]) -> [P; 8] {
+    let (cx, cy) = ((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0);
+    [[r[0], r[1]], [r[2], r[1]], [r[0], r[3]], [r[2], r[3]], [cx, r[1]], [r[2], cy], [cx, r[3]], [r[0], cy]]
+}
+
+/// The rectangle `r` (left, top, right, bottom) after its handle is dragged to `p`. A side
+/// handle changes the width or the height alone. A corner changes both and, with `keep_ratio`,
+/// keeps the proportions. The rectangle never gets smaller than `min` and never turns over.
+pub fn resize_rect(r: [f32; 4], handle: u8, p: P, keep_ratio: bool, min: f32) -> [f32; 4] {
+    let mut o = r;
+    match handle {
+        0..=3 => {
+            let (left, top) = (handle % 2 == 0, handle < 2);
+            // the opposite corner stays where it is
+            let (ax, ay) = (if left { r[2] } else { r[0] }, if top { r[3] } else { r[1] });
+            let mut w = (if left { ax - p[0] } else { p[0] - ax }).max(min);
+            let mut h = (if top { ay - p[1] } else { p[1] - ay }).max(min);
+            if keep_ratio {
+                let ratio = ((r[2] - r[0]) / (r[3] - r[1]).max(0.001)).max(0.001);
+                // follow the pointer along the side it has gone further on
+                if w / ratio > h {
+                    h = w / ratio;
+                } else {
+                    w = h * ratio;
+                }
+                if w < min || h < min {
+                    let k = (min / w).max(min / h);
+                    w *= k;
+                    h *= k;
+                }
+            }
+            o[0] = if left { ax - w } else { ax };
+            o[2] = if left { ax } else { ax + w };
+            o[1] = if top { ay - h } else { ay };
+            o[3] = if top { ay } else { ay + h };
+        }
+        4 => o[1] = p[1].min(r[3] - min),
+        5 => o[2] = p[0].max(r[0] + min),
+        6 => o[3] = p[1].max(r[1] + min),
+        7 => o[0] = p[0].min(r[2] - min),
+        _ => {}
+    }
+    o
+}
+
+/// The crop frame `r` of a picture `size` pixels large after its handle is dragged by `d`.
+/// The handles are those of `handle_points`; 8 moves the whole frame. The frame stays inside
+/// the picture and never gets smaller than `min`.
+pub fn drag_crop(r: [f32; 4], handle: u8, d: P, size: P, min: f32) -> [f32; 4] {
+    let mut o = r;
+    let (left, top, right, bottom) = match handle {
+        0 => (true, true, false, false),
+        1 => (false, true, true, false),
+        2 => (true, false, false, true),
+        3 => (false, false, true, true),
+        4 => (false, true, false, false),
+        5 => (false, false, true, false),
+        6 => (false, false, false, true),
+        7 => (true, false, false, false),
+        _ => {
+            let (w, h) = (r[2] - r[0], r[3] - r[1]);
+            o[0] = (r[0] + d[0]).clamp(0.0, (size[0] - w).max(0.0));
+            o[1] = (r[1] + d[1]).clamp(0.0, (size[1] - h).max(0.0));
+            o[2] = o[0] + w;
+            o[3] = o[1] + h;
+            return o;
+        }
+    };
+    if left {
+        o[0] = (r[0] + d[0]).clamp(0.0, (r[2] - min).max(0.0));
+    }
+    if right {
+        o[2] = (r[2] + d[0]).clamp((r[0] + min).min(size[0]), size[0]);
+    }
+    if top {
+        o[1] = (r[1] + d[1]).clamp(0.0, (r[3] - min).max(0.0));
+    }
+    if bottom {
+        o[3] = (r[3] + d[1]).clamp((r[1] + min).min(size[1]), size[1]);
+    }
+    o
+}
+
+/// Where an image object lies after its shown part changes from `src` to `new_src`: what is
+/// kept stays exactly where it was. Returns the new `a` and `b`.
+pub fn crop_object(a: P, b: P, src: [f32; 4], new_src: [f32; 4]) -> (P, P) {
+    let kx = (b[0] - a[0]) / (src[2] - src[0]).max(0.001);
+    let ky = (b[1] - a[1]) / (src[3] - src[1]).max(0.001);
+    // where the picture's own top left corner would be
+    let (ox, oy) = (a[0] - src[0] * kx, a[1] - src[1] * ky);
+    ([ox + new_src[0] * kx, oy + new_src[1] * ky], [ox + new_src[2] * kx, oy + new_src[3] * ky])
 }
 
 impl Shape {
@@ -142,7 +334,7 @@ impl Shape {
             Shape::Pen { pts, width, .. } | Shape::Highlight { pts, width, .. } => pts_bounds(pts, width / 2.0),
             Shape::Line { a, b, width, .. } | Shape::Arrow { a, b, width, .. } => pts_bounds(&[*a, *b], width * 2.0),
             Shape::Rect { a, b, width, .. } | Shape::Oval { a, b, width, .. } => pts_bounds(&[*a, *b], width / 2.0),
-            Shape::Censor { a, b, .. } => pts_bounds(&[*a, *b], 0.0),
+            Shape::Censor { a, b, .. } | Shape::Image { a, b, .. } => pts_bounds(&[*a, *b], 0.0),
             Shape::Text { pos, text, size, font, .. } => {
                 let (w, h) = measure_text(text, *size, *font);
                 let pad = size * 0.3;
@@ -163,7 +355,8 @@ impl Shape {
             | Shape::Arrow { a, b, .. }
             | Shape::Rect { a, b, .. }
             | Shape::Oval { a, b, .. }
-            | Shape::Censor { a, b, .. } => {
+            | Shape::Censor { a, b, .. }
+            | Shape::Image { a, b, .. } => {
                 mv(a);
                 mv(b);
             }
@@ -196,6 +389,13 @@ impl Shape {
                 ap(b);
             }
             Shape::Text { pos, .. } | Shape::Number { pos, .. } => ap(pos),
+            // like text, a picture stays upright and keeps its size: only its place changes
+            Shape::Image { a, b, .. } => {
+                let (w, h) = (b[0] - a[0], b[1] - a[1]);
+                let c = f([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]);
+                *a = [c[0] - w / 2.0, c[1] - h / 2.0];
+                *b = [c[0] + w / 2.0, c[1] + h / 2.0];
+            }
         }
     }
 }
@@ -475,6 +675,26 @@ fn pixelate(pm: &mut sk::Pixmap, a: P, b: P, block: f32) {
     }
 }
 
+/// Draws the part `src` of a picture into the rectangle from `a` to `b`.
+fn draw_picture(pm: &mut sk::Pixmap, pic: &Picture, a: P, b: P, src: [f32; 4]) {
+    let (x, y, w, h) = norm_rect(a, b);
+    let Some(dest) = sk::Rect::from_xywh(x, y, w, h) else { return };
+    let kx = w / (src[2] - src[0]).max(0.001);
+    let ky = h / (src[3] - src[1]).max(0.001);
+    // a picture drawn smaller than half its size is taken from a copy already made smaller,
+    // which leaves the sampling below less than a factor of two to cover
+    let k = kx.min(ky);
+    let level = if k < 1.0 { ((1.0 / k).log2().floor() as usize).min(pic.halves().len()) } else { 0 };
+    let f = 0.5f32.powi(level as i32);
+    // a pixel of that copy at q is the picture's pixel q / f, which belongs at
+    // (q / f - src) * k + (x, y)
+    let t = sk::Transform::from_scale(kx / f, ky / f).post_translate(x - src[0] * kx, y - src[1] * ky);
+    let mut paint = sk::Paint::default();
+    paint.anti_alias = true;
+    paint.shader = sk::Pattern::new(pic.level(level).as_ref(), sk::SpreadMode::Pad, sk::FilterQuality::Bilinear, 1.0, t);
+    pm.fill_rect(dest, &paint, sk::Transform::identity(), None);
+}
+
 pub fn number_text_color(fill: Color32, color: Color32) -> Color32 {
     if fill.a() < 10 {
         return color;
@@ -545,6 +765,7 @@ pub fn draw_shape(pm: &mut sk::Pixmap, shape: &Shape, number: usize) {
             }
         }
         Shape::Censor { a, b, block } => pixelate(pm, *a, *b, *block),
+        Shape::Image { a, b, pic, src } => draw_picture(pm, pic, *a, *b, *src),
         Shape::Text { pos, text, color, size, fill, outline, font } => {
             let (w, h) = measure_text(text, *size, *font);
             let pad = size * 0.25;
@@ -859,4 +1080,126 @@ pub fn render(base: &RgbaImage, shapes: &[Shape], crop: Option<[u32; 4]>, s: &Se
     let annotated = annotate(base, shapes);
     let (pm, l) = compose(&annotated, crop, s);
     (from_pixmap(pm), l)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    fn picture(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 4]) -> Arc<Picture> {
+        Arc::new(Picture::new(RgbaImage::from_fn(w, h, |x, y| Rgba(f(x, y)))))
+    }
+
+    fn rgb(pm: &sk::Pixmap, x: u32, y: u32) -> [u8; 3] {
+        let p = pm.pixel(x, y).unwrap();
+        [p.red(), p.green(), p.blue()]
+    }
+
+    const RED: [u8; 4] = [255, 0, 0, 255];
+    const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+    #[test]
+    fn a_side_handle_changes_one_dimension_and_a_corner_both() {
+        let r = [100.0, 100.0, 300.0, 200.0];
+        assert_eq!(resize_rect(r, 5, [400.0, 500.0], true, 8.0), [100.0, 100.0, 400.0, 200.0]);
+        assert_eq!(resize_rect(r, 4, [0.0, 50.0], true, 8.0), [100.0, 50.0, 300.0, 200.0]);
+        assert_eq!(resize_rect(r, 6, [0.0, 260.0], true, 8.0), [100.0, 100.0, 300.0, 260.0]);
+        assert_eq!(resize_rect(r, 7, [40.0, 0.0], true, 8.0), [40.0, 100.0, 300.0, 200.0]);
+        // a corner keeps two to one; with the proportions let go it follows the pointer
+        assert_eq!(resize_rect(r, 3, [500.0, 150.0], true, 8.0), [100.0, 100.0, 500.0, 300.0]);
+        assert_eq!(resize_rect(r, 3, [500.0, 150.0], false, 8.0), [100.0, 100.0, 500.0, 150.0]);
+        // the top left corner moves, the bottom right one stays
+        assert_eq!(resize_rect(r, 0, [0.0, 180.0], true, 8.0), [0.0, 50.0, 300.0, 200.0]);
+    }
+
+    #[test]
+    fn a_resized_picture_never_turns_over_or_vanishes() {
+        let r = [100.0, 100.0, 300.0, 200.0];
+        for handle in 0..8 {
+            for p in [[-900.0, -900.0], [900.0, 900.0], [900.0, -900.0], [-900.0, 900.0], [200.0, 150.0]] {
+                for keep in [true, false] {
+                    let o = resize_rect(r, handle, p, keep, 8.0);
+                    assert!(o[2] - o[0] >= 7.99 && o[3] - o[1] >= 7.99, "handle {handle} to {p:?}: {o:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_crop_frame_stays_inside_the_picture() {
+        let size = [400.0, 300.0];
+        let r = [10.0, 10.0, 110.0, 60.0];
+        assert_eq!(drag_crop(r, 8, [1000.0, 1000.0], size, 4.0), [300.0, 250.0, 400.0, 300.0]);
+        assert_eq!(drag_crop(r, 8, [-1000.0, 5.0], size, 4.0), [0.0, 15.0, 100.0, 65.0]);
+        assert_eq!(drag_crop(r, 0, [-50.0, -50.0], size, 4.0), [0.0, 0.0, 110.0, 60.0]);
+        assert_eq!(drag_crop(r, 3, [1000.0, 1000.0], size, 4.0), [10.0, 10.0, 400.0, 300.0]);
+        // an edge stops short of the opposite one
+        assert_eq!(drag_crop(r, 7, [500.0, 0.0], size, 4.0), [106.0, 10.0, 110.0, 60.0]);
+        assert_eq!(drag_crop(r, 4, [0.0, 500.0], size, 4.0), [10.0, 56.0, 110.0, 60.0]);
+        assert_eq!(drag_crop(r, 5, [-500.0, 77.0], size, 4.0), [10.0, 10.0, 14.0, 60.0]);
+    }
+
+    #[test]
+    fn what_is_kept_by_a_crop_stays_where_it_was() {
+        // half size: the picture's pixel (100, 50) is at (150, 125)
+        let (a, b) = crop_object([100.0, 100.0], [300.0, 200.0], [0.0, 0.0, 400.0, 200.0], [100.0, 50.0, 300.0, 150.0]);
+        assert_eq!((a, b), ([150.0, 125.0], [250.0, 175.0]));
+        // stretched in width alone
+        let (a, b) = crop_object([100.0, 100.0], [500.0, 200.0], [0.0, 0.0, 400.0, 200.0], [100.0, 50.0, 300.0, 150.0]);
+        assert_eq!((a, b), ([200.0, 125.0], [400.0, 175.0]));
+        // and widening it again brings back what was cut off, in the same place
+        let (a, b) = crop_object(a, b, [100.0, 50.0, 300.0, 150.0], [0.0, 0.0, 400.0, 200.0]);
+        assert_eq!((a, b), ([100.0, 100.0], [500.0, 200.0]));
+    }
+
+    #[test]
+    fn a_picture_object_is_drawn_where_it_lies() {
+        let base = RgbaImage::from_pixel(400, 300, Rgba([255, 255, 255, 255]));
+        let pic = picture(200, 100, |x, _| if x < 100 { RED } else { BLUE });
+        let whole = Shape::Image { a: [50.0, 50.0], b: [250.0, 150.0], pic: pic.clone(), src: [0.0, 0.0, 200.0, 100.0] };
+        let pm = annotate(&base, &[whole]);
+        assert_eq!(rgb(&pm, 60, 100), [255, 0, 0]);
+        assert_eq!(rgb(&pm, 240, 100), [0, 0, 255]);
+        assert_eq!(rgb(&pm, 20, 20), [255, 255, 255]);
+        assert_eq!(rgb(&pm, 260, 100), [255, 255, 255]);
+        // only its right half, enlarged to the same place
+        let half = Shape::Image { a: [50.0, 50.0], b: [250.0, 150.0], pic: pic.clone(), src: [100.0, 0.0, 200.0, 100.0] };
+        let pm = annotate(&base, &[half]);
+        assert_eq!(rgb(&pm, 60, 100), [0, 0, 255]);
+        // partly outside the screenshot: what is inside is drawn, nothing breaks
+        let outside = Shape::Image { a: [-100.0, -40.0], b: [100.0, 60.0], pic, src: [0.0, 0.0, 200.0, 100.0] };
+        let pm = annotate(&base, &[outside]);
+        assert_eq!(rgb(&pm, 90, 10), [0, 0, 255]);
+    }
+
+    #[test]
+    fn a_strongly_shrunk_picture_is_averaged_not_picked_apart() {
+        // one-pixel black and white stripes: drawn sixteen times smaller they must come out
+        // grey, where taking single pixels would give black or white
+        let pic = picture(1024, 512, |x, _| if x % 2 == 0 { [0, 0, 0, 255] } else { [255, 255, 255, 255] });
+        let base = RgbaImage::from_pixel(200, 100, Rgba([255, 0, 0, 255]));
+        let pm = annotate(&base, &[Shape::Image { a: [20.0, 20.0], b: [84.0, 52.0], pic, src: [0.0, 0.0, 1024.0, 512.0] }]);
+        for x in 24..80 {
+            let [r, g, b] = rgb(&pm, x, 36);
+            assert!((110..=145).contains(&r) && r == g && g == b, "pixel {x}: {r} {g} {b}");
+        }
+    }
+
+    #[test]
+    fn a_huge_picture_is_scaled_down_when_taken_in() {
+        let pic = Picture::new(RgbaImage::from_pixel(5000, 10, Rgba(RED)));
+        assert_eq!((pic.width(), pic.height()), (Picture::MAX_SIDE, 8));
+        let (small, k) = pic.within(1024);
+        assert_eq!((small.width(), k), (1024, 0.25));
+    }
+
+    #[test]
+    fn a_picture_object_keeps_its_size_when_the_screenshot_is_turned() {
+        let pic = picture(20, 10, |_, _| RED);
+        let mut s = Shape::Image { a: [100.0, 100.0], b: [300.0, 200.0], pic, src: [0.0, 0.0, 20.0, 10.0] };
+        // a quarter turn clockwise of a 1000 × 600 screenshot
+        s.map_points(&|p: P| [600.0 - p[1], p[0]]);
+        assert_eq!(s.bounds(), [350.0, 150.0, 550.0, 250.0]);
+    }
 }

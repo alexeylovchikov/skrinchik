@@ -164,6 +164,7 @@ mod tests {
         use render::{FontChoice, Shape};
         let base = Arc::new(sample::sample_image());
         let red = Color32::from_rgb(0xe0, 0x1b, 0x24);
+        let pic = Arc::new(render::Picture::new(sample::bg_preset(1)));
         let shapes = vec![
             Shape::Pen { pts: vec![[100.0, 100.0], [140.0, 130.0], [200.0, 150.0]], color: Color32::BLACK, width: 8.0 },
             Shape::Pen { pts: vec![[50.0, 50.0]], color: Color32::BLACK, width: 8.0 },
@@ -182,6 +183,9 @@ mod tests {
             Shape::Text { pos: [400.0, 560.0], text: "mono".into(), color: Color32::WHITE, size: 22.0, fill: Color32::TRANSPARENT, outline: Color32::TRANSPARENT, font: FontChoice::Mono },
             Shape::Number { pos: [960.0, 520.0], radius: 18.0, color: Color32::BLACK, fill: Color32::from_rgb(0xf6, 0x61, 0x51), border: Color32::TRANSPARENT },
             Shape::Number { pos: [1010.0, 520.0], radius: 18.0, color: Color32::WHITE, fill: Color32::TRANSPARENT, border: Color32::WHITE },
+            // a picture object: whole and shrunk, then a cropped part of it, enlarged
+            Shape::Image { a: [1000.0, 80.0], b: [1240.0, 230.0], pic: pic.clone(), src: [0.0, 0.0, pic.width() as f32, pic.height() as f32] },
+            Shape::Image { a: [1000.0, 260.0], b: [1300.0, 410.0], pic: pic.clone(), src: [200.0, 100.0, 300.0, 150.0] },
         ];
         let mut s = render::Settings::default();
         s.mode = render::BgMode::Solid;
