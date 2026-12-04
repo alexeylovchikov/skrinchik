@@ -1727,7 +1727,8 @@ impl CutEdge {
     pub const ALL: [CutEdge; 6] = [CutEdge::Straight, CutEdge::Gap, CutEdge::Torn, CutEdge::Zigzag, CutEdge::Wave, CutEdge::Frayed];
 
     /// For a sheet of this size: how many lines are left clear between the two parts, how
-    /// deep their edges are shaped, and how far the upper part throws its shadow.
+    /// deep their edges are shaped, and how far below its edge the upper part throws its
+    /// shadow.
     fn measures(self, frame: Frame) -> (i32, i32, i32) {
         let unit = ((frame[2].min(frame[3]) as f32 * 0.022).round() as i32).clamp(5, 24);
         match self {
@@ -1735,8 +1736,8 @@ impl CutEdge {
             // the band of bare sheet is three times as wide as the edges are deep, the edges
             // being eaten into by half their depth on average: wide enough for the two
             // parts to read as pulled apart, not as a line drawn across
-            CutEdge::Gap => (unit * 3, 0, unit),
-            _ => (unit * 2, unit, unit),
+            CutEdge::Gap => (unit * 3, 0, unit * 3 / 2),
+            _ => (unit * 2, unit, unit * 3 / 2),
         }
     }
 
@@ -1957,7 +1958,11 @@ fn torn_depth(x: i32, seed: i32, amp: i32) -> f32 {
         a + (b - a) * (t - i)
     };
     let a = amp as f32;
-    (0.5 * swell(a * 4.0, seed) + 0.3 * swell(a * 1.2, seed + 1) + 0.2 * noise(x, seed + 2)) * a
+    // the grain from one column to the next is a fifth of the depth on a small picture and
+    // no more than a pixel and a half on a large one, where it would stand out as a comb of
+    // hairs; what it gives up goes to the long swells
+    let grain = (0.2 * a).min(1.5);
+    (0.7 * a - grain) * swell(a * 4.0, seed) + 0.3 * a * swell(a * 1.2, seed + 1) + grain * noise(x, seed + 2)
 }
 
 /// How far, from 0 to `amp`, a frayed edge is eaten into at the column `x` of the sheet:
@@ -2005,19 +2010,92 @@ fn shape_edges(pm: &mut sk::Pixmap, upper_end: Option<i32>, lower_start: Option<
                 }
             }
         }
-        if let (Some(end), Some(edge)) = (upper_end, upper_edge) {
-            for y in (edge.floor() as i32).max(0)..(end + shadow).min(h) {
-                let below = y as f32 + 0.5 - edge;
-                let dark = 0.35 * (1.0 - below / shadow as f32);
-                if below <= 0.0 || dark <= 0.0 {
-                    continue;
-                }
-                // the shadow lies under the picture: it shows only where the pixel lets it
-                let i = ((y * w + x) * 4 + 3) as usize;
-                let a = data[i] as f32 / 255.0;
-                data[i] = ((a + dark * (1.0 - a)) * 255.0).round().min(255.0) as u8;
+    }
+    let Some(end) = upper_end.filter(|_| shadow > 0) else { return };
+    let cast = EdgeShadow::of(w, end, look, along, seed);
+    for x in 0..w {
+        let edge = end as f32 - shape.depth(along + x, seed, amp, false);
+        for y in (edge.floor() as i32).max(0)..(end + cast.len).min(h) {
+            let dark = cast.at(x, y);
+            if y as f32 + 0.5 <= edge || dark <= 0.0 {
+                continue;
+            }
+            // the shadow lies under the picture: it shows only where the pixel lets it
+            let i = ((y * w + x) * 4 + 3) as usize;
+            let a = data[i] as f32 / 255.0;
+            data[i] = ((a + dark * (1.0 - a)) * 255.0).round().min(255.0) as u8;
+        }
+    }
+}
+
+/// The shadow the upper part of a cut throws into the gap: darkest right under the edge and
+/// fading out below it. Where the edge is ragged from one column to the next the shadow is
+/// smoothed along it, or it would come out in streaks; where the edge is cut in teeth it is
+/// not, or it would fill the notches between them and hide the teeth.
+struct EdgeShadow {
+    w: i32,
+    top: i32,
+    rows: i32,
+    /// How far below the edge the shadow goes.
+    len: i32,
+    dark: Vec<f32>,
+}
+
+impl EdgeShadow {
+    fn of(w: i32, end: i32, look: EdgeLook, along: i32, seed: i32) -> EdgeShadow {
+        let EdgeLook { edge, amp, shadow } = look;
+        let len = shadow;
+        // how far the smoothing along the edge reaches in one pass, and how many passes:
+        // a torn edge is ragged column by column, the others only need their corners eased
+        let (reach, passes) = match edge {
+            CutEdge::Torn => (((shadow as f32 * 0.2).round() as i32).max(1), 3),
+            _ => (1, 1),
+        };
+        let (top, rows) = (end - amp - 2, amp + len + 4);
+        let (wu, ru) = (w as usize, rows as usize);
+        let mut dark = vec![0.0f32; wu * ru];
+        for x in 0..w {
+            let at = end as f32 - edge.depth(along + x, seed, amp, false);
+            for y in 0..rows {
+                // from 1 at the edge, and under the part itself, to 0: quickly at first and
+                // with a long faint end
+                let t = (1.0 - ((top + y) as f32 + 0.5 - at) / len as f32).clamp(0.0, 1.0);
+                dark[y as usize * wu + x as usize] = t * t;
             }
         }
+        let mut line = vec![0.0f32; wu.max(ru)];
+        // three passes of a box are close to a round blur; the ends go on as they are
+        let k = 1.0 / (reach * 2 + 1) as f32;
+        for _ in 0..passes {
+            for y in 0..ru {
+                let row = &mut dark[y * wu..(y + 1) * wu];
+                line[..wu].copy_from_slice(row);
+                let mut sum: f32 = (-reach..=reach).map(|d| line[d.clamp(0, w - 1) as usize]).sum();
+                for x in 0..w {
+                    row[x as usize] = sum * k;
+                    sum += line[(x + reach + 1).min(w - 1) as usize] - line[(x - reach).max(0) as usize];
+                }
+            }
+        }
+        // and a little down the columns, so that it does not begin as a hard line
+        for x in 0..wu {
+            for y in 0..ru {
+                line[y] = dark[y * wu + x];
+            }
+            for y in 0..ru {
+                dark[y * wu + x] = (line[y.saturating_sub(1)] + line[y] + line[(y + 1).min(ru - 1)]) / 3.0;
+            }
+        }
+        EdgeShadow { w, top, rows, len, dark }
+    }
+
+    /// How dark the shadow is at the column `x` and the line `y` of the picture.
+    fn at(&self, x: i32, y: i32) -> f32 {
+        let row = y - self.top;
+        if row < 0 || row >= self.rows || x < 0 || x >= self.w {
+            return 0.0;
+        }
+        0.38 * self.dark[(row * self.w + x) as usize]
     }
 }
 
@@ -2478,6 +2556,41 @@ mod tests {
         // while a shaped edge is left as the end of the sheet
         assert_eq!(at_end(CutEdge::Zigzag).1, [0, 0, 400, 214]);
         assert_eq!(at_end(CutEdge::Torn).1, [0, 0, 400, 214]);
+    }
+
+    #[test]
+    fn the_shadow_in_the_gap_is_soft_along_the_edge_too() {
+        let img = RgbaImage::from_pixel(400, 300, Rgba(RED));
+        let (shapes, frame) = opened(&img);
+        for edge in [CutEdge::Gap, CutEdge::Torn, CutEdge::Wave, CutEdge::Frayed] {
+            let (cut, new) = cut_out(&shapes, frame, &Cut { rows: true, from: 100.0, to: 200.0, edge }).unwrap();
+            let out = render(&cut, new, Color32::TRANSPARENT, &Settings::default()).0;
+            // on a clear sheet the gap shows the shadow alone: black, as dark as it is thick
+            let dark = |x: u32, y: u32| {
+                let p = out.get_pixel(x, y).0;
+                assert_eq!(&p[..3], &[0, 0, 0], "{edge:?} at {x}, {y}");
+                p[3] as i32
+            };
+            // where the upper part ends in each column: the first line that is not red
+            let ends: Vec<u32> = (0..400).map(|x| (90..101).find(|y| out.get_pixel(x, *y).0 != RED).unwrap()).collect();
+            for x in 0..400u32 {
+                // right under the part the shadow is there, further down it only fades,
+                // and it is gone before the lower part begins
+                let under: Vec<i32> = (1..14).map(|d| dark(x, ends[x as usize] + d)).collect();
+                assert!(under[0] >= 40, "{edge:?} column {x}: {under:?}");
+                assert!(under.windows(2).all(|w| w[1] <= w[0] + 1), "{edge:?} column {x}: {under:?}");
+                assert!(under[10] <= 6 && under[12] <= 1, "{edge:?} column {x}: {under:?}");
+            }
+            // under a torn edge it hardly changes from one column to the next, however ragged
+            // the edge is: no streaks. Teeth are another matter: each throws its own shadow
+            if !matches!(edge, CutEdge::Gap | CutEdge::Torn) {
+                continue;
+            }
+            for y in 101..106 {
+                let step = (0..399).map(|x| (dark(x + 1, y) - dark(x, y)).abs()).max().unwrap();
+                assert!(step <= 8, "{edge:?} line {y}: {step}");
+            }
+        }
     }
 
     #[test]
