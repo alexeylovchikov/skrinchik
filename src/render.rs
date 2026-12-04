@@ -153,6 +153,28 @@ pub struct Picture {
     halves: OnceLock<Vec<sk::Pixmap>>,
     /// Nothing shows through any pixel of it, so it can be copied over what lies under it.
     opaque: bool,
+    /// What Cut Out left on it: its pixels without the shadows that fall into the gaps, and
+    /// where the cuts are. `full` is these with the shadows drawn. Kept so that the next cut
+    /// takes paper for paper and gaps for gaps, and the shadows are thrown anew by what
+    /// paper is left.
+    cuts: Option<(sk::Pixmap, Vec<CutMark>)>,
+}
+
+/// The trace of one cut on a picture: the edge of the part that throws its shadow into the
+/// gap, in the picture's own pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CutMark {
+    /// The gap goes across the picture and the shadow falls down into it; otherwise the gap
+    /// goes down the picture and the shadow falls to the right.
+    rows: bool,
+    /// The line (or the column) that part ends before.
+    end: i32,
+    /// How deep its edge is shaped: no further above `end` than this is the edge looked for.
+    amp: i32,
+    /// How far the shadow falls.
+    len: i32,
+    /// The edge is ragged from one column to the next, and its shadow is smoothed along it.
+    grain: bool,
 }
 
 impl Picture {
@@ -179,7 +201,27 @@ impl Picture {
 
     pub fn from_pixmap(full: sk::Pixmap) -> Picture {
         let opaque = full.data().chunks_exact(4).all(|p| p[3] == 255);
-        Picture { full, halves: OnceLock::new(), opaque }
+        Picture { full, halves: OnceLock::new(), opaque, cuts: None }
+    }
+
+    /// A picture with cuts in it: `paper` is its pixels with the gaps clear, and the shadows
+    /// of the cuts are drawn into the gaps from where the paper ends now.
+    fn cut(paper: sk::Pixmap, marks: Vec<CutMark>) -> Picture {
+        if marks.is_empty() {
+            return Self::from_pixmap(paper);
+        }
+        let mut full = paper.clone();
+        for m in &marks {
+            if m.rows {
+                cast_shadow(&mut full, &paper, *m);
+            } else {
+                // a gap down the picture is one across it with the picture laid on its side
+                let mut laid = transposed(&full);
+                cast_shadow(&mut laid, &transposed(&paper), *m);
+                full = transposed(&laid);
+            }
+        }
+        Picture { cuts: Some((paper, marks)), ..Self::from_pixmap(full) }
     }
 
     /// Whether nothing shows through it anywhere.
@@ -200,7 +242,9 @@ impl Picture {
                 d[o..o + 4].copy_from_slice(&s[i..i + 4]);
             }
         }
-        Picture { full: out, halves: OnceLock::new(), opaque: self.opaque }
+        // the shadows turn with the picture as they are drawn: a mark only knows a shadow
+        // that falls down or to the right
+        Picture { full: out, halves: OnceLock::new(), opaque: self.opaque, cuts: None }
     }
 
     pub fn width(&self) -> u32 {
@@ -1882,7 +1926,27 @@ fn cut_picture(s: &Shape, rows: bool, lo: i32, hi: i32, gap: i32, look: EdgeLook
     let b = s.bounds();
     let (x0, y0) = (b[0].floor() as i32, b[1].floor() as i32);
     let (w, h) = ((b[2].ceil() as i32 - x0).clamp(1, MAX_SHEET), (b[3].ceil() as i32 - y0).clamp(1, MAX_SHEET));
-    let mut pm = annotate(std::slice::from_ref(s), [x0, y0, w, h], Color32::TRANSPARENT);
+    // what earlier cuts left on the picture goes on with it as long as it lies the way it
+    // was cut, upright and at its own size: then its paper is drawn without the shadows, and
+    // the cuts are where they were. Turned or resized, it is taken as it looks.
+    let (mut pm, mut marks) = match s {
+        Shape::Image { a, b, pic, src, angle } if *angle == 0.0 && ((b[0] - a[0]) - (src[2] - src[0])).abs() < 0.01 && ((b[1] - a[1]) - (src[3] - src[1])).abs() < 0.01 && pic.cuts.is_some() => {
+            let (paper, marks) = pic.cuts.as_ref().unwrap();
+            let bare = Shape::Image { a: *a, b: *b, pic: Arc::new(Picture::from_pixmap(paper.clone())), src: *src, angle: 0.0 };
+            let pm = annotate(std::slice::from_ref(&bare), [x0, y0, w, h], Color32::TRANSPARENT);
+            let marks = marks
+                .iter()
+                .filter_map(|m| {
+                    // from the picture's own pixels to those of the part of it that shows
+                    let (from, origin, size) = if m.rows { (a[1] - src[1], y0, h) } else { (a[0] - src[0], x0, w) };
+                    let end = (m.end as f32 + from - origin as f32).round() as i32;
+                    (end > 0 && end < size).then_some(CutMark { end, ..*m })
+                })
+                .collect();
+            (pm, marks)
+        }
+        _ => (annotate(std::slice::from_ref(s), [x0, y0, w, h], Color32::TRANSPARENT), Vec::new()),
+    };
     // from here on the band is one of lines; a band of columns is cut with the picture laid
     // on its side
     let (start, along) = if rows { (y0, x0) } else { (x0, y0) };
@@ -1895,7 +1959,9 @@ fn cut_picture(s: &Shape, rows: bool, lo: i32, hi: i32, gap: i32, look: EdgeLook
     if upper == 0 && lower == 0 {
         return None;
     }
-    let between = if upper > 0 && lower > 0 { gap } else { 0 };
+    // the part above the band keeps the gap under it even with nothing left below: there
+    // its shadow falls, as at the end of the sheet
+    let between = if upper > 0 { gap } else { 0 };
     let new_len = upper + between + lower;
     let mut out = sk::Pixmap::new(pm.width(), new_len as u32)?;
     {
@@ -1905,11 +1971,25 @@ fn cut_picture(s: &Shape, rows: bool, lo: i32, hi: i32, gap: i32, look: EdgeLook
         let at = (upper + between) as usize * row;
         dd[at..at + lower as usize * row].copy_from_slice(&sd[to as usize * row..]);
     }
-    if look.amp > 0 || (look.shadow > 0 && between > 0) {
+    if look.amp > 0 {
         shape_edges(&mut out, (upper > 0).then_some(upper), (lower > 0).then_some(upper + between), look, along, lo);
     }
     if !rows {
         out = transposed(&out);
+    }
+    // the earlier cuts the same way: one before the band stays, one beyond it moves up with
+    // its part, one inside it is gone. Those the other way are where they were
+    marks.retain_mut(|m| {
+        if m.rows != rows || m.end <= from {
+            return true;
+        }
+        m.end -= (to - from) - between;
+        m.end + (to - from) - between > to
+    });
+    // and this one. With nothing below, the shadow has the gap alone to fade out in
+    let reach = if lower > 0 { look.shadow } else { look.shadow.min(between) };
+    if upper > 0 && between > 0 && reach > 0 {
+        marks.push(CutMark { rows, end: upper, amp: look.amp, len: reach, grain: look.edge == CutEdge::Torn });
     }
     // the part above the band stays where it was; a picture that began inside the band now
     // begins right after the gap
@@ -1919,7 +1999,7 @@ fn cut_picture(s: &Shape, rows: bool, lo: i32, hi: i32, gap: i32, look: EdgeLook
     } else {
         ([new_start as f32, y0 as f32], [(new_start + new_len) as f32, (y0 + h) as f32])
     };
-    let pic = Arc::new(Picture::from_pixmap(out));
+    let pic = Arc::new(Picture::cut(out, marks));
     let src = [0.0, 0.0, pic.width() as f32, pic.height() as f32];
     Some(Shape::Image { a, b, pic, src, angle: 0.0 })
 }
@@ -1978,11 +2058,11 @@ fn frayed_depth(x: i32, seed: i32, amp: i32) -> f32 {
 }
 
 /// Shapes the edges left by a cut: the lower edge of the part that ends at the line
-/// `upper_end`, and the upper edge of the part that begins at the line `lower_start`. The
-/// upper part throws a soft shadow on what shows through below it. `along` is the sheet's
-/// column of the picture's first one, so that pictures lying on each other are shaped alike.
+/// `upper_end`, and the upper edge of the part that begins at the line `lower_start`.
+/// `along` is the sheet's column of the picture's first one, so that pictures lying on each
+/// other are shaped alike.
 fn shape_edges(pm: &mut sk::Pixmap, upper_end: Option<i32>, lower_start: Option<i32>, look: EdgeLook, along: i32, seed: i32) {
-    let EdgeLook { edge: shape, amp, shadow } = look;
+    let EdgeLook { edge: shape, amp, .. } = look;
     let (w, h) = (pm.width() as i32, pm.height() as i32);
     let data = pm.data_mut();
     let fade = |data: &mut [u8], x: i32, y: i32, k: f32| {
@@ -1992,8 +2072,8 @@ fn shape_edges(pm: &mut sk::Pixmap, upper_end: Option<i32>, lower_start: Option<
         }
     };
     for x in 0..w {
-        let upper_edge = upper_end.map(|end| end as f32 - shape.depth(along + x, seed, amp, false));
-        if let (Some(end), Some(edge)) = (upper_end, upper_edge) {
+        if let Some(end) = upper_end {
+            let edge = end as f32 - shape.depth(along + x, seed, amp, false);
             for y in (end - amp - 1).max(0)..end {
                 let cover = (edge - y as f32).clamp(0.0, 1.0);
                 if cover < 1.0 {
@@ -2011,16 +2091,22 @@ fn shape_edges(pm: &mut sk::Pixmap, upper_end: Option<i32>, lower_start: Option<
             }
         }
     }
-    let Some(end) = upper_end.filter(|_| shadow > 0) else { return };
-    let cast = EdgeShadow::of(w, end, look, along, seed);
+}
+
+/// Draws into `pm` the shadow that the part of `paper` above a cut across it throws into the
+/// gap: under the pixels, where they let it show.
+fn cast_shadow(pm: &mut sk::Pixmap, paper: &sk::Pixmap, mark: CutMark) {
+    let Some(cast) = EdgeShadow::of(paper, mark) else { return };
+    let w = pm.width() as i32;
+    let data = pm.data_mut();
     for x in 0..w {
-        let edge = end as f32 - shape.depth(along + x, seed, amp, false);
-        for y in (edge.floor() as i32).max(0)..(end + cast.len).min(h) {
+        let Some(edge) = cast.edges[x as usize] else { continue };
+        for y in cast.top..cast.top + cast.rows {
             let dark = cast.at(x, y);
-            if y as f32 + 0.5 <= edge || dark <= 0.0 {
+            // the shadow falls below the edge: what shows through the part itself is its own
+            if dark <= 0.0 || y as f32 + 0.5 <= edge {
                 continue;
             }
-            // the shadow lies under the picture: it shows only where the pixel lets it
             let i = ((y * w + x) * 4 + 3) as usize;
             let a = data[i] as f32 / 255.0;
             data[i] = ((a + dark * (1.0 - a)) * 255.0).round().min(255.0) as u8;
@@ -2029,38 +2115,66 @@ fn shape_edges(pm: &mut sk::Pixmap, upper_end: Option<i32>, lower_start: Option<
 }
 
 /// The shadow the upper part of a cut throws into the gap: darkest right under the edge and
-/// fading out below it. Where the edge is ragged from one column to the next the shadow is
-/// smoothed along it, or it would come out in streaks; where the edge is cut in teeth it is
-/// not, or it would fill the notches between them and hide the teeth.
+/// fading out below it. The edge is where the paper ends now, column by column: where a
+/// later cut the other way took the paper away, nothing throws a shadow. Where the edge is
+/// ragged from one column to the next the shadow is smoothed along it, or it would come out
+/// in streaks; where the edge is cut in teeth it is not, or it would fill the notches
+/// between them and hide the teeth.
 struct EdgeShadow {
     w: i32,
     top: i32,
     rows: i32,
-    /// How far below the edge the shadow goes.
-    len: i32,
+    /// Where the paper ends in each column, if there is paper above the gap in it: only
+    /// there, and below that, the shadow falls. Towards the corner of the paper it grows
+    /// faint, being smoothed along the edge with the columns that throw none.
+    edges: Vec<Option<f32>>,
     dark: Vec<f32>,
 }
 
 impl EdgeShadow {
-    fn of(w: i32, end: i32, look: EdgeLook, along: i32, seed: i32) -> EdgeShadow {
-        let EdgeLook { edge, amp, shadow } = look;
-        let len = shadow;
+    fn of(paper: &sk::Pixmap, mark: CutMark) -> Option<EdgeShadow> {
+        let (w, h) = (paper.width() as i32, paper.height() as i32);
+        let CutMark { end, amp, len, grain, .. } = mark;
+        // the edge is looked for as deep as it was shaped, and a line either way more: a
+        // picture moved by a part of a pixel is drawn anew between its lines
+        let (top, last) = ((end - amp - 2).max(0), (end + 1).min(h));
+        let rows = (end + len + 2).min(h) - top;
+        if len < 1 || rows < 1 || top >= last {
+            return None;
+        }
+        let alpha = |x: i32, y: i32| paper.data()[((y * w + x) * 4 + 3) as usize];
+        let ends: Vec<Option<i32>> = (0..w).map(|x| (top..last).rev().find(|y| alpha(x, *y) > 0)).collect();
+        let edges: Vec<Option<f32>> = (0..w).map(|x| ends[x as usize].map(|y| y as f32 + alpha(x, y) as f32 / 255.0)).collect();
+        // the tip of a tooth of an edge the other way, or a column the paper only touches,
+        // throws as much less of a shadow as there is less paper right above the gap: all
+        // of it only where the paper is half as thick as the shadow is long
+        let need = (len as f32 / 2.0).max(1.0);
+        let thick: Vec<f32> = (0..w)
+            .map(|x| {
+                let Some(end) = ends[x as usize] else { return 0.0 };
+                let mut paper = 0.0;
+                for y in (0..=end).rev() {
+                    let a = alpha(x, y);
+                    if a == 0 || paper >= need {
+                        break;
+                    }
+                    paper += a as f32 / 255.0;
+                }
+                (paper / need).min(1.0)
+            })
+            .collect();
         // how far the smoothing along the edge reaches in one pass, and how many passes:
         // a torn edge is ragged column by column, the others only need their corners eased
-        let (reach, passes) = match edge {
-            CutEdge::Torn => (((shadow as f32 * 0.2).round() as i32).max(1), 3),
-            _ => (1, 1),
-        };
-        let (top, rows) = (end - amp - 2, amp + len + 4);
+        let (reach, passes) = if grain { (((len as f32 * 0.2).round() as i32).max(1), 3) } else { (1, 1) };
         let (wu, ru) = (w as usize, rows as usize);
         let mut dark = vec![0.0f32; wu * ru];
         for x in 0..w {
-            let at = end as f32 - edge.depth(along + x, seed, amp, false);
+            let Some(at) = edges[x as usize] else { continue };
             for y in 0..rows {
                 // from 1 at the edge, and under the part itself, to 0: quickly at first and
                 // with a long faint end
                 let t = (1.0 - ((top + y) as f32 + 0.5 - at) / len as f32).clamp(0.0, 1.0);
-                dark[y as usize * wu + x as usize] = t * t;
+                dark[y as usize * wu + x as usize] = t * t * thick[x as usize];
             }
         }
         let mut line = vec![0.0f32; wu.max(ru)];
@@ -2086,7 +2200,7 @@ impl EdgeShadow {
                 dark[y * wu + x] = (line[y.saturating_sub(1)] + line[y] + line[(y + 1).min(ru - 1)]) / 3.0;
             }
         }
-        EdgeShadow { w, top, rows, len, dark }
+        Some(EdgeShadow { w, top, rows, edges, dark })
     }
 
     /// How dark the shadow is at the column `x` and the line `y` of the picture.
@@ -2591,6 +2705,160 @@ mod tests {
                 assert!(step <= 8, "{edge:?} line {y}: {step}");
             }
         }
+    }
+
+    /// How dark the shadow is at a place of a picture drawn on a clear sheet: nothing else
+    /// is black there.
+    fn shade(out: &RgbaImage, x: u32, y: u32) -> u8 {
+        let p = out.get_pixel(x, y).0;
+        if p[..3] == [0, 0, 0] { p[3] } else { 0 }
+    }
+
+    /// The marks of the cuts kept with the only picture among the shapes.
+    fn marks(shapes: &[Shape]) -> Vec<CutMark> {
+        let Shape::Image { pic, .. } = &shapes[0] else { panic!("{:?}", shapes[0]) };
+        pic.cuts.as_ref().map(|c| c.1.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn where_two_cuts_cross_no_shadow_falls() {
+        let img = RgbaImage::from_pixel(400, 300, Rgba(RED));
+        for edge in [CutEdge::Gap, CutEdge::Torn, CutEdge::Zigzag, CutEdge::Frayed] {
+            for rows_first in [true, false] {
+                let (shapes, frame) = opened(&img);
+                let band = |rows: bool| if rows { (100.0, 200.0) } else { (150.0, 250.0) };
+                let (from, to) = band(rows_first);
+                let (shapes, frame) = cut_out(&shapes, frame, &Cut { rows: rows_first, from, to, edge }).unwrap();
+                let (from, to) = band(!rows_first);
+                let (shapes, frame) = cut_out(&shapes, frame, &Cut { rows: !rows_first, from, to, edge }).unwrap();
+                let what = format!("{edge:?}, {}", if rows_first { "lines first" } else { "columns first" });
+                // both cuts are kept with the picture, one across it and one down it
+                let kept = marks(&shapes);
+                assert_eq!(kept.len(), 2, "{what}: {kept:?}");
+                assert!(kept[0].rows == rows_first && kept[1].rows != rows_first, "{what}: {kept:?}");
+                let out = render(&shapes, frame, Color32::TRANSPARENT, &Settings::default()).0;
+                // the gaps begin at line 100 and at column 150, and are 10 wide at the least:
+                // where they cross there is no paper to throw a shadow, and the sheet is clear
+                for (x, y) in (151..160).flat_map(|x| (101..110).map(move |y| (x, y))) {
+                    assert_eq!(out.get_pixel(x, y).0[3], 0, "{what} at {x}, {y}");
+                }
+                // while beside the crossing each part still throws its own: down into the
+                // gap across the sheet, and to the right into the gap down it
+                for x in [60, 120, 190, 300] {
+                    let dark = (95..108).map(|y| shade(&out, x, y)).max().unwrap();
+                    assert!(dark >= 40, "{what}: column {x}: {dark}");
+                }
+                for y in [40, 80, 140, 180] {
+                    let dark = (145..158).map(|x| shade(&out, x, y)).max().unwrap();
+                    assert!(dark >= 40, "{what}: line {y}: {dark}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_cut_keeps_the_shadows_of_the_earlier_ones_in_place() {
+        let img = RgbaImage::from_pixel(400, 300, Rgba(RED));
+        let (shapes, frame) = opened(&img);
+        // torn from 100 to 200: the gap is the 14 lines from 100
+        let (torn, frame) = cut_out(&shapes, frame, &Cut { rows: true, from: 100.0, to: 200.0, edge: CutEdge::Torn }).unwrap();
+        let first = marks(&torn);
+        assert!(first.len() == 1 && first[0].rows && first[0].end == 100, "{first:?}");
+        let under = |shapes: &[Shape], frame: Frame, x: u32, line: u32| {
+            let out = render(shapes, frame, Color32::TRANSPARENT, &Settings::default()).0;
+            (line - 5..line + 8).map(|y| shade(&out, x, y)).max().unwrap()
+        };
+        // a straight cut across it leaves no gap and no shadow of its own, and the torn one
+        // is as it was on either side
+        let (out, new) = cut_out(&torn, frame, &Cut { rows: false, from: 150.0, to: 250.0, edge: CutEdge::Straight }).unwrap();
+        assert_eq!(new, [0, 0, 300, 214]);
+        assert_eq!(marks(&out), first);
+        assert!(under(&out, new, 60, 100) >= 40 && under(&out, new, 240, 100) >= 40);
+        // a cut above it moves it up with its part
+        let (out, new) = cut_out(&torn, frame, &Cut { rows: true, from: 20.0, to: 60.0, edge: CutEdge::Straight }).unwrap();
+        assert_eq!(new, [0, 0, 400, 174]);
+        assert!(matches!(marks(&out)[..], [m] if m.end == 60), "{:?}", marks(&out));
+        assert!(under(&out, new, 200, 60) >= 40);
+        // one below it leaves it where it is, and adds its own
+        let (out, new) = cut_out(&torn, frame, &Cut { rows: true, from: 150.0, to: 180.0, edge: CutEdge::Gap }).unwrap();
+        assert!(matches!(marks(&out)[..], [a, b] if a.end == 100 && b.end == 150), "{:?}", marks(&out));
+        assert!(under(&out, new, 200, 100) >= 40 && under(&out, new, 200, 150) >= 40);
+        // and one that takes the gap away takes its shadow too
+        let (out, new) = cut_out(&torn, frame, &Cut { rows: true, from: 80.0, to: 130.0, edge: CutEdge::Straight }).unwrap();
+        assert!(marks(&out).is_empty(), "{:?}", marks(&out));
+        let flat = render(&out, new, Color32::TRANSPARENT, &Settings::default()).0;
+        assert!(flat.pixels().all(|p| p.0 == RED));
+    }
+
+    #[test]
+    fn a_shadow_is_not_cut_again_as_if_it_were_paper() {
+        let img = RgbaImage::from_pixel(400, 300, Rgba(RED));
+        let (shapes, frame) = opened(&img);
+        let (shapes, frame) = cut_out(&shapes, frame, &Cut { rows: true, from: 100.0, to: 200.0, edge: CutEdge::Gap }).unwrap();
+        // a zigzag down the sheet: its teeth are cut in the paper alone. Were the shadow in
+        // the gap taken for paper, the teeth would be cut in it too, and the columns right
+        // after the new gap would begin with shadow where the first gap crosses them
+        let (shapes, frame) = cut_out(&shapes, frame, &Cut { rows: false, from: 150.0, to: 250.0, edge: CutEdge::Zigzag }).unwrap();
+        let out = render(&shapes, frame, Color32::TRANSPARENT, &Settings::default()).0;
+        let Shape::Image { pic, .. } = &shapes[0] else { panic!() };
+        let (paper, _) = pic.cuts.as_ref().unwrap();
+        // the paper is the red picture or nothing, never a shade of black
+        assert!(paper.data().chunks_exact(4).all(|p| p[3] == 0 || p[0] > 0));
+        // and in the first gap no shadow is left of the new one's right edge but that of the
+        // part above it, fading down from line 100
+        let (_, amp, _) = CutEdge::Zigzag.measures([0, 0, 400, 221]);
+        for x in 150 + amp as u32 * 3 + 2..frame[2] as u32 {
+            let col: Vec<u8> = (101..120).map(|y| shade(&out, x, y)).collect();
+            assert!(col[0] >= 40 && col.windows(2).all(|w| w[1] <= w[0] + 1), "column {x}: {col:?}");
+        }
+    }
+
+    #[test]
+    fn a_cut_to_the_end_of_the_sheet_throws_its_whole_shadow() {
+        let img = RgbaImage::from_pixel(400, 300, Rgba(RED));
+        for edge in [CutEdge::Torn, CutEdge::Zigzag, CutEdge::Wave, CutEdge::Frayed] {
+            for rows in [true, false] {
+                let (shapes, frame) = opened(&img);
+                let (from, to) = if rows { (200.0, 300.0) } else { (300.0, 400.0) };
+                let (shapes, frame) = cut_out(&shapes, frame, &Cut { rows, from, to, edge }).unwrap();
+                let what = format!("{edge:?}, {}", if rows { "lines" } else { "columns" });
+                // the picture takes the gap left at the end of the sheet with it
+                assert_eq!(shapes[0].bounds(), [0.0, 0.0, frame[2] as f32, frame[3] as f32], "{what}");
+                assert_eq!(if rows { frame[3] } else { frame[2] }, from as i32 + 14, "{what}");
+                let out = render(&shapes, frame, Color32::TRANSPARENT, &Settings::default()).0;
+                let at = |along: u32, across: u32| if rows { shade(&out, along, across) } else { shade(&out, across, along) };
+                let start = from as u32 - 8;
+                for along in 0..if rows { 400 } else { 300 } {
+                    // from the edge the shadow only fades, and is gone before the sheet ends
+                    let fall: Vec<u8> = (start..start + 22).map(|across| at(along, across)).collect();
+                    let darkest = fall.iter().position(|d| *d == *fall.iter().max().unwrap()).unwrap();
+                    assert!(fall[darkest] >= 40, "{what} at {along}: {fall:?}");
+                    assert!(fall[darkest..].windows(2).all(|w| w[1] <= w[0] + 1), "{what} at {along}: {fall:?}");
+                    assert!(fall[darkest + 5] > 0 && fall[21] == 0, "{what} at {along}: {fall:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_turned_or_resized_is_cut_as_it_looks() {
+        let img = RgbaImage::from_pixel(400, 300, Rgba(RED));
+        let (shapes, frame) = opened(&img);
+        let (shapes, frame) = cut_out(&shapes, frame, &Cut { rows: true, from: 100.0, to: 200.0, edge: CutEdge::Torn }).unwrap();
+        let Shape::Image { a, b, pic, src, .. } = shapes[0].clone() else { panic!() };
+        // a quarter turn keeps the shadows as they are drawn, and no cuts to draw them by
+        assert!(pic.turned(true).cuts.is_none());
+        // moved by a part of a pixel the cut is still known
+        let moved = [Shape::Image { a: [a[0] + 0.4, a[1] + 0.4], b: [b[0] + 0.4, b[1] + 0.4], pic: pic.clone(), src, angle: 0.0 }];
+        let (out, _) = cut_out(&moved, frame, &Cut { rows: false, from: 150.0, to: 250.0, edge: CutEdge::Torn }).unwrap();
+        assert_eq!(marks(&out).len(), 2);
+        // made larger or turned it is not: the picture is taken with its shadows in it
+        let larger = [Shape::Image { a, b: [b[0] * 1.5, b[1] * 1.5], pic: pic.clone(), src, angle: 0.0 }];
+        let (out, _) = cut_out(&larger, [0, 0, 600, 321], &Cut { rows: false, from: 150.0, to: 250.0, edge: CutEdge::Torn }).unwrap();
+        assert!(matches!(marks(&out)[..], [m] if !m.rows), "{:?}", marks(&out));
+        let turned = [Shape::Image { a, b, pic, src, angle: 0.3 }];
+        let (out, _) = cut_out(&turned, frame, &Cut { rows: false, from: 150.0, to: 250.0, edge: CutEdge::Torn }).unwrap();
+        assert!(matches!(marks(&out)[..], [m] if !m.rows), "{:?}", marks(&out));
     }
 
     #[test]

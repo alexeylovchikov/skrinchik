@@ -488,6 +488,25 @@ impl App {
                     self.disp_scale = 1.0;
                     self.apply_cut(380.0, 620.0);
                 }
+                // a torn band across the picture and one down it: where they cross no paper
+                // is left, and no shadow falls
+                "cut-cross" => {
+                    self.apply_demo_state("cut-torn,cut-columns");
+                    self.cut_rows = true;
+                }
+                // torn bands that reach the lower and the right end of the sheet: each edge is
+                // left as the end of the sheet, with its shadow under it
+                "cut-end" => {
+                    self.cut_edge = CutEdge::Torn;
+                    self.disp_scale = 1.0;
+                    for rows in [true, false] {
+                        let f = self.frame();
+                        let len = if rows { f[3] } else { f[2] } as f32;
+                        self.cut_rows = rows;
+                        self.apply_cut(len - 160.0, len);
+                    }
+                    self.cut_rows = true;
+                }
                 "context" => {
                     self.apply_demo_state("shapes");
                     self.tool = Tool::Select;
