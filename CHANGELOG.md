@@ -1,6 +1,19 @@
 # Changelog
 
-<!-- last-commit: 1e99ac6d036b3f0ef73a7facedecd123d60564a2 -->
+<!-- last-commit: 0cdb7decc9a6c33f41f47e45c7c96a42d064b592 -->
+
+## 0.2.0 — 2026-12-04
+
+### New
+- **Preferences** window (`Ctrl+,`, also in the app menu). **Save Folder** sets where the save dialog opens for a screenshot, and **Image Format** (PNG, JPEG or WebP) sets the format offered first when saving.
+- Windows: **the program's own screen picker**. **Take a Screenshot** shows the desktop frozen over all the monitors: drag out an area in **Selection**, or pick one in **Screen** or **Window**, then press the round button or Enter; Esc cancels. **Show Pointer** (`P`) puts the mouse pointer into the picture.
+- Windows: **Skrinchik runs in the background** with an icon in the tray. A click on the icon takes a screenshot, and its menu has **Take a Screenshot**, **Open Skrinchik** and **Quit**. Every screenshot opens in a window of its own.
+- Windows: new switches in **Preferences**: **Start with Windows** (on by default), **Use Print Screen Key** (Print Screen opens Skrinchik instead of the Snipping Tool) and **Hide Tray Icon**.
+- Windows: the program's own window is left out of the screenshot, and the picker opens on the monitor the window is on, or on the one with the mouse pointer when there is no window.
+- Linux: **Screenshot Shortcut** in **Preferences** opens **Shortcut Setup**, which explains how to give Skrinchik a keyboard shortcut in GNOME or KDE Plasma and has the command ready to copy.
+
+### Fixed
+- `Ctrl+V` pasted nothing when the clipboard held a picture and no text.
 
 ## 0.1.0 — 2026-12-03
 
