@@ -153,6 +153,10 @@ struct ObjCrop {
 
 struct Shot {
     path: PathBuf,
+    /// What a hand would do before the picture is taken, one step a frame: see `pointer_step`.
+    script: std::collections::VecDeque<String>,
+    /// Where the scripted pointer is.
+    pointer: Pos2,
     frames: u32,
     requested: bool,
     result: Arc<Mutex<Option<Arc<egui::ColorImage>>>>,
@@ -368,7 +372,10 @@ impl App {
             if app.base.is_none() {
                 app.set_image(sample::sample_image(), "Sample".into(), "Built-in".into(), None);
             }
-            app.shot = Some(Shot { path, frames: 0, requested: false, result: Arc::new(Mutex::new(None)), started: std::time::Instant::now() });
+            // "press 400,300; move 420,330; release; key Enter": the pointer and the keys worked
+            // without a hand, for checking what a still picture of the window cannot show
+            let script = std::env::var("SKRINCHIK_POINTER").unwrap_or_default().split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            app.shot = Some(Shot { path, script, pointer: Pos2::ZERO, frames: 0, requested: false, result: Arc::new(Mutex::new(None)), started: std::time::Instant::now() });
             // Optional state to photograph, for checking other screens.
             if let Ok(state) = std::env::var("SKRINCHIK_STATE") {
                 app.apply_demo_state(&state);
@@ -1314,6 +1321,55 @@ pub fn open_with_system(p: &std::path::Path) -> bool {
 // ================================================================ UI
 
 impl eframe::App for App {
+    /// Works the pointer and the keys from the script given with a screenshot of the window
+    /// (`SKRINCHIK_POINTER`), one step each frame: `move x,y`, `press x,y`, `release`, `type text`,
+    /// `away`, `key Name` (with `ctrl+` or `shift+` before the name), `copy`, `paste` and `wait`.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let Some(shot) = &mut self.shot else { return };
+        if shot.frames < 12 {
+            return;
+        }
+        let Some(step) = shot.script.pop_front() else { return };
+        let (word, rest) = step.split_once(' ').unwrap_or((step.as_str(), ""));
+        let at = |rest: &str| {
+            let (x, y) = rest.split_once(',')?;
+            Some(pos2(x.trim().parse().ok()?, y.trim().parse().ok()?))
+        };
+        let button = |pos: Pos2, pressed: bool| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        match word {
+            "move" | "press" => {
+                if let Some(p) = at(rest) {
+                    shot.pointer = p;
+                    raw.events.push(egui::Event::PointerMoved(p));
+                    if word == "press" {
+                        raw.events.push(button(p, true));
+                    }
+                }
+            }
+            "release" => raw.events.push(button(shot.pointer, false)),
+            "away" => raw.events.push(egui::Event::PointerGone),
+            "copy" => raw.events.push(egui::Event::Copy),
+            "paste" => raw.events.push(egui::Event::Paste(String::new())),
+            "type" => raw.events.push(egui::Event::Text(rest.to_string())),
+            "key" => {
+                let mut modifiers = egui::Modifiers::NONE;
+                let mut name = rest.trim();
+                while let Some((m, tail)) = name.split_once('+') {
+                    match m {
+                        "ctrl" => modifiers = modifiers | egui::Modifiers::COMMAND,
+                        "shift" => modifiers = modifiers | egui::Modifiers::SHIFT,
+                        _ => {}
+                    }
+                    name = tail;
+                }
+                if let Some(key) = Key::from_name(name) {
+                    raw.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Runs every frame, and also while the window is hidden during a screen capture,
     /// so the finished capture can bring the window back.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
