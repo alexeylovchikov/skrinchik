@@ -1,6 +1,11 @@
 # Changelog
 
-<!-- last-commit: 2ee2915bcd7a17391a986a0ffd6ee33826b09716 -->
+<!-- last-commit: e9055fe24b8ef0d6280b603fc85b1e420fdb038b -->
+
+## 0.6.0 — 2026-12-05
+
+### New
+- Linux: **packages for installing**, on the release page next to the Windows installer: an RPM for RHEL 9 and one for RHEL 10, a deb for Debian 12 and newer and Ubuntu 22.04 and newer, and an AppImage, one file that runs on most 64-bit Linux systems. The RPM and deb put Skrinchik with its icon among the applications.
 
 ## 0.5.0 — 2026-12-05
 
