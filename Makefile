@@ -6,7 +6,7 @@ CARGO ?= $(shell command -v cargo 2>/dev/null || echo $(HOME)/.cargo/bin/cargo)
 
 .DEFAULT_GOAL := help
 .PHONY: help version bump-patch bump-minor bump-major set-version bump-release \
-	build run test release changelog notices icon rpm-el10 rpm-el9 rpm-el8 deb appimage macos \
+	build run test release changelog notices icon rpm-el10 rpm-el9 rpm-el8 deb appimage \
 	windows dist release-all list clean
 
 help:
@@ -31,7 +31,6 @@ help:
 	@echo "  make appimage              AppImage for most Linux systems (container)"
 	@echo "  make dist                  rpm-el10 + rpm-el9 + deb + appimage (the Linux packages)"
 	@echo "  make windows EXE=path      pack a skrinchik.exe built on Windows (MSI and zip)"
-	@echo "  make macos                 macOS application in a .dmg, Apple silicon + Intel (on a Mac only)"
 	@echo "  make list                  show what is in dist/"
 	@echo ""
 	@echo "Release:"
@@ -102,15 +101,10 @@ deb:
 appimage:
 	sh packaging/build-appimage.sh
 
-# The Linux packages. The Windows ones need a program compiled on Windows (make windows) and
-# the macOS one a Mac (make macos). The Release workflow on GitHub builds the Linux and the
-# Windows packages; its macOS job is switched off.
+# The Linux packages. The Windows ones need a program compiled on Windows (make windows); the
+# Release workflow on GitHub builds them all.
 dist: rpm-el10 rpm-el9 deb appimage
 	@$(MAKE) --no-print-directory list
-
-# Not part of dist: it needs a Mac.
-macos:
-	sh packaging/build-macos.sh
 
 windows:
 	@test -n "$(EXE)" || { echo "Usage: make windows EXE=path/to/skrinchik.exe"; exit 1; }

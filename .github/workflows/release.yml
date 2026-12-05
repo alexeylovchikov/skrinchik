@@ -230,41 +230,6 @@ jobs:
             dist/*.zip
           if-no-files-found: error
 
-  # One program for Apple silicon and Intel. Signed "ad hoc" only: no Apple certificate.
-  # Switched off: the program is neither used nor tested on macOS yet, and this job and
-  # packaging/build-macos.sh have never been run. To try it, drop the `if`; once it works, put
-  # `macos` into `needs` of `publish`.
-  macos:
-    name: macOS application
-    if: false
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Tools
-        run: |
-          uname -m && sw_vers
-          rustup toolchain install stable --profile minimal && rustup default stable
-      - name: Build the application and the .dmg
-        run: sh packaging/build-macos.sh
-      # Both architectures are inside, the signature holds and the .dmg opens.
-      - name: Check what was built
-        run: |
-          dmg=$(ls dist/*.dmg)
-          hdiutil attach -quiet -nobrowse -readonly -mountpoint /tmp/skrinchik-dmg "$dmg"
-          app=/tmp/skrinchik-dmg/Skrinchik.app
-          ls -la /tmp/skrinchik-dmg "$app/Contents" "$app/Contents/Resources"
-          lipo -archs "$app/Contents/MacOS/skrinchik" | tee archs.txt
-          grep -q arm64 archs.txt && grep -q x86_64 archs.txt
-          codesign --verify --deep --strict --verbose=2 "$app"
-          plutil -lint "$app/Contents/Info.plist"
-          sips -g pixelWidth "$app/Contents/Resources/Skrinchik.icns"
-          hdiutil detach -quiet /tmp/skrinchik-dmg || true
-      - uses: actions/upload-artifact@v7
-        with:
-          name: package-macos
-          path: dist/*.dmg
-          if-no-files-found: error
-
   publish:
     name: Publish the release
     runs-on: ubuntu-latest

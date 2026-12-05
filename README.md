@@ -260,10 +260,6 @@ and deb packages carry a release number after the version (`-1`), written in the
 again at 1. With a `skrinchik.exe` built on Windows at hand,
 `make windows EXE=path/to/skrinchik.exe` packs it on Linux into `dist/`.
 
-`packaging/build-macos.sh` (`make macos`, on a Mac only) is meant to build a `.dmg` with the
-application for Apple silicon and Intel, and the workflow has a job for it, switched off. Both
-are written but have never been run: macOS is not supported yet.
-
 ## Text extraction
 
 The scan button under the picture reads its text. The engine is part of the program; what it
