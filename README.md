@@ -241,6 +241,17 @@ The full list is in the program: menu → Keyboard Shortcuts.
 
 What changed from version to version is in the program too: menu → Changelog.
 
+## Updates
+
+Once a day, when it starts, the program asks GitHub whether a newer version is out, without
+signing in and without sending anything about you; **Check for Updates** in Preferences turns
+that off. When there is one, a notice says so and the line **Check for Updates…** of the menu
+becomes **Update to …**: its window shows what is new. On Windows, when the program was
+installed from the MSI, **Install** downloads the new installer, checks it against the
+release's `SHA256SUMS.txt` and installs it: Windows asks to allow it, Skrinchik closes, and
+starts again updated. Save or copy the open picture first. Everywhere else the window leads
+to the release page.
+
 ## Origin
 
 Skrinchik is inspired by [Gradia](https://github.com/AlexanderVanhee/Gradia) by Alexander

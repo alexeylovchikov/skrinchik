@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 const SAVE_DIR: &str = "save_directory";
 const SAVE_FORMAT: &str = "save_format";
+const UPDATE_CHECK: &str = "update_check";
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Format {
@@ -47,18 +48,22 @@ pub struct Preferences {
     /// Where the save dialog opens for a screenshot or a pasted picture.
     pub save_dir: Option<PathBuf>,
     pub format: Format,
+    /// Look on GitHub for a newer version once a day. On unless turned off.
+    pub check_updates: bool,
 }
 
 impl Preferences {
     pub fn load() -> Self {
         let save_dir = read_setting(SAVE_DIR).filter(|s| !s.is_empty()).map(PathBuf::from);
         let format = read_setting(SAVE_FORMAT).and_then(|s| Format::from_key(&s)).unwrap_or(Format::Png);
-        Preferences { save_dir, format }
+        let check_updates = read_setting(UPDATE_CHECK).is_none_or(|v| v != "off");
+        Preferences { save_dir, format, check_updates }
     }
 
     fn save(&self) {
         let _ = write_setting(SAVE_DIR, &self.save_dir.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default());
         let _ = write_setting(SAVE_FORMAT, self.format.ext());
+        let _ = write_setting(UPDATE_CHECK, if self.check_updates { "on" } else { "off" });
     }
 }
 
@@ -170,6 +175,14 @@ pub fn ui(win: &mut Window, ui: &mut Ui, full: Rect, prefs: &mut Preferences, bg
                 }
             }
 
+            ui.add_space(10.0);
+            section_title(ui, "Updates");
+            let rows = card_rows(ui, &[58.0]);
+            two_lines(ui, rows[0], "Check for Updates", "Looks on GitHub for a newer version once a day");
+            let was = prefs.check_updates;
+            switch(ui, pos2(rows[0].right() - 14.0, rows[0].center().y), Id::new("prefs-updates"), &mut prefs.check_updates);
+            changed |= was != prefs.check_updates;
+
             if let Some(b) = &mut bg_new {
                 ui.add_space(10.0);
                 section_title(ui, "Background");
@@ -242,12 +255,12 @@ fn help_ui(win: &mut Window, ctx: &egui::Context, full: Rect) -> Option<String> 
     copy
 }
 
-fn frame() -> egui::Frame {
+pub(crate) fn frame() -> egui::Frame {
     egui::Frame::new().fill(SIDEBAR).corner_radius(CornerRadius::same(14)).inner_margin(egui::Margin::same(20)).stroke(Stroke::new(1.0, Color32::from_rgb(0x4a, 0x4a, 0x4e)))
 }
 
 /// The title in the middle and a close button at the right; true when the button is clicked.
-fn header(ui: &mut Ui, title: &str) -> bool {
+pub(crate) fn header(ui: &mut Ui, title: &str) -> bool {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
     ui.painter().text(r.center(), Align2::CENTER_CENTER, title, bold(16.0), TEXT);
     let close = round_icon_button(ui, Rect::from_center_size(pos2(r.right() - 14.0, r.center().y), vec2(28.0, 28.0)), Id::new(("prefs-close", title)), ic::X, 14.0, false, Some(BTN), true).clicked();
@@ -266,7 +279,7 @@ fn hover_fill(ui: &Ui, r: Rect, resp: &egui::Response) {
     }
 }
 
-fn shade(ctx: &egui::Context, id: &str, full: Rect) {
+pub(crate) fn shade(ctx: &egui::Context, id: &str, full: Rect) {
     egui::Area::new(Id::new(id)).order(egui::Order::Middle).fixed_pos(full.min).show(ctx, |ui| {
         let (r, _) = ui.allocate_exact_size(full.size(), Sense::click_and_drag());
         ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(120));

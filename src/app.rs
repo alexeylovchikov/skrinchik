@@ -280,6 +280,7 @@ pub struct App {
     bg_prefs: Option<background::Prefs>,
     prefs: preferences::Preferences,
     prefs_win: preferences::Window,
+    update: crate::update_view::State,
     snippet: SnippetState,
     bg_presets: Vec<Arc<RgbaImage>>,
     bg_preset_tex: Vec<TextureHandle>,
@@ -393,6 +394,7 @@ impl App {
             bg_prefs: background::supported().then(background::Prefs::load),
             prefs: preferences::Preferences::load(),
             prefs_win: preferences::Window::default(),
+            update: Default::default(),
             snippet: SnippetState {
                 open: false,
                 code: snippet::SAMPLE_CODE.to_string(),
@@ -456,6 +458,13 @@ impl App {
                 "snippet" => self.snippet.open = true,
                 "shortcuts" => self.dialog = Some(Dialog::Shortcuts),
                 "changelog" => self.dialog = Some(Dialog::Changelog),
+                // the window of updates as it is with a newer version found, with one the
+                // program can install by itself, while it installs, with none and with no answer
+                "update" => self.update.show_as("found"),
+                "update-msi" => self.update.show_as("msi"),
+                "update-install" => self.update.show_as("install"),
+                "update-none" => self.update.show_as("none"),
+                "update-error" => self.update.show_as("error"),
                 "models" => self.open_models(None),
                 "crop" => self.toggle_crop(),
                 // the frame pulled past the picture on the left and below, on a clear sheet
@@ -1481,8 +1490,8 @@ impl App {
                             Key::Delete | Key::Backspace if !self.models_win.open => self.delete_selected(),
                             Key::Enter if self.obj_crop.is_some() => self.apply_obj_crop(),
                             Key::Enter if self.crop_mode.is_some() => self.apply_crop(),
-                            Key::I if self.base.is_some() && !self.snippet.open && self.dialog.is_none() && !self.models_win.open && !self.prefs_win.open => self.insert_image_dialog(),
-                            Key::X if self.base.is_some() && !self.snippet.open && self.dialog.is_none() && !self.models_win.open && !self.prefs_win.open => self.toggle_cut(),
+                            Key::I if self.base.is_some() && !self.snippet.open && self.dialog.is_none() && !self.models_win.open && !self.prefs_win.open && !self.update.open => self.insert_image_dialog(),
+                            Key::X if self.base.is_some() && !self.snippet.open && self.dialog.is_none() && !self.models_win.open && !self.prefs_win.open && !self.update.open => self.toggle_cut(),
                             _ => {
                                 let t = match key {
                                     Key::Num0 | Key::S => Some(Tool::Select),
@@ -1826,6 +1835,16 @@ impl eframe::App for App {
         self.snippet_ui(ui, full);
         self.models_ui(ui, full);
         self.dialogs(ui, full);
+        // a run that takes a picture of the window asks GitHub nothing
+        let quiet = self.shot.is_some() || cfg!(test);
+        if let Some(notice) = self.update.tick(ui.ctx(), quiet, self.prefs.check_updates) {
+            self.show_toast(notice);
+        }
+        match self.update.ui(ui, full) {
+            Some(crate::update_view::Event::Toast(t)) => self.show_toast(t),
+            Some(crate::update_view::Event::Quit) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+            None => {}
+        }
         if let Some(t) = preferences::ui(&mut self.prefs_win, ui, full, &mut self.prefs, &mut self.bg_prefs) {
             if let Some(cb) = self.clipboard.as_mut() {
                 let _ = cb.set_text(t);
@@ -3534,7 +3553,8 @@ impl App {
                 match pop {
                     Pop::Menu => {
                         ui.set_width(220.0);
-                        let items: [(&str, &str, u8); 10] = [
+                        let update = self.update.menu_label();
+                        let items: [(&str, &str, u8); 11] = [
                             ("Open Image…", "Ctrl+O", 0),
                             ("Paste Image", "Ctrl+V", 1),
                             ("Insert Image…", "I", 8),
@@ -3544,6 +3564,7 @@ impl App {
                             ("Preferences", "Ctrl+,", 7),
                             ("Keyboard Shortcuts", "", 4),
                             ("Changelog", "", 9),
+                            (update.as_str(), "", 10),
                             ("About", "", 5),
                         ];
                         for (label, key, k) in items {
@@ -3564,6 +3585,7 @@ impl App {
                                     7 => self.prefs_win.open = true,
                                     8 => self.insert_image_dialog(),
                                     9 => self.dialog = Some(Dialog::Changelog),
+                                    10 => self.update.from_menu(&ctx),
                                     _ => self.dialog = Some(Dialog::About),
                                 }
                             }

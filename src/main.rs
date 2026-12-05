@@ -6,6 +6,7 @@ mod capture;
 mod catalog;
 mod changelog;
 mod cover;
+mod json;
 mod models;
 mod ocr;
 mod picker;
@@ -13,6 +14,8 @@ mod preferences;
 mod render;
 mod sample;
 mod snippet;
+mod update;
+mod update_view;
 mod widgets;
 
 use std::sync::Arc;

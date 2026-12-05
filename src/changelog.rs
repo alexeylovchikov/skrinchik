@@ -98,6 +98,15 @@ pub fn body(ui: &mut Ui, max_height: f32) {
     });
 }
 
+/// The description of a release (menu → Check for Updates): the same Markdown subset. A table
+/// row, which the subset does not know, is left out.
+pub fn notes(ui: &mut Ui, text: &str, max_height: f32) {
+    egui::ScrollArea::vertical().max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
+        ui.set_max_width(ui.available_width() - 14.0);
+        lines(ui, parse(text).into_iter().filter(|l| !matches!(l, Line::Text(t) if t.starts_with('|'))).collect());
+    });
+}
+
 fn lines(ui: &mut Ui, lines: Vec<Line<'_>>) {
     let current = env!("CARGO_PKG_VERSION");
     ui.spacing_mut().item_spacing.y = 5.0;
