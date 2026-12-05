@@ -4,6 +4,7 @@ mod app;
 mod background;
 mod capture;
 mod catalog;
+mod changelog;
 mod cover;
 mod models;
 mod ocr;

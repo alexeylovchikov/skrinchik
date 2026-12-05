@@ -107,6 +107,7 @@ enum ColorTarget {
 
 enum Dialog {
     Shortcuts,
+    Changelog,
     About,
     Ocr { view: OcrView, langs: String },
 }
@@ -454,6 +455,7 @@ impl App {
                 "image" => self.settings.mode = BgMode::Image,
                 "snippet" => self.snippet.open = true,
                 "shortcuts" => self.dialog = Some(Dialog::Shortcuts),
+                "changelog" => self.dialog = Some(Dialog::Changelog),
                 "models" => self.open_models(None),
                 "crop" => self.toggle_crop(),
                 // the frame pulled past the picture on the left and below, on a clear sheet
@@ -3532,7 +3534,7 @@ impl App {
                 match pop {
                     Pop::Menu => {
                         ui.set_width(220.0);
-                        let items: [(&str, &str, u8); 9] = [
+                        let items: [(&str, &str, u8); 10] = [
                             ("Open Image…", "Ctrl+O", 0),
                             ("Paste Image", "Ctrl+V", 1),
                             ("Insert Image…", "I", 8),
@@ -3541,6 +3543,7 @@ impl App {
                             ("Recognition Languages", "", 6),
                             ("Preferences", "Ctrl+,", 7),
                             ("Keyboard Shortcuts", "", 4),
+                            ("Changelog", "", 9),
                             ("About", "", 5),
                         ];
                         for (label, key, k) in items {
@@ -3560,6 +3563,7 @@ impl App {
                                     6 => self.open_models(None),
                                     7 => self.prefs_win.open = true,
                                     8 => self.insert_image_dialog(),
+                                    9 => self.dialog = Some(Dialog::Changelog),
                                     _ => self.dialog = Some(Dialog::About),
                                 }
                             }
@@ -3974,6 +3978,7 @@ impl App {
         let Some(d) = &self.dialog else { return };
         let ctx = ui.ctx().clone();
         let shortcuts = matches!(d, Dialog::Shortcuts);
+        let changelog = matches!(d, Dialog::Changelog);
         let (title, body): (&str, String) = match d {
             Dialog::Shortcuts => (
                 "Keyboard Shortcuts",
@@ -4006,6 +4011,7 @@ impl App {
                 .collect::<Vec<_>>()
                 .join("\n"),
             ),
+            Dialog::Changelog => ("Changelog", String::new()),
             Dialog::About => (
                 "About",
                 format!(
@@ -4034,7 +4040,8 @@ impl App {
                 .inner_margin(egui::Margin::same(20))
                 .stroke(Stroke::new(1.0, Color32::from_rgb(0x4a, 0x4a, 0x4e)))
                 .show(ui, |ui| {
-                    ui.set_width(440.0);
+                    // the changelog is a long read: it gets a wider window, as high as fits
+                    ui.set_width(if changelog { 600.0f32.min(full.width() - 80.0) } else { 440.0 });
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(title).font(bold(16.0)).color(TEXT));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -4044,7 +4051,9 @@ impl App {
                         });
                     });
                     ui.add_space(10.0);
-                    if shortcuts {
+                    if changelog {
+                        crate::changelog::body(ui, (full.height() - 150.0).clamp(160.0, 560.0));
+                    } else if shortcuts {
                         egui::Grid::new("keys").num_columns(2).spacing(vec2(24.0, 8.0)).show(ui, |ui| {
                             for line in body.lines() {
                                 let mut it = line.split('\t');

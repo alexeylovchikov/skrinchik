@@ -239,6 +239,8 @@ first time you extract text with no model on the computer, that window opens by 
 
 The full list is in the program: menu → Keyboard Shortcuts.
 
+What changed from version to version is in the program too: menu → Changelog.
+
 ## Origin
 
 Skrinchik is inspired by [Gradia](https://github.com/AlexanderVanhee/Gradia) by Alexander
