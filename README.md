@@ -59,6 +59,12 @@ The name is the Russian diminutive of "screenshot".
   how large the marker is or how large the squares of a censor block are. They show what
   the object has and change that object alone, one step back for each change; what the
   tools draw next stays as it was.
+- **Copying an object** — with an object selected, Ctrl+C copies that object alone and
+  Ctrl+V lays a copy of it on the sheet, a step away from the first, as an object of the
+  same kind that can be edited further; each further Ctrl+V lays one more. A picture of
+  the object goes to the clipboard as well, for other programs. With nothing selected, or
+  only the screenshot itself, Ctrl+C copies the whole picture as the Copy button does. Once
+  something else has been copied, here or in another program, Ctrl+V pastes that instead.
 - **Turning objects** — every object but a numbered marker can stand at any angle: a
   rectangle (a square turned by 45° is a diamond), an oval, a censor block, a picture, a
   text, a line, an arrow and a stroke. The round handle above the frame of the selected
@@ -234,6 +240,7 @@ first time you extract text with no model on the computer, that window opens by 
 | Code snippet | Ctrl+P |
 | Save | Ctrl+S |
 | Copy picture | Ctrl+C |
+| Copy the selected object / lay a copy of it on the sheet | Ctrl+C / Ctrl+V |
 | Undo / redo | Ctrl+Z / Ctrl+Shift+Z |
 | Crop / reset crop | Ctrl+R / Ctrl+Shift+R |
 | Crop frame: a square / about its middle | hold Shift / Alt |

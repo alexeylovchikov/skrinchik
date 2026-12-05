@@ -1619,6 +1619,40 @@ pub fn annotate(shapes: &[Shape], frame: Frame, sheet: Color32) -> sk::Pixmap {
     pm
 }
 
+/// A picture of one object of the sheet by itself, with nothing around it: what goes to the
+/// clipboard when the object is copied. A marker keeps its own number, and a censor block,
+/// which is only what it does to the sheet under it, is shown with that part of the sheet.
+pub fn object_picture(shapes: &[Shape], i: usize, sheet: Color32) -> Option<RgbaImage> {
+    let s = shapes.get(i)?;
+    let b = s.bounds();
+    // a little room for the smooth edge of a line
+    let (x0, y0) = ((b[0] - 2.0).floor(), (b[1] - 2.0).floor());
+    let (w, h) = ((b[2] + 2.0).ceil() - x0, (b[3] + 2.0).ceil() - y0);
+    if !(w >= 1.0 && h >= 1.0 && w <= MAX_SHEET as f32 && h <= MAX_SHEET as f32) {
+        return None;
+    }
+    let frame = [x0 as i32, y0 as i32, w as i32, h as i32];
+    if matches!(s, Shape::Censor { .. }) {
+        return Some(from_pixmap(annotate(&shapes[..=i], frame, sheet)));
+    }
+    let mut pm = sk::Pixmap::new(frame[2] as u32, frame[3] as u32)?;
+    let n = shapes[..=i].iter().filter(|s| matches!(s, Shape::Number { .. })).count();
+    let mut moved = s.clone();
+    moved.translate([-x0, -y0]);
+    draw_shape(&mut pm, &moved, n);
+    Some(from_pixmap(pm))
+}
+
+/// Whether the picture `w` by `h` of the bytes `rgba` is the picture `ours`, as it comes back
+/// from a clipboard: of the same size, and with the same colour wherever ours is solid. What
+/// is see-through in ours is not looked at, because not every clipboard keeps it so.
+pub fn same_picture(ours: &RgbaImage, w: usize, h: usize, rgba: &[u8]) -> bool {
+    if ours.width() as usize != w || ours.height() as usize != h || rgba.len() != w * h * 4 {
+        return false;
+    }
+    ours.as_raw().chunks_exact(4).zip(rgba.chunks_exact(4)).all(|(a, b)| a[3] < 255 || (0..3).all(|k| a[k].abs_diff(b[k]) <= 3))
+}
+
 // ---------------------------------------------------------------- auto balance
 
 /// Pads the thinner sides with the corner colour so all margins match the widest one.
@@ -2365,6 +2399,57 @@ mod tests {
 
     const RED: [u8; 4] = [255, 0, 0, 255];
     const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+    #[test]
+    fn a_copied_object_is_pictured_by_itself() {
+        let red = Color32::from_rgb(0xe0, 0x1b, 0x24);
+        let marker = |x: f32| Shape::Number { pos: [x, 40.0], radius: 14.0, color: Color32::BLACK, fill: Color32::WHITE, border: Color32::TRANSPARENT };
+        let shapes = vec![
+            Shape::Rect { a: [0.0, 0.0], b: [200.0, 200.0], color: red, width: 4.0, fill: red, angle: 0.0 },
+            marker(40.0),
+            Shape::Arrow { a: [100.0, 300.0], b: [220.0, 340.0], color: red, width: 6.0 },
+            marker(120.0),
+            Shape::Censor { a: [20.0, 20.0], b: [80.0, 80.0], block: 8.0, angle: 0.0 },
+        ];
+        // an arrow: only the room it takes, clear at the corners and red along the line
+        let arrow = object_picture(&shapes, 2, Color32::WHITE).unwrap();
+        let b = shapes[2].bounds();
+        assert_eq!((arrow.width() as f32, arrow.height() as f32), ((b[2] + 2.0).ceil() - (b[0] - 2.0).floor(), (b[3] + 2.0).ceil() - (b[1] - 2.0).floor()));
+        assert_eq!(arrow.get_pixel(0, 0).0[3], 0, "nothing of the sheet or of the other objects comes with it");
+        let mid = arrow.get_pixel(arrow.width() / 2, arrow.height() / 2).0;
+        assert!(mid[3] == 255 && mid[0] > 200 && mid[1] < 60, "the line runs through the middle: {mid:?}");
+        // a marker keeps its number: the second one is not pictured as the first
+        let (first, second) = (object_picture(&shapes, 1, Color32::WHITE).unwrap(), object_picture(&shapes, 3, Color32::WHITE).unwrap());
+        assert_eq!(first.dimensions(), second.dimensions());
+        assert_ne!(first.as_raw(), second.as_raw());
+        // a censor block is what it does to the sheet under it
+        let block = object_picture(&shapes, 4, Color32::WHITE).unwrap();
+        assert_eq!(block.get_pixel(block.width() / 2, block.height() / 2).0[3], 255);
+        assert!(object_picture(&shapes, 9, Color32::WHITE).is_none());
+    }
+
+    #[test]
+    fn a_picture_back_from_the_clipboard_is_known_by_its_solid_parts() {
+        let shapes = vec![Shape::Arrow { a: [10.0, 10.0], b: [120.0, 60.0], color: Color32::from_rgb(0xe0, 0x1b, 0x24), width: 6.0 }];
+        let ours = object_picture(&shapes, 0, Color32::WHITE).unwrap();
+        let (w, h) = (ours.width() as usize, ours.height() as usize);
+        assert!(same_picture(&ours, w, h, ours.as_raw()));
+        // a clipboard that fills what was see-through, or rounds a colour, still gives it back
+        let mut filled = ours.clone();
+        for p in filled.pixels_mut() {
+            if p.0[3] < 255 {
+                p.0 = [0, 0, 0, 255];
+            } else {
+                p.0[0] -= 2;
+            }
+        }
+        assert!(same_picture(&ours, w, h, filled.as_raw()));
+        // another picture of the same size is not it, nor one of another size
+        let other = RgbaImage::from_pixel(w as u32, h as u32, image::Rgba([40, 90, 200, 255]));
+        assert!(!same_picture(&ours, w, h, other.as_raw()));
+        assert!(!same_picture(&ours, w + 1, h, ours.as_raw()));
+        assert!(!same_picture(&ours, w, h, &ours.as_raw()[4..]));
+    }
 
     #[test]
     fn a_side_handle_changes_one_dimension_and_a_corner_both() {

@@ -172,6 +172,32 @@ struct ObjCrop {
     tex: Option<TextureHandle>,
 }
 
+/// An object copied from the sheet. Ctrl+V lays it on the sheet again, as an object of its
+/// own kind, for as long as the clipboard still holds the picture of it that went there when
+/// it was copied: whatever is copied later, here or in another program, is pasted instead.
+struct Clip {
+    shape: Shape,
+    /// The picture of the object that was put on the clipboard.
+    mark: RgbaImage,
+    /// How many times it has been pasted: each copy lands a step further from the first.
+    pastes: u32,
+}
+
+/// Where a copied object lands on the sheet: `step` away from where it was copied for each
+/// time it has been pasted, like a duplicate, or in the middle of what is shown when that
+/// would leave its middle outside, as on another sheet or after a crop.
+fn place_copy(mut shape: Shape, pastes: u32, step: f32, frame: [i32; 4]) -> Shape {
+    let d = step * pastes as f32;
+    shape.translate([d, d]);
+    let b = shape.bounds();
+    let c = [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0];
+    let [x, y, w, h] = [frame[0] as f32, frame[1] as f32, frame[2] as f32, frame[3] as f32];
+    if c[0] < x || c[0] > x + w || c[1] < y || c[1] > y + h {
+        shape.translate([(x + w / 2.0 - c[0]).round(), (y + h / 2.0 - c[1]).round()]);
+    }
+    shape
+}
+
 struct Shot {
     path: PathBuf,
     /// What a hand would do before the picture is taken, one step a frame: see `pointer_step`.
@@ -264,6 +290,8 @@ pub struct App {
     cut_rows: bool,
     cut_edge: CutEdge,
     toast: Option<(String, f64)>,
+    /// The object copied with Ctrl+C, for Ctrl+V to put on the sheet again.
+    clip: Option<Clip>,
     dialog: Option<Dialog>,
     clipboard: Option<arboard::Clipboard>,
     capture_rx: Option<mpsc::Receiver<Result<capture::Capture, String>>>,
@@ -384,6 +412,7 @@ impl App {
             picker_undo: 0,
             crop_mode: None,
             toast: None,
+            clip: None,
             dialog: None,
             clipboard: arboard::Clipboard::new().ok(),
             capture_rx: None,
@@ -816,8 +845,65 @@ impl App {
         self.toast = Some((msg.into(), f64::NAN));
     }
 
+    /// Ctrl+C with an object selected: the object is remembered for Ctrl+V, and a picture of
+    /// it alone goes to the clipboard for other programs. False when nothing is selected, or
+    /// only the screenshot itself, which is copied with all that is on it as the Copy button
+    /// does.
+    fn copy_selected(&mut self) -> bool {
+        let Some(i) = self.selected.filter(|i| *i < self.shapes.len() && *i >= self.backdrops()) else { return false };
+        let Some(mark) = object_picture(&self.shapes, i, self.sheet) else { return false };
+        let data = arboard::ImageData { width: mark.width() as usize, height: mark.height() as usize, bytes: mark.as_raw().clone().into() };
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        if let Some(Err(e)) = self.clipboard.as_mut().map(|c| c.set_image(data)) {
+            self.clip = None;
+            self.show_toast(trf("Copy failed: {}", &[&e]));
+            return true;
+        }
+        self.clip = Some(Clip { shape: self.shapes[i].clone(), mark, pastes: 0 });
+        self.show_toast(tr("Object Copied"));
+        true
+    }
+
+    /// Ctrl+V after an object was copied here: lays a copy of it on the sheet and selects it.
+    /// False when no object was copied, or when the clipboard has held something else since.
+    fn paste_object(&mut self) -> bool {
+        let Some(clip) = &self.clip else { return false };
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        let ours = match self.clipboard.as_mut() {
+            // with no clipboard to ask, the object was not put there either
+            None => true,
+            Some(cb) => cb.get_image().is_ok_and(|img| same_picture(&clip.mark, img.width, img.height, &img.bytes)),
+        };
+        if !ours {
+            self.clip = None;
+            return false;
+        }
+        let pastes = clip.pastes + 1;
+        let shape = place_copy(clip.shape.clone(), pastes, 16.0 / self.disp_scale.max(0.01), self.frame());
+        self.finish_text();
+        self.leave_obj_crop();
+        self.crop_mode = None;
+        self.cut = None;
+        self.push_undo();
+        self.shapes.push(shape);
+        self.tool = Tool::Select;
+        self.fresh_censor = None;
+        self.selected = Some(self.shapes.len() - 1);
+        if let Some(clip) = self.clip.as_mut() {
+            clip.pastes = pastes;
+        }
+        self.dirty = true;
+        true
+    }
+
     fn copy_image(&mut self) {
         let Some(img) = self.render_full() else { return };
+        // the picture is what the clipboard holds now, not an object copied before
+        self.clip = None;
         let data = arboard::ImageData { width: img.width() as usize, height: img.height() as usize, bytes: img.into_raw().into() };
         if self.clipboard.is_none() {
             self.clipboard = arboard::Clipboard::new().ok();
@@ -829,9 +915,13 @@ impl App {
         }
     }
 
-    /// Ctrl+V. The picture on the clipboard is laid over the open one as an object; with
-    /// nothing open yet, it is opened.
+    /// Ctrl+V. An object copied here with Ctrl+C is laid on the sheet again; otherwise the
+    /// picture on the clipboard is laid over the open one as an object, or with nothing open
+    /// yet, it is opened.
     fn paste(&mut self) -> bool {
+        if self.base.is_some() && self.paste_object() {
+            return true;
+        }
         self.paste_picture(self.base.is_some())
     }
 
@@ -1535,7 +1625,12 @@ impl App {
                     pasted = true;
                     self.paste();
                 }
-                egui::Event::Copy if !typing && self.base.is_some() => self.copy_image(),
+                // the selected object alone, or with nothing selected the whole picture
+                egui::Event::Copy if !typing && self.base.is_some() => {
+                    if !self.copy_selected() {
+                        self.copy_image();
+                    }
+                }
                 _ => {}
             }
         }
@@ -3794,6 +3889,7 @@ impl App {
                             (tr("Fit Box to Text"), ""),
                             (tr("Reset Rotation"), ""),
                             (tr("Crop Picture"), tr("Double-click")),
+                            (tr("Copy"), "Ctrl+C"),
                             (tr("Duplicate"), "Ctrl+D"),
                             (tr("Bring to Front"), "Ctrl+]"),
                             (tr("Send to Back"), "Ctrl+["),
@@ -3856,6 +3952,13 @@ impl App {
                         if is_picture && menu_item_icon(ui, ic::CROP, tr("Crop Picture"), tr("Double-click")) {
                             close = true;
                             self.begin_obj_crop(sel);
+                        }
+                        if menu_item_icon(ui, ic::COPY, tr("Copy"), "Ctrl+C") {
+                            close = true;
+                            // the screenshot itself is copied with all that is on it, as by the key
+                            if !self.copy_selected() {
+                                self.copy_image();
+                            }
                         }
                         if menu_item_icon(ui, ic::COPY_SIMPLE, tr("Duplicate"), "Ctrl+D") {
                             close = true;
@@ -4049,6 +4152,7 @@ impl App {
                     (tr("Take a screenshot"), "Ctrl+A"),
                     (tr("Save"), "Ctrl+S"),
                     (tr("Copy picture"), "Ctrl+C"),
+                    (tr("Copy / paste the selected annotation"), "Ctrl+C / Ctrl+V"),
                     (tr("Open in another app"), "Ctrl+M"),
                     (tr("Code snippet"), "Ctrl+P"),
                     (tr("Preferences"), "Ctrl+,"),
@@ -5009,6 +5113,24 @@ mod tests {
         assert!(matches!(larger, Shape::Text { size, .. } if size == 144.0));
         // a text pulled larger than the slider goes stands at its end
         assert_eq!(slider_size(&Shape::Text { pos: [0.0, 0.0], text: "a".into(), color: red, size: 300.0, fill: Color32::TRANSPARENT, outline: Color32::TRANSPARENT, font: FontChoice::Sans, area: [0.0, 0.0], angle: 0.0 }, 1.0), Some(SIZE_MAX));
+    }
+
+    #[test]
+    fn a_copied_object_lands_beside_the_first_or_in_the_middle_of_what_is_shown() {
+        let arrow = Shape::Arrow { a: [100.0, 100.0], b: [200.0, 160.0], color: Color32::RED, width: 4.0 };
+        let sheet = [0, 0, 800, 600];
+        // each paste a step further from where the object was copied
+        let Shape::Arrow { a, b, .. } = place_copy(arrow.clone(), 1, 20.0, sheet) else { panic!() };
+        assert_eq!((a, b), ([120.0, 120.0], [220.0, 180.0]));
+        let Shape::Arrow { a, .. } = place_copy(arrow.clone(), 3, 20.0, sheet) else { panic!() };
+        assert_eq!(a, [160.0, 160.0]);
+        // on a sheet that has no such place, or cropped to leave it out, in the middle
+        let Shape::Arrow { a, b, .. } = place_copy(arrow.clone(), 1, 20.0, [1000, 1000, 400, 200]) else { panic!() };
+        assert_eq!(([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]), [1200.0, 1100.0]);
+        assert_eq!((b[0] - a[0], b[1] - a[1]), (100.0, 60.0), "the object keeps its size");
+        let small = place_copy(arrow, 40, 20.0, sheet);
+        let m = small.bounds();
+        assert_eq!([(m[0] + m[2]) / 2.0, (m[1] + m[3]) / 2.0], [400.0, 300.0], "a copy stepped off the sheet comes back to its middle");
     }
 
     #[test]
