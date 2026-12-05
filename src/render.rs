@@ -1352,13 +1352,19 @@ fn pixelate(pm: &mut sk::Pixmap, a: P, b: P, block: f32) {
     }
 }
 
-/// How far around a healing stroke its pixels are taken from.
+/// How far around a healing stroke the first, smooth fill takes its colours from.
 const HEAL_REACH: f32 = 6.0;
 
-/// Fills what lies under the stroke along `pts`, `width` wide, from the pixels around it.
+/// What healing strokes came out as, by what was under them: the sheet is drawn anew on
+/// every change, and finding texture for a stroke takes much longer than all the rest.
+static HEALED: OnceLock<std::sync::Mutex<std::collections::HashMap<u64, Vec<u8>>>> = OnceLock::new();
+const HEALED_KEPT: usize = 64;
+
+/// Fills what lies under the stroke along `pts`, `width` wide, from the pixels around it,
+/// with their grain, taken from as far as one and a half widths of the stroke around it.
 fn heal_stroke(pm: &mut sk::Pixmap, pts: &[P], width: f32) {
     let Some(path) = smooth_path(pts) else { return };
-    let pad = width / 2.0 + HEAL_REACH + 2.0;
+    let pad = width / 2.0 + (width * 1.5).max(24.0);
     let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
     for p in pts {
         for k in 0..2 {
@@ -1387,7 +1393,26 @@ fn heal_stroke(pm: &mut sk::Pixmap, pts: &[P], width: f32) {
     for y in y0 as usize..y1 as usize {
         part.extend_from_slice(&data[y * stride + x0 as usize * 4..y * stride + x1 as usize * 4]);
     }
-    crate::heal::inpaint(&mut part, w, h, &hole, HEAL_REACH);
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut hs = std::collections::hash_map::DefaultHasher::new();
+        (w, h, &part, &hole).hash(&mut hs);
+        hs.finish()
+    };
+    let cache = HEALED.get_or_init(Default::default);
+    let known = cache.lock().ok().and_then(|c| c.get(&key).cloned());
+    match known {
+        Some(done) => part = done,
+        None => {
+            crate::heal::heal(&mut part, w, h, &hole, HEAL_REACH);
+            if let Ok(mut c) = cache.lock() {
+                if c.len() >= HEALED_KEPT {
+                    c.clear();
+                }
+                c.insert(key, part.clone());
+            }
+        }
+    }
     // premultiplied: no colour may be above its alpha
     for p in part.chunks_exact_mut(4) {
         for k in 0..3 {
