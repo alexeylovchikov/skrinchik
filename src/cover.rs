@@ -37,16 +37,13 @@ mod imp {
     }
 
     /// A window opened only for a screenshot is shown by the window library once it has drawn
-    /// its first frame, before it can be hidden; fully see-through, it is not seen meanwhile.
-    pub fn see_through(h: Handle, on: bool) {
+    /// its first frame, before it can be hidden. Cloaked, it is not drawn on the screen at
+    /// all meanwhile, whatever the window library does to it.
+    pub fn cloak(h: Handle, on: bool) {
+        use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
         unsafe {
-            let ex = GetWindowLongPtrW(h.0, GWL_EXSTYLE);
-            if on {
-                SetWindowLongPtrW(h.0, GWL_EXSTYLE, ex | WS_EX_LAYERED as isize);
-                SetLayeredWindowAttributes(h.0, 0, 0, LWA_ALPHA);
-            } else if ex & WS_EX_LAYERED as isize != 0 {
-                SetWindowLongPtrW(h.0, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
-            }
+            let v: i32 = on as i32;
+            DwmSetWindowAttribute(h.0, DWMWA_CLOAK as u32, &v as *const i32 as *const _, 4);
         }
     }
 
@@ -139,7 +136,7 @@ mod imp {
 
     pub fn restore(_saved: Saved) {}
     pub fn hide(_saved: Saved) {}
-    pub fn see_through(_h: Handle, _on: bool) {}
+    pub fn cloak(_h: Handle, _on: bool) {}
 }
 
 pub use imp::*;

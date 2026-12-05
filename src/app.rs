@@ -459,7 +459,7 @@ impl App {
         }
         if capture_only {
             if let Some(h) = app.win {
-                cover::see_through(h, true);
+                cover::cloak(h, true);
             }
             app.start_capture(&cc.egui_ctx);
         }
@@ -1859,7 +1859,7 @@ impl eframe::App for App {
                     self.capture_hidden = false;
                 }
                 if let Some(h) = self.win {
-                    cover::see_through(h, false);
+                    cover::cloak(h, false);
                 }
                 match r {
                     Some(Ok(cap)) => {
@@ -1885,7 +1885,7 @@ impl eframe::App for App {
                     self.capture_hidden = false;
                 }
                 if let Some(h) = self.win {
-                    cover::see_through(h, false);
+                    cover::cloak(h, false);
                 }
             }
         }
