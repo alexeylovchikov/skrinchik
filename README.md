@@ -28,7 +28,7 @@ The name is the Russian diminutive of "screenshot".
 
 | Annotations | Crop | Code snippet |
 |---|---|---|
-| ![A pen stroke, an arrow, a rectangle and a numbered marker on a picture](docs/annotations.png) | ![The crop frame with its size](docs/crop.png) | ![The code snippet window with a C example](docs/snippet.png) |
+| ![A pen stroke, an arrow, a rectangle and a numbered marker on a picture](docs/annotations.png) | ![The crop frame pulled past the picture onto a clear sheet, with its size](docs/crop.png) | ![The code snippet window with a C example](docs/snippet.png) |
 
 ## What it does
 
@@ -83,11 +83,20 @@ The name is the Russian diminutive of "screenshot".
   the rest of the picture, so the frame can be widened again later. The screenshot itself
   moves only once it is selected, so that a stray drag does not shift it.
 - **Crop** — the frame is moved by its corners, by any of its sides or as a whole, and can
-  be pulled past the picture, which makes the sheet larger. What is added is white, clear
-  (see-through) or any colour: the choice is next to the Confirm button. With Shift held the
-  frame is a square, with Alt it grows and shrinks about its middle, both ways at once, and
-  with both it is a square about its middle; the keys can be pressed and let go while the
-  frame is pulled, and work the same for a picture laid on the sheet.
+  be pulled past the picture, which makes the sheet larger. With Shift held the frame is a
+  square, with Alt it grows and shrinks about its middle, both ways at once, and with both
+  it is a square about its middle; the keys can be pressed and let go while the frame is
+  pulled, and work the same for a picture laid on the sheet. **Trim**, the button at the
+  right of the reset button, pulls the frame in to what lies on the sheet and leaves out the
+  bare sheet around it.
+- **The sheet** — where the sheet is larger than the picture it is white, clear
+  (see-through, shown chequered) or any colour, chosen on the bar under the picture; each
+  change is a step that Undo takes back. A line, an arrow, a stroke or a shape drawn partly
+  beside the picture makes the sheet larger, so that it shows whole, and one Undo takes back
+  both.
+- **Colours** — besides the colours under the tools, "Another colour" opens a colour picker:
+  a square of shades, a strip of hues and the colour as `#RRGGBB`, which can be typed or
+  pasted, with a button that copies it.
 - **Cut Out** — the scissors button under the tools (or the `X` key): drag a band across the
   picture, or down it, and it is taken out and the rest joined. Six buttons choose how the
   two edges look: joined with no trace, straight with a gap, torn, cut in teeth, wavy or
@@ -113,9 +122,11 @@ The name is the Russian diminutive of "screenshot".
   through the desktop portal, falling back to `gnome-screenshot`, `spectacle`, `grim` or
   `scrot` if one is installed.
 - Windows 10 / 11, 64-bit — the program is built and its tests, text recognition included,
-  are run by CI, but the window itself has not been tried by hand yet. A screenshot opens the
-  program's own picker over all the monitors, frozen: drag out an area, or choose one screen or
-  a window, then press the round button (or Enter); Esc cancels. The program also runs in
+  are run by CI, and it is used on Windows 11. A screenshot opens the program's own picker
+  over all the monitors, frozen: drag out an area, or choose one screen or a window, then
+  press the round button (or Enter); Esc cancels. The picker starts with the area taken last,
+  for as long as the program runs in the tray, and a drag with the right mouse button draws a
+  new area from where it is pressed, over the one there is. The program also runs in
   the background with an icon in the tray (click it for a screenshot); from the main menu it
   can start with Windows (on by default), take over the Print Screen key from the Snipping
   Tool, and hide its tray icon. Every screenshot opens in a window of its own. On Windows older than
@@ -143,8 +154,8 @@ The files are not signed, so Windows SmartScreen may warn before the first start
 installed. Language models for text recognition are not in the packages: the program
 downloads the ones you ask for (see [Text extraction](#text-extraction)).
 
-The packages are built and checked by a GitHub workflow; installing them has not been tried
-by hand yet.
+The packages are built and checked by a GitHub workflow, and the installer is used on
+Windows 11, updates included.
 
 ## Build and run
 
@@ -237,6 +248,7 @@ first time you extract text with no model on the computer, that window opens by 
 | Crop a picture on the sheet | double-click |
 | Cut a band out | X |
 | Take a screenshot | Ctrl+A |
+| Screenshot picker: a new area over the one there is | drag with the right mouse button |
 | Code snippet | Ctrl+P |
 | Save | Ctrl+S |
 | Copy picture | Ctrl+C |
