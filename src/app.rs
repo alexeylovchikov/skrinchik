@@ -3102,6 +3102,14 @@ impl App {
                     self.push_undo();
                     // the strength of a censor block can still be set once it is seen
                     self.fresh_censor = matches!(shape, Shape::Censor { .. }).then_some(self.shapes.len());
+                    // a shape begun or ended beside the picture: the sheet grows to show it whole
+                    if !matches!(shape, Shape::Censor { .. }) {
+                        let grown = grown_frame(self.frame(), shape.bounds());
+                        if grown != self.frame() {
+                            let [bw, bh] = self.base.unwrap_or([1, 1]);
+                            self.crop = (grown != [0, 0, bw as i32, bh as i32]).then_some(grown);
+                        }
+                    }
                     self.shapes.push(shape);
                     self.dirty = true;
                 }
@@ -5033,9 +5041,34 @@ fn cover_corners(ui: &Ui, rect: Rect, r: f32, bg: Color32) {
     }
 }
 
+/// `frame` made larger, where it has to be, to take in the box `b` (left, top, right, bottom)
+/// whole; as it was if that would be more than a sheet can be.
+fn grown_frame(frame: Frame, b: [f32; 4]) -> Frame {
+    let [x, y, w, h] = frame;
+    let (l, t) = (x.min(b[0].floor() as i32), y.min(b[1].floor() as i32));
+    let (r, bottom) = ((x + w).max(b[2].ceil() as i32), (y + h).max(b[3].ceil() as i32));
+    if r - l > MAX_SHEET || bottom - t > MAX_SHEET {
+        return frame;
+    }
+    [l, t, r - l, bottom - t]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sheet_grows_to_take_in_a_shape_drawn_beside_it() {
+        let f = [0, 0, 800, 600];
+        // wholly on the sheet: nothing changes
+        assert_eq!(grown_frame(f, [10.0, 10.0, 200.0, 100.0]), f);
+        // begun above and to the left of the picture
+        assert_eq!(grown_frame(f, [-30.5, -12.2, 100.0, 100.0]), [-31, -13, 831, 613]);
+        // past the right and the bottom, on a sheet already cropped
+        assert_eq!(grown_frame([50, 40, 300, 200], [100.0, 100.0, 400.2, 260.0]), [50, 40, 351, 220]);
+        // never larger than a sheet can be
+        assert_eq!(grown_frame(f, [-20000.0, 0.0, 10.0, 10.0]), f);
+    }
 
     #[test]
     fn the_pointer_of_a_handle_lies_the_way_the_handle_pulls() {
