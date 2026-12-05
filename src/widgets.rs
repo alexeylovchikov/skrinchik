@@ -263,16 +263,24 @@ pub fn color_dot(ui: &mut Ui, center: Pos2, r: f32, id: egui::Id, color: Color32
 pub fn rainbow_dot(ui: &mut Ui, center: Pos2, r: f32, id: egui::Id) -> Response {
     let rect = Rect::from_center_size(center, Vec2::splat(r * 2.0 + 4.0));
     let resp = ui.interact(rect, id, Sense::click());
+    // A mesh is drawn without the smoothing that circles get, so its edge fades out over one
+    // screen pixel here: an inner ring of the colours and an outer, clear one.
+    let feather = 1.0 / ui.ctx().pixels_per_point();
     let mut mesh = egui::Mesh::default();
-    let n = 36;
+    let n = 72;
     mesh.colored_vertex(center, Color32::WHITE);
     for i in 0..=n {
         let a = i as f32 / n as f32 * std::f32::consts::TAU;
+        let dir = vec2(a.cos(), a.sin());
         let c = egui::ecolor::Hsva::new(i as f32 / n as f32, 0.55, 1.0, 1.0);
-        mesh.colored_vertex(center + vec2(a.cos(), a.sin()) * r, Color32::from(c));
+        mesh.colored_vertex(center + dir * (r - feather / 2.0), Color32::from(c));
+        mesh.colored_vertex(center + dir * (r + feather / 2.0), Color32::TRANSPARENT);
     }
     for i in 0..n {
-        mesh.add_triangle(0, i + 1, i + 2);
+        let (inner, outer, next_inner, next_outer) = (1 + 2 * i, 2 + 2 * i, 3 + 2 * i, 4 + 2 * i);
+        mesh.add_triangle(0, inner, next_inner);
+        mesh.add_triangle(inner, outer, next_outer);
+        mesh.add_triangle(inner, next_outer, next_inner);
     }
     ui.painter().add(mesh);
     resp
