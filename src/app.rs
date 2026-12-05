@@ -321,7 +321,6 @@ impl App {
         tool_size[Tool::Oval as usize] = 4.0;
         tool_size[Tool::Highlighter as usize] = 16.0;
         tool_size[Tool::Number as usize] = 9.0;
-        tool_size[Tool::Text as usize] = 9.0;
         tool_size[Tool::Censor as usize] = CENSOR_SIZE;
 
         let bg_presets: Vec<Arc<RgbaImage>> = (0..sample::BG_PRESET_NAMES.len()).map(|i| Arc::new(sample::bg_preset(i))).collect();
@@ -2147,8 +2146,8 @@ impl App {
         resp.on_hover_text(tr("Cut Out (X)"));
         // options for the current tool
         let tool = self.tool;
-        // a text that is being written, and a text, a rectangle, an oval or a marker that is
-        // selected, has the options of its own tool, and they show what the object itself has
+        // a text that is being written, and any drawn object that is selected, has the options
+        // of its own tool, and they show what the object itself has
         let target = self.option_target();
         let own = target.and_then(|i| self.shapes.get(i));
         let opts = own.and_then(options_tool).unwrap_or(tool);
@@ -2172,10 +2171,12 @@ impl App {
             Some(Shape::Number { fill, border, .. }) => (*fill, *border),
             _ => (self.num_fill, self.num_border),
         };
+        // a highlighter's stroke keeps its colour made see-through
+        let see_through = matches!(own, Some(Shape::Highlight { .. }));
         for (i, c) in palette.iter().enumerate() {
             let center = pos2(row.left() + 18.0 + i as f32 * 40.0, row.center().y);
-            let shown = if tool == Tool::Highlighter { soft(*c) } else { *c };
-            let sel = !dimmed && cur == *c;
+            let shown = if opts == Tool::Highlighter { soft(*c) } else { *c };
+            let sel = !dimmed && (cur == *c || see_through && cur == hl_color(*c));
             if color_dot(ui, center, 12.0, Id::new(("pal", i)), shown, sel, !dimmed).clicked() {
                 let c = *c;
                 if tool != Tool::Select {
@@ -2196,23 +2197,29 @@ impl App {
         mr.on_hover_text(tr("Custom colour"));
         let (srow, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
         // for the censor the slider is the strength: how large the squares are. It sets it for
-        // the blocks to come and for the block just drawn. With Select it shows and sets what
-        // the selected object has: the squares of a censor block, the line of a rectangle or
-        // an oval, how large a marker is
+        // the blocks to come and for the block just drawn. For the Text tool it is how large
+        // the letters are, of the texts to come and of the one being written. With Select it
+        // shows and sets what the selected object has: the squares of a censor block, the line
+        // of a stroke, a line, an arrow, a rectangle or an oval, how large a marker or the
+        // letters of a text are
         let sized_i = self.size_target();
         let px = 1.0 / self.disp_scale;
+        let writing = sized_i.is_some() && sized_i == self.editing_text;
         let mut v = match sized_i.and_then(|i| self.shapes.get(i)).and_then(|s| slider_size(s, px)) {
-            Some(own) if tool == Tool::Select => own,
+            Some(own) if tool == Tool::Select || writing => own,
+            _ if tool == Tool::Text => text_slider(self.text_size),
             _ => self.tool_size[tool as usize],
         };
-        // the slider is not what sets the size of a text
         let sized = tool != Tool::Select || sized_i.is_some();
         // the frame the button is let go on still belongs to the pull
         if !ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
             self.size_pull = false;
         }
         if slider(ui, Rect::from_min_max(pos2(srow.left() + 2.0, srow.top()), pos2(srow.right() - 2.0, srow.bottom())), Id::new("size"), &mut v, SIZE_MIN, SIZE_MAX, sized) {
-            if tool != Tool::Select {
+            if tool == Tool::Text || writing {
+                // what the next text is written with, as the buttons by the text set it
+                self.text_size = text_points(v);
+            } else if tool != Tool::Select {
                 self.tool_size[tool as usize] = v;
             }
             // the slider shows what an object has worked back from it, which is not to the
@@ -2223,13 +2230,17 @@ impl App {
                 ((now - was).abs() > 0.01).then_some((i, now))
             });
             if let Some((i, now)) = change {
-                // one pull of the slider is one step back, however far it goes
+                // one pull of the slider is one step back, however far it goes; a text being
+                // written is already remembered
                 if !self.size_pull {
                     self.size_pull = true;
-                    self.push_undo();
+                    if !writing {
+                        self.push_undo();
+                    }
                 }
                 if let Some(s) = self.shapes.get_mut(i) {
-                    set_by_slider(s, now);
+                    // a turned text keeps the place where it starts
+                    edit_text(s, |s| set_by_slider(s, now));
                     self.dirty = true;
                 }
             }
@@ -2311,17 +2322,18 @@ impl App {
         resp
     }
 
-    /// The object the size slider acts on, if there is one: with the Select tool the selected
-    /// censor block, rectangle, oval or marker; with the Censor tool the block drawn last,
-    /// while it is still the top one.
+    /// The object the size slider acts on, if there is one: the text being written; with the
+    /// Select tool the selected object, unless it is a picture; with the Censor tool the block
+    /// drawn last, while it is still the top one.
     fn size_target(&self) -> Option<usize> {
-        let i = match self.tool {
-            Tool::Select => self.selected?,
-            Tool::Censor => self.fresh_censor.filter(|i| i + 1 == self.shapes.len())?,
+        let i = match (self.editing_text, self.tool) {
+            (Some(i), _) => i,
+            (None, Tool::Select) => self.selected?,
+            (None, Tool::Censor) => self.fresh_censor.filter(|i| i + 1 == self.shapes.len())?,
             _ => return None,
         };
         let s = self.shapes.get(i)?;
-        (slider_sets(s).is_some() && (self.tool == Tool::Select || matches!(s, Shape::Censor { .. }))).then_some(i)
+        (slider_sets(s).is_some() && (self.tool == Tool::Select || self.editing_text == Some(i) || matches!(s, Shape::Censor { .. }))).then_some(i)
     }
 
     /// The object the options under the tools act on, if there is one: the text being written,
@@ -2803,10 +2815,10 @@ impl App {
                             }
                         }
                     }
-                    Tool::Pen => self.drag = Some(Drag::Draw(Shape::Pen { pts: vec![bp], color, width: size * 0.75 * px })),
-                    Tool::Highlighter => self.drag = Some(Drag::Draw(Shape::Highlight { pts: vec![bp], color: hl_color(color), width: size * 1.6 * px })),
-                    Tool::Line => self.drag = Some(Drag::Draw(Shape::Line { a: bp, b: bp, color, width: size * 0.75 * px })),
-                    Tool::Arrow => self.drag = Some(Drag::Draw(Shape::Arrow { a: bp, b: bp, color, width: size * 0.75 * px })),
+                    Tool::Pen => self.drag = Some(Drag::Draw(Shape::Pen { pts: vec![bp], color, width: stroke_width(size, px) })),
+                    Tool::Highlighter => self.drag = Some(Drag::Draw(Shape::Highlight { pts: vec![bp], color: hl_color(color), width: highlight_width(size, px) })),
+                    Tool::Line => self.drag = Some(Drag::Draw(Shape::Line { a: bp, b: bp, color, width: stroke_width(size, px) })),
+                    Tool::Arrow => self.drag = Some(Drag::Draw(Shape::Arrow { a: bp, b: bp, color, width: stroke_width(size, px) })),
                     Tool::Rect => self.drag = Some(Drag::Draw(Shape::Rect { a: bp, b: bp, color, width: outline_width(size, px), fill: self.shape_fill, angle: 0.0 })),
                     Tool::Oval => self.drag = Some(Drag::Draw(Shape::Oval { a: bp, b: bp, color, width: outline_width(size, px), fill: self.shape_fill, angle: 0.0 })),
                     Tool::Censor => self.drag = Some(Drag::Draw(Shape::Censor { a: bp, b: bp, block: censor_block(size, px), angle: 0.0 })),
@@ -3969,10 +3981,10 @@ impl App {
                         ui.add_space((ui.available_width() - 120.0).max(0.0));
                         let mut nv = cur;
                         if ui.add(egui::Button::new(egui::RichText::new(ic::MINUS).font(icon_font(14.0))).min_size(vec2(34.0, 30.0))).clicked() {
-                            nv = (cur - 2.0).max(8.0);
+                            nv = (cur - 2.0).max(TEXT_MIN);
                         }
                         if ui.add(egui::Button::new(egui::RichText::new(ic::PLUS).font(icon_font(14.0))).min_size(vec2(34.0, 30.0))).clicked() {
-                            nv = (cur + 2.0).min(72.0);
+                            nv = (cur + 2.0).min(TEXT_MAX);
                         }
                         if (nv - cur).abs() > 0.01 {
                             self.text_size = nv;
@@ -4630,10 +4642,6 @@ const SIZE_MIN: f32 = 3.0;
 const SIZE_MAX: f32 = 25.0;
 const CENSOR_SIZE: f32 = 6.0;
 
-/// The side of the squares of a censor block for the slider at `size`, in the picture's
-/// pixels; `px` is how many of them a point of the window covers.
-/// The tool whose options a shape has under the tools when it is selected, if it has them
-/// there: one line here gives another kind of shape its options.
 /// The keys that shape the crop frame while it is pulled: Shift for a square, Alt for a frame
 /// that keeps its middle. Read anew each frame, so that they can be pressed and let go with
 /// the button held.
@@ -4641,14 +4649,54 @@ fn crop_keys(ctx: &egui::Context) -> CropKeys {
     ctx.input(|i| CropKeys { square: i.modifiers.shift, centred: i.modifiers.alt })
 }
 
+/// The tool whose options a shape has under the tools when it is selected: every drawn
+/// object has them, a picture laid on the sheet has none.
 fn options_tool(s: &Shape) -> Option<Tool> {
     match s {
+        Shape::Pen { .. } => Some(Tool::Pen),
+        Shape::Highlight { .. } => Some(Tool::Highlighter),
+        Shape::Line { .. } => Some(Tool::Line),
+        Shape::Arrow { .. } => Some(Tool::Arrow),
         Shape::Text { .. } => Some(Tool::Text),
         Shape::Rect { .. } => Some(Tool::Rect),
         Shape::Oval { .. } => Some(Tool::Oval),
+        Shape::Censor { .. } => Some(Tool::Censor),
         Shape::Number { .. } => Some(Tool::Number),
-        _ => None,
+        Shape::Image { .. } => None,
     }
+}
+
+/// How thick a stroke of the pen, a line or an arrow is with the slider at `size`, and back.
+fn stroke_width(size: f32, px: f32) -> f32 {
+    size * 0.75 * px
+}
+
+fn stroke_size(width: f32, px: f32) -> f32 {
+    (width / (0.75 * px)).clamp(SIZE_MIN, SIZE_MAX)
+}
+
+/// How wide a stroke of the highlighter is with the slider at `size`, and back.
+fn highlight_width(size: f32, px: f32) -> f32 {
+    size * 1.6 * px
+}
+
+fn highlight_size(width: f32, px: f32) -> f32 {
+    (width / (1.6 * px)).clamp(SIZE_MIN, SIZE_MAX)
+}
+
+/// The smallest and the largest letters the slider and the buttons by a text set, in points
+/// of the window.
+const TEXT_MIN: f32 = 8.0;
+const TEXT_MAX: f32 = 72.0;
+
+/// How large the letters of a text are with the slider at `size`, in whole points of the
+/// window, and where the slider stands for letters of `points`.
+fn text_points(size: f32) -> f32 {
+    (TEXT_MIN + (size - SIZE_MIN) / (SIZE_MAX - SIZE_MIN) * (TEXT_MAX - TEXT_MIN)).round().clamp(TEXT_MIN, TEXT_MAX)
+}
+
+fn text_slider(points: f32) -> f32 {
+    (SIZE_MIN + (points - TEXT_MIN) / (TEXT_MAX - TEXT_MIN) * (SIZE_MAX - SIZE_MIN)).clamp(SIZE_MIN, SIZE_MAX)
 }
 
 /// How thick the line of a rectangle or an oval is with the slider at `size`, and back.
@@ -4670,31 +4718,38 @@ fn marker_size(radius: f32, px: f32) -> f32 {
 }
 
 /// What the size slider sets of a shape, if it sets anything of it: the squares of a censor
-/// block, the line of a rectangle or an oval, the radius of a marker.
+/// block, the line of a stroke, a line, an arrow, a rectangle or an oval, the radius of a
+/// marker, the letters of a text. All of it in the picture's pixels.
 fn slider_sets(s: &Shape) -> Option<f32> {
     match s {
         Shape::Censor { block, .. } => Some(*block),
-        Shape::Rect { width, .. } | Shape::Oval { width, .. } => Some(*width),
+        Shape::Pen { width, .. } | Shape::Highlight { width, .. } | Shape::Line { width, .. } | Shape::Arrow { width, .. } | Shape::Rect { width, .. } | Shape::Oval { width, .. } => Some(*width),
         Shape::Number { radius, .. } => Some(*radius),
-        _ => None,
+        Shape::Text { size, .. } => Some(*size),
+        Shape::Image { .. } => None,
     }
 }
 
 fn set_by_slider(s: &mut Shape, v: f32) {
     match s {
         Shape::Censor { block, .. } => *block = v,
-        Shape::Rect { width, .. } | Shape::Oval { width, .. } => *width = v,
+        Shape::Pen { width, .. } | Shape::Highlight { width, .. } | Shape::Line { width, .. } | Shape::Arrow { width, .. } | Shape::Rect { width, .. } | Shape::Oval { width, .. } => *width = v,
         Shape::Number { radius, .. } => *radius = v,
-        _ => {}
+        Shape::Text { size, .. } => *size = v,
+        Shape::Image { .. } => {}
     }
 }
 
 /// Where the slider stands for a shape, and what the shape gets with the slider at `size`.
+/// `px` is how many pixels of the picture a point of the window covers.
 fn slider_size(s: &Shape, px: f32) -> Option<f32> {
     let v = slider_sets(s)?;
     Some(match s {
         Shape::Censor { .. } => censor_size(v, px),
         Shape::Number { .. } => marker_size(v, px),
+        Shape::Pen { .. } | Shape::Line { .. } | Shape::Arrow { .. } => stroke_size(v, px),
+        Shape::Highlight { .. } => highlight_size(v, px),
+        Shape::Text { .. } => text_slider(v / px),
         _ => outline_size(v, px),
     })
 }
@@ -4704,6 +4759,9 @@ fn sized_by_slider(s: &Shape, size: f32, px: f32) -> Option<f32> {
     Some(match s {
         Shape::Censor { .. } => censor_block(size, px),
         Shape::Number { .. } => marker_radius(size, px),
+        Shape::Pen { .. } | Shape::Line { .. } | Shape::Arrow { .. } => stroke_width(size, px),
+        Shape::Highlight { .. } => highlight_width(size, px),
+        Shape::Text { .. } => text_points(size) * px,
         _ => outline_width(size, px),
     })
 }
@@ -4904,14 +4962,53 @@ mod tests {
         // a line thinner than the slider goes, or a marker smaller, stands at its end
         assert_eq!(outline_size(0.5, 1.0), SIZE_MIN);
         assert_eq!(marker_size(9.0, 1.0), SIZE_MIN);
-        // the slider sets nothing of a text, a picture or a stroke
-        let pen = Shape::Pen { pts: vec![[0.0, 0.0], [5.0, 5.0]], color: red, width: 4.0 };
-        assert!(slider_size(&pen, 1.0).is_none() && sized_by_slider(&pen, 5.0, 1.0).is_none());
-        // and only these kinds have their options under the tools when selected
+        // the slider sets nothing of a picture laid on the sheet, and it has no options
+        let pic = Arc::new(Picture::new(RgbaImage::new(4, 4)));
+        let picture = Shape::Image { a: [0.0, 0.0], b: [4.0, 4.0], pic, src: [0.0, 0.0, 4.0, 4.0], angle: 0.0 };
+        assert!(slider_size(&picture, 1.0).is_none() && sized_by_slider(&picture, 5.0, 1.0).is_none());
+        assert_eq!(options_tool(&picture), None);
+        // every drawn object has the options of its own tool under the tools when selected
         assert_eq!(options_tool(&rect), Some(Tool::Rect));
         assert_eq!(options_tool(&marker), Some(Tool::Number));
-        assert_eq!(options_tool(&block), None);
-        assert_eq!(options_tool(&pen), None);
+        assert_eq!(options_tool(&block), Some(Tool::Censor));
+    }
+
+    #[test]
+    fn the_slider_sets_the_line_of_a_stroke_and_the_letters_of_a_text() {
+        let red = Color32::RED;
+        let pen = Shape::Pen { pts: vec![[0.0, 0.0], [5.0, 5.0]], color: red, width: 6.0 };
+        let marked = Shape::Highlight { pts: vec![[0.0, 0.0], [5.0, 5.0]], color: hl_color(red), width: 20.0 };
+        let line = Shape::Line { a: [0.0, 0.0], b: [9.0, 9.0], color: red, width: 6.0 };
+        let arrow = Shape::Arrow { a: [0.0, 0.0], b: [9.0, 9.0], color: red, width: 9.0 };
+        let text = Shape::Text { pos: [0.0, 0.0], text: "a".into(), color: red, size: 32.0, fill: Color32::TRANSPARENT, outline: Color32::TRANSPARENT, font: FontChoice::Sans, area: [0.0, 0.0], angle: 0.0 };
+        for (shape, tool) in [(&pen, Tool::Pen), (&marked, Tool::Highlighter), (&line, Tool::Line), (&arrow, Tool::Arrow), (&text, Tool::Text)] {
+            assert_eq!(options_tool(shape), Some(tool));
+            for px in [1.0, 1.6, 2.0] {
+                // setting a shape to what the slider shows for it leaves it as it is
+                let shown = slider_size(shape, px).unwrap();
+                let same = sized_by_slider(shape, shown, px).unwrap();
+                assert!((same - slider_sets(shape).unwrap()).abs() < 0.001, "{shape:?} at {px}: {same}");
+                assert!(sized_by_slider(shape, SIZE_MAX, px).unwrap() > sized_by_slider(shape, SIZE_MIN, px).unwrap());
+            }
+        }
+        // a line thinner than the slider goes stands at its end
+        assert_eq!(stroke_size(1.0, 2.0), SIZE_MIN);
+        // what the tools draw with is what the slider is worked back from
+        assert_eq!(stroke_width(5.0, 1.0), 3.75);
+        assert_eq!(stroke_size(3.75, 1.0), 5.0);
+        assert_eq!(highlight_size(highlight_width(16.0, 2.0), 2.0), 16.0);
+        // the letters go from the smallest to the largest the buttons by a text allow, in
+        // whole points, and the size a text starts with is on the slider
+        assert_eq!((text_points(SIZE_MIN), text_points(SIZE_MAX)), (TEXT_MIN, TEXT_MAX));
+        assert_eq!(text_points(text_slider(22.0)), 22.0);
+        for points in 8..=72 {
+            assert_eq!(text_points(text_slider(points as f32)), points as f32);
+        }
+        let mut larger = text.clone();
+        set_by_slider(&mut larger, sized_by_slider(&text, SIZE_MAX, 2.0).unwrap());
+        assert!(matches!(larger, Shape::Text { size, .. } if size == 144.0));
+        // a text pulled larger than the slider goes stands at its end
+        assert_eq!(slider_size(&Shape::Text { pos: [0.0, 0.0], text: "a".into(), color: red, size: 300.0, fill: Color32::TRANSPARENT, outline: Color32::TRANSPARENT, font: FontChoice::Sans, area: [0.0, 0.0], angle: 0.0 }, 1.0), Some(SIZE_MAX));
     }
 
     #[test]
