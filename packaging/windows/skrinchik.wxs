@@ -12,8 +12,10 @@
     <MajorUpgrade DowngradeErrorMessage="A newer version of Skrinchik is already installed."/>
     <Media Id="1" Cabinet="app.cab" EmbedCab="yes"/>
 
-    <Icon Id="AppIcon" SourceFile="skrinchik.ico"/>
-    <Property Id="ARPPRODUCTICON" Value="AppIcon"/>
+    <!-- Windows Installer saves the icon under its Id as the file name, and an advertised
+         shortcut points to that file; Explorer recognises it as an icon only by the .ico ending. -->
+    <Icon Id="AppIcon.ico" SourceFile="skrinchik.ico"/>
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico"/>
     <Property Id="ARPNOMODIFY" Value="1"/>
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/alexeylovchikov/skrinchik"/>
     <!-- An update removes the old version before it installs the new one (wixl puts
@@ -28,7 +30,7 @@
         <Directory Id="INSTALLDIR" Name="Skrinchik">
           <Component Id="MainExe" Guid="3D6E868A-6A68-4293-82B9-29A395E7AB4B" Win64="yes">
             <File Id="SkrinchikExe" Name="skrinchik.exe" Source="$(var.EXE)" KeyPath="yes">
-              <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="Skrinchik" Description="Screenshot beautifier" WorkingDirectory="INSTALLDIR" Icon="AppIcon" Advertise="yes"/>
+              <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="Skrinchik" Description="Screenshot beautifier" WorkingDirectory="INSTALLDIR" Icon="AppIcon.ico" Advertise="yes"/>
             </File>
           </Component>
           <Component Id="Licences" Guid="94502CBC-2F5C-4052-A6C5-84007C6E37C5" Win64="yes">
