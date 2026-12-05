@@ -300,3 +300,118 @@ pub fn three_dots_icon(ui: &mut Ui, center: Pos2, id: egui::Id, enabled: bool) -
 pub fn outline_rect(ui: &Ui, rect: Rect, r: u8, color: Color32, w: f32) {
     ui.painter().rect_stroke(rect, CornerRadius::same(r), Stroke::new(w, color), StrokeKind::Inside);
 }
+
+/// A colour picker without see-through: the colour as `#RRGGBB` with a button that copies it,
+/// a square of saturation and brightness and a strip of hues. Returns `true` on a change.
+pub fn color_picker(ui: &mut Ui, color: &mut Color32) -> bool {
+    use egui::ecolor::HsvaGamma;
+    let id = ui.id().with("color-picker");
+    // wide enough for #RRGGBB in full next to the copy button
+    let side = 150.0;
+    // the hue is kept while the colour is a grey, which has none of its own
+    let kept = ui.data(|d| d.get_temp::<(Color32, HsvaGamma)>(id)).filter(|(c, _)| c == color).map(|(_, h)| h);
+    let mut hsv = kept.unwrap_or_else(|| HsvaGamma::from(*color));
+    let mut changed = false;
+
+    // the colour as text: what is typed takes effect as soon as it is a colour
+    ui.horizontal(|ui| {
+        let hex = format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b());
+        let text_id = id.with("hex");
+        let mut text = ui.data(|d| d.get_temp::<String>(text_id)).unwrap_or_else(|| hex.clone());
+        let field = ui.add(egui::TextEdit::singleline(&mut text).font(egui::TextStyle::Monospace).desired_width(side - 40.0).char_limit(7));
+        if field.changed() {
+            if let Some(c) = parse_hex_color(&text) {
+                hsv = HsvaGamma::from(c);
+                changed = true;
+            }
+        }
+        if field.has_focus() {
+            ui.data_mut(|d| d.insert_temp(text_id, text));
+        } else {
+            ui.data_mut(|d| d.remove::<String>(text_id));
+        }
+        let copied_id = id.with("copied");
+        let now = ui.input(|i| i.time);
+        let copied = ui.data(|d| d.get_temp::<f64>(copied_id)).is_some_and(|t| now - t < 1.2);
+        let glyph = if copied { egui_phosphor::regular::CHECK } else { egui_phosphor::regular::COPY };
+        let btn = ui.add(egui::Button::new(egui::RichText::new(glyph).font(icon_font(15.0))).min_size(vec2(28.0, 24.0)));
+        if btn.on_hover_text(crate::i18n::tr("Copy the colour")).clicked() {
+            ui.ctx().copy_text(hex);
+            ui.data_mut(|d| d.insert_temp(copied_id, now));
+        }
+        if copied {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+        }
+    });
+
+    // saturation from left to right, brightness from bottom to top
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click_and_drag());
+    if let Some(p) = resp.interact_pointer_pos() {
+        hsv.s = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        hsv.v = ((rect.bottom() - p.y) / rect.height()).clamp(0.0, 1.0);
+        changed = true;
+    }
+    let n = 16;
+    let mut mesh = egui::Mesh::default();
+    for yi in 0..=n {
+        for xi in 0..=n {
+            let (s, v) = (xi as f32 / n as f32, 1.0 - yi as f32 / n as f32);
+            let at = rect.min + vec2(s * rect.width(), (1.0 - v) * rect.height());
+            mesh.colored_vertex(at, HsvaGamma { s, v, a: 1.0, ..hsv }.into());
+        }
+    }
+    for yi in 0..n {
+        for xi in 0..n {
+            let k = yi * (n + 1) + xi;
+            mesh.add_triangle(k, k + 1, k + n + 2);
+            mesh.add_triangle(k, k + n + 2, k + n + 1);
+        }
+    }
+    ui.painter().add(mesh);
+    let at = pos2(rect.left() + hsv.s * rect.width(), rect.bottom() - hsv.v * rect.height());
+    let picked: Color32 = HsvaGamma { a: 1.0, ..hsv }.into();
+    let ring = if hsv.v > 0.6 && hsv.s < 0.5 { Color32::BLACK } else { Color32::WHITE };
+    ui.painter().circle(at, 6.0, picked, Stroke::new(1.5, ring));
+
+    // the hues
+    let (bar, resp) = ui.allocate_exact_size(vec2(side, 18.0), Sense::click_and_drag());
+    if let Some(p) = resp.interact_pointer_pos() {
+        hsv.h = ((p.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
+        changed = true;
+    }
+    let n = 36;
+    let mut mesh = egui::Mesh::default();
+    for i in 0..=n {
+        let h = i as f32 / n as f32;
+        let c: Color32 = HsvaGamma { h, s: 1.0, v: 1.0, a: 1.0 }.into();
+        let x = bar.left() + h * bar.width();
+        mesh.colored_vertex(pos2(x, bar.top()), c);
+        mesh.colored_vertex(pos2(x, bar.bottom()), c);
+    }
+    for i in 0..n {
+        let k = 2 * i;
+        mesh.add_triangle(k, k + 1, k + 3);
+        mesh.add_triangle(k, k + 3, k + 2);
+    }
+    ui.painter().add(mesh);
+    let x = bar.left() + hsv.h * bar.width();
+    let knob = Rect::from_center_size(pos2(x, bar.center().y), vec2(6.0, bar.height() + 4.0));
+    ui.painter().rect(knob, CornerRadius::same(3), Color32::from(HsvaGamma { s: 1.0, v: 1.0, a: 1.0, ..hsv }), Stroke::new(1.5, Color32::WHITE), StrokeKind::Middle);
+
+    if changed {
+        *color = HsvaGamma { a: 1.0, ..hsv }.into();
+    }
+    ui.data_mut(|d| d.insert_temp(id, (*color, hsv)));
+    changed
+}
+
+/// `#RRGGBB`, `RRGGBB` or `#RGB` as a colour.
+pub fn parse_hex_color(text: &str) -> Option<Color32> {
+    let t = text.trim().trim_start_matches('#');
+    let digit = |i: usize, len: usize| u8::from_str_radix(t.get(i..i + len)?, 16).ok();
+    match t.len() {
+        6 => Some(Color32::from_rgb(digit(0, 2)?, digit(2, 2)?, digit(4, 2)?)),
+        3 => Some(Color32::from_rgb(digit(0, 1)? * 17, digit(1, 1)? * 17, digit(2, 1)? * 17)),
+        _ => None,
+    }
+}

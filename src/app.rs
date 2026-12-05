@@ -4027,7 +4027,7 @@ impl App {
                             ColorTarget::GradB => self.settings.grad.b,
                         };
                         let before = c;
-                        if egui::color_picker::color_picker_color32(ui, &mut c, egui::color_picker::Alpha::Opaque) && c != before {
+                        if color_picker(ui, &mut c) && c != before {
                             match target {
                                 ColorTarget::Sheet => {
                                     // one opening of the picker is one step back
@@ -5056,6 +5056,16 @@ fn grown_frame(frame: Frame, b: [f32; 4]) -> Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_colour_is_read_from_its_hex_text() {
+        assert_eq!(parse_hex_color("#3584E4"), Some(Color32::from_rgb(0x35, 0x84, 0xe4)));
+        assert_eq!(parse_hex_color(" 3584e4 "), Some(Color32::from_rgb(0x35, 0x84, 0xe4)));
+        assert_eq!(parse_hex_color("#f0a"), Some(Color32::from_rgb(0xff, 0x00, 0xaa)));
+        assert_eq!(parse_hex_color("#3584E"), None);
+        assert_eq!(parse_hex_color("#zz84e4"), None);
+        assert_eq!(parse_hex_color("#ёё"), None);
+    }
 
     #[test]
     fn the_sheet_grows_to_take_in_a_shape_drawn_beside_it() {
