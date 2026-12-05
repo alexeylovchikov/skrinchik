@@ -27,7 +27,7 @@ jobs:
     name: Windows — the program
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal && rustup default stable
       # Tesseract is compiled once and kept outside `target`, in a per-user folder (see ci.yml).
@@ -50,7 +50,7 @@ jobs:
             Write-Error "The program says version '$($info.ProductVersion)', Cargo.toml says '$version'."
             exit 1
           }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows-exe
           path: target/release/skrinchik.exe
@@ -63,8 +63,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: windows-exe
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: windows-exe
           path: target/windows
@@ -114,7 +114,7 @@ jobs:
           done
           msiinfo export "$msi" Shortcut | grep -q 'ProgramMenuFolder'
           ( cd dist && sha256sum * )
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: windows
           path: |
@@ -130,8 +130,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: windows
           path: dist
