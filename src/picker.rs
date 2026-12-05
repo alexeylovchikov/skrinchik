@@ -4,7 +4,27 @@
 
 use crate::capture::{Area, Capture, Pointer};
 use crate::widgets::*;
-use egui::{Color32, CornerRadius, CursorIcon, Id, Key, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2, pos2, vec2};
+use egui::{Color32, CornerRadius, CursorIcon, Id, Key, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2, pos2, vec2};
+use std::sync::Mutex;
+
+/// The last area selected and taken, on the desktop in physical pixels (x, y, width, height):
+/// the next screenshot starts with it. A window opened for one screenshot gets it from the
+/// background process, which keeps it for as long as it runs.
+static LAST: Mutex<Option<[i32; 4]>> = Mutex::new(None);
+
+/// Sets the area the next screenshot starts with.
+pub fn remember(area: [i32; 4]) {
+    *LAST.lock().unwrap() = Some(area);
+}
+
+/// "x,y,width,height" as an area, as it is passed with `--region`.
+pub fn parse_region(s: &str) -> Option<[i32; 4]> {
+    let v: Vec<i32> = s.split(',').map(|n| n.trim().parse().ok()).collect::<Option<_>>()?;
+    match v[..] {
+        [x, y, w, h] if w > 0 && h > 0 => Some([x, y, w, h]),
+        _ => None,
+    }
+}
 use egui_phosphor::regular as ic;
 use image::RgbaImage;
 
@@ -65,9 +85,12 @@ impl Picker {
             monitors.push(Area { x: 0, y: 0, w: image.width() as i32, h: image.height() as i32 });
         }
         let home = home.min(monitors.len() - 1);
-        // starts with the middle of the window's monitor selected, half its width and height
+        // starts with the area taken last, where it is still on the desktop; otherwise with
+        // the middle of the window's monitor, half its width and height
+        let whole = Rect::from_min_size(Pos2::ZERO, vec2(image.width() as f32, image.height() as f32));
+        let last = LAST.lock().unwrap().map(|[x, y, w, h]| Rect::from_min_size(pos2((x - origin.0) as f32, (y - origin.1) as f32), vec2(w as f32, h as f32)).intersect(whole));
         let m = area_rect(&monitors[home]);
-        let sel = Rect::from_center_size(m.center(), m.size() / 2.0).round();
+        let sel = last.filter(|r| r.width() >= MIN_SEL && r.height() >= MIN_SEL).unwrap_or_else(|| Rect::from_center_size(m.center(), m.size() / 2.0).round());
         let windows = windows.unwrap_or_default();
         let window = (!windows.is_empty()).then_some(0);
         Picker {
@@ -119,6 +142,11 @@ impl Picker {
         if x1 <= x0 || y1 <= y0 {
             return None;
         }
+        if self.mode == Mode::Selection {
+            let area = [x0 as i32 + self.origin.0, y0 as i32 + self.origin.1, (x1 - x0) as i32, (y1 - y0) as i32];
+            remember(area);
+            crate::background::remember_selection(area);
+        }
         let mut shot = image::imageops::crop_imm(&self.image, x0, y0, x1 - x0, y1 - y0).to_image();
         if let Some(p) = self.pointer.as_ref().filter(|_| self.show_pointer) {
             image::imageops::overlay(&mut shot, &p.image, p.x as i64 - x0 as i64, p.y as i64 - y0 as i64);
@@ -169,6 +197,15 @@ impl Picker {
         let mut hovered_screen = None;
         let mut outcome = None;
 
+        // the right button draws a new selection from where it is pressed, over the one there
+        // is and in any mode, instead of the old one being pulled into shape at its corners
+        let home_screen = to_screen(area_rect(&self.monitors[self.home])).intersect(full);
+        if let Some(p) = pointer.filter(|p| ctx.input(|i| i.pointer.button_pressed(PointerButton::Secondary)) && !panel_rect(home_screen).expand(20.0).contains(*p)) {
+            self.mode = Mode::Selection;
+            self.sel_before = self.sel;
+            self.drag = Some(Drag::Anchor(to_image(p)));
+        }
+
         match self.mode {
             Mode::Selection => {
                 let s = to_screen(self.sel);
@@ -182,7 +219,7 @@ impl Picker {
                     if r.hovered() || r.dragged() {
                         ctx.set_cursor_icon(icon);
                     }
-                    if r.drag_started() {
+                    if r.drag_started_by(PointerButton::Primary) {
                         corner_started = Some(corners_img[(i + 2) % 4]);
                     }
                 }
@@ -198,12 +235,12 @@ impl Picker {
                 if let Some(anchor) = corner_started {
                     self.sel_before = self.sel;
                     self.drag = Some(Drag::Anchor(anchor));
-                } else if body.drag_started() {
+                } else if body.drag_started_by(PointerButton::Primary) {
                     if let Some(p) = pointer {
                         self.sel_before = self.sel;
                         self.drag = Some(Drag::Move(to_image(p) - self.sel.min));
                     }
-                } else if bg.drag_started() {
+                } else if bg.drag_started_by(PointerButton::Primary) {
                     if let Some(p) = ctx.input(|i| i.pointer.press_origin()) {
                         self.sel_before = self.sel;
                         self.drag = Some(Drag::Anchor(to_image(p)));
@@ -220,7 +257,7 @@ impl Picker {
                         }
                     };
                 }
-                if self.drag.is_some() && !ctx.input(|i| i.pointer.primary_down()) {
+                if self.drag.is_some() && !ctx.input(|i| i.pointer.any_down()) {
                     self.drag = None;
                     if self.sel.width() < MIN_SEL || self.sel.height() < MIN_SEL {
                         self.sel = self.sel_before;
@@ -315,7 +352,7 @@ impl Picker {
         let opacity = ui.ctx().animate_value_with_time(Id::new("picker-panel-opacity"), if self.drag.is_some() { 0.12 } else { 1.0 }, 0.15);
         if let Some(o) = ui.scope(|ui| {
             ui.multiply_opacity(opacity);
-            self.panel_ui(ui, to_screen(area_rect(&self.monitors[self.home])).intersect(full))
+            self.panel_ui(ui, home_screen)
         }).inner {
             return Some(o);
         }
@@ -325,9 +362,8 @@ impl Picker {
     /// The panel at the bottom of `screen`: the three modes, the capture button and the close button.
     fn panel_ui(&mut self, ui: &mut Ui, screen: Rect) -> Option<Outcome> {
         let ctx = ui.ctx().clone();
-        let (pad, gap, mode_w, mode_h) = (14.0, 8.0, 92.0, 76.0);
-        let size = vec2(pad * 2.0 + mode_w * 3.0 + gap * 2.0, pad * 2.0 + mode_h + 12.0 + 56.0);
-        let panel = Rect::from_min_size(pos2(screen.center().x - size.x / 2.0, screen.bottom() - 48.0 - size.y), size);
+        let (pad, gap, mode_w, mode_h) = (PAD, GAP, MODE_W, MODE_H);
+        let panel = panel_rect(screen);
         // blocks the pointer from the selection underneath
         ui.interact(panel, Id::new("picker-panel"), Sense::click_and_drag());
         let painter = ui.painter();
@@ -407,6 +443,32 @@ impl Picker {
     }
 }
 
+const PAD: f32 = 14.0;
+const GAP: f32 = 8.0;
+const MODE_W: f32 = 92.0;
+const MODE_H: f32 = 76.0;
+
+/// Where the panel is, at the bottom of `screen`; its close button sticks out of it a little.
+fn panel_rect(screen: Rect) -> Rect {
+    let size = vec2(PAD * 2.0 + MODE_W * 3.0 + GAP * 2.0, PAD * 2.0 + MODE_H + 12.0 + 56.0);
+    Rect::from_min_size(pos2(screen.center().x - size.x / 2.0, screen.bottom() - 48.0 - size.y), size)
+}
+
 fn area_rect(a: &Area) -> Rect {
     Rect::from_min_size(pos2(a.x as f32, a.y as f32), vec2(a.w as f32, a.h as f32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_area_is_read_from_its_text() {
+        assert_eq!(parse_region("100,-20,640,480"), Some([100, -20, 640, 480]));
+        assert_eq!(parse_region(" 1, 2, 3, 4 "), Some([1, 2, 3, 4]));
+        assert_eq!(parse_region("1,2,0,4"), None);
+        assert_eq!(parse_region("1,2,3"), None);
+        assert_eq!(parse_region("1,2,3,4,5"), None);
+        assert_eq!(parse_region("a,2,3,4"), None);
+    }
 }

@@ -50,7 +50,7 @@ pub fn autostart_label() -> &'static str {
     if cfg!(windows) { crate::i18n::tr("Start with Windows") } else { crate::i18n::tr("Start at Login") }
 }
 
-pub use imp::{apply, on_window_start, run, supported};
+pub use imp::{apply, on_window_start, remember_selection, run, supported};
 
 #[cfg(windows)]
 mod imp {
@@ -73,6 +73,9 @@ mod imp {
     const WM_TRAY: u32 = WM_APP + 1;
     /// From a window: the settings have changed.
     const WM_RELOAD: u32 = WM_APP + 2;
+    /// From a window: the area of a screenshot just taken, x and y in `wparam` and width and
+    /// height in `lparam`, each pair as two 32-bit halves.
+    const WM_SELECTION: u32 = WM_APP + 3;
     const HOTKEY_ID: i32 = 1;
     const RETRY_TIMER: usize = 1;
     const MENU_SHOT: usize = 1;
@@ -106,6 +109,34 @@ mod imp {
                 cmd.arg(a);
             }
             let _ = cmd.spawn();
+        }
+    }
+
+    /// Starts a window for one screenshot, with the area taken last.
+    fn spawn_capture() {
+        if let Some(exe) = exe() {
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("--capture");
+            if let Some([x, y, w, h]) = state().last_selection {
+                cmd.arg("--region").arg(format!("{x},{y},{w},{h}"));
+            }
+            let _ = cmd.spawn();
+        }
+    }
+
+    fn pack(a: i32, b: i32) -> u64 {
+        ((a as u32 as u64) << 32) | b as u32 as u64
+    }
+
+    fn unpack(v: u64) -> (i32, i32) {
+        ((v >> 32) as u32 as i32, v as u32 as i32)
+    }
+
+    /// Tells the background process the area of a screenshot just taken, for the next one.
+    pub fn remember_selection([x, y, w, h]: [i32; 4]) {
+        let hwnd = find_background();
+        if !hwnd.is_null() {
+            unsafe { PostMessageW(hwnd, WM_SELECTION, pack(x, y) as WPARAM, pack(w, h) as LPARAM) };
         }
     }
 
@@ -213,6 +244,8 @@ mod imp {
         icon_shown: bool,
         hotkey: bool,
         taskbar_created: u32,
+        /// The area of the last screenshot taken, for the next one.
+        last_selection: Option<[i32; 4]>,
     }
 
     static mut STATE: Option<State> = None;
@@ -320,7 +353,7 @@ mod imp {
             let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, null());
             DestroyMenu(menu);
             match cmd as usize {
-                MENU_SHOT => spawn(Some("--capture")),
+                MENU_SHOT => spawn_capture(),
                 MENU_OPEN => spawn(None),
                 MENU_QUIT => quit(hwnd),
                 _ => {}
@@ -330,12 +363,18 @@ mod imp {
 
     unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match msg {
-            WM_HOTKEY if wparam as i32 == HOTKEY_ID => spawn(Some("--capture")),
+            WM_HOTKEY if wparam as i32 == HOTKEY_ID => spawn_capture(),
             WM_TRAY => match (lparam & 0xffff) as u32 {
-                WM_LBUTTONUP => spawn(Some("--capture")),
+                WM_LBUTTONUP => spawn_capture(),
                 WM_RBUTTONUP | WM_CONTEXTMENU => tray_menu(hwnd),
                 _ => {}
             },
+            WM_SELECTION => {
+                let ((x, y), (w, h)) = (unpack(wparam as u64), unpack(lparam as u64));
+                if w > 0 && h > 0 {
+                    state().last_selection = Some([x, y, w, h]);
+                }
+            }
             WM_RELOAD => {
                 if !apply_prefs(hwnd) {
                     quit(hwnd);
@@ -373,7 +412,7 @@ mod imp {
         }
         let tc = wide("TaskbarCreated");
         unsafe {
-            STATE = Some(State { prefs: Prefs::load(), icon_shown: false, hotkey: false, taskbar_created: RegisterWindowMessageW(tc.as_ptr()) });
+            STATE = Some(State { prefs: Prefs::load(), icon_shown: false, hotkey: false, taskbar_created: RegisterWindowMessageW(tc.as_ptr()), last_selection: None });
         }
         let class = wide(CLASS);
         unsafe {
@@ -412,4 +451,6 @@ mod imp {
     }
 
     pub fn run() {}
+
+    pub fn remember_selection(_area: [i32; 4]) {}
 }

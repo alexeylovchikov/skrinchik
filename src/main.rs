@@ -66,6 +66,14 @@ fn main() -> eframe::Result<()> {
         if args[i] == "--capture" {
             capture = true;
         }
+        // the area of the last screenshot, from the background process: the picker starts with it
+        if args[i] == "--region" && i + 1 < args.len() {
+            if let Some(area) = picker::parse_region(&args[i + 1]) {
+                picker::remember(area);
+            }
+            i += 2;
+            continue;
+        }
         if args[i] == "--screenshot" && i + 1 < args.len() {
             screenshot = Some(args[i + 1].clone().into());
             i += 2;
