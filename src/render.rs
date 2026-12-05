@@ -449,6 +449,139 @@ pub fn drag_crop(r: [f32; 4], handle: u8, d: P, within: [f32; 4], min: f32) -> [
     o
 }
 
+/// The keys held while the crop frame is pulled.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CropKeys {
+    /// Shift: the frame is a square.
+    pub square: bool,
+    /// Alt: the frame grows and shrinks about its middle, both ways at once.
+    pub centred: bool,
+}
+
+/// `drag_crop` with the keys held: a square frame, a frame that keeps its middle, or both.
+/// A corner pulled for a square makes it as large as fits between the corner that stays and
+/// the hand: the shorter of the two ways, so that it never reaches past the hand. A side
+/// pulled for a square takes the other two sides with it, as far each way. Where the
+/// frame runs out of room in `within` it stops whole, square as it was. `shape` is how many
+/// times wider than high a square is in the frame's own units: 1, but for a picture shown
+/// stretched. A square in whole units keeps to them, so that it is as wide as it is high
+/// once its sides are rounded.
+pub fn pull_crop(r: [f32; 4], handle: u8, d: P, within: [f32; 4], min: f32, keys: CropKeys, shape: f32) -> [f32; 4] {
+    if handle > 7 || keys == CropKeys::default() {
+        return drag_crop(r, handle, d, within, min);
+    }
+    // which side the handle pulls, across and down: the near one (left, top), the far one,
+    // or neither
+    let pulls: [f32; 2] = match handle {
+        0 => [-1.0, -1.0],
+        1 => [1.0, -1.0],
+        2 => [-1.0, 1.0],
+        3 => [1.0, 1.0],
+        4 => [0.0, -1.0],
+        5 => [1.0, 0.0],
+        6 => [0.0, 1.0],
+        _ => [-1.0, 0.0],
+    };
+    let whole = keys.square && (shape - 1.0).abs() < 0.001;
+    /// What of the frame stays where it is along one direction.
+    #[derive(Clone, Copy)]
+    enum Held {
+        Near(f32),
+        Far(f32),
+        Middle(f32),
+        Both,
+    }
+    let (mut held, mut want, mut room) = ([Held::Both; 2], [0.0f32; 2], [f32::INFINITY; 2]);
+    for ax in 0..2 {
+        let (near, far) = (r[ax], r[ax + 2]);
+        let pin = |v: f32| if whole { v.round() } else { v };
+        let pulled = pulls[ax] != 0.0;
+        held[ax] = if !pulled && !keys.square {
+            Held::Both
+        } else if !pulled || keys.centred {
+            Held::Middle((near + far) / 2.0)
+        } else if pulls[ax] > 0.0 {
+            Held::Near(pin(near))
+        } else {
+            Held::Far(pin(far))
+        };
+        // the side under the hand goes with it; about the middle the other one goes as far
+        want[ax] = (far - near) + pulls[ax] * d[ax] * if keys.centred { 2.0 } else { 1.0 };
+        room[ax] = match held[ax] {
+            Held::Near(a) => within[ax + 2] - a,
+            Held::Far(a) => a - within[ax],
+            Held::Middle(m) => 2.0 * (m - within[ax]).min(within[ax + 2] - m),
+            Held::Both => f32::INFINITY,
+        }
+        .max(0.0);
+    }
+    let len = if keys.square {
+        // the side of the square, as its height: at a corner, the shorter of what the hand
+        // asks for
+        let asked = match (pulls[0] != 0.0, pulls[1] != 0.0) {
+            (true, true) => (want[0] / shape).min(want[1]),
+            (true, false) => want[0] / shape,
+            _ => want[1],
+        };
+        let most = (room[0] / shape).min(room[1]);
+        let mut side = asked.clamp(min.max(min / shape).min(most), most);
+        if whole {
+            side = side.round();
+            if side > most {
+                side = most.floor();
+            }
+        }
+        [side * shape, side]
+    } else {
+        [0, 1].map(|ax| if pulls[ax] == 0.0 { r[ax + 2] - r[ax] } else { want[ax].clamp(min.min(room[ax]), room[ax]) })
+    };
+    let mut o = r;
+    for ax in 0..2 {
+        let near = match held[ax] {
+            Held::Near(a) => a,
+            Held::Far(a) => a - len[ax],
+            Held::Middle(m) => {
+                let near = m - len[ax] / 2.0;
+                (if whole { near.round() } else { near }).min(within[ax + 2] - len[ax]).max(within[ax])
+            }
+            Held::Both => continue,
+        };
+        (o[ax], o[ax + 2]) = (near, near + len[ax]);
+    }
+    o
+}
+
+/// Where the crop frame of a sheet may reach while it is pulled with a key held. `world` is
+/// all the room there is, `sheet` the sheet itself, `frame` the frame as it was when the pull
+/// began and `hand` where the pointer is. A square, or a frame growing both ways, would
+/// otherwise leave the sheet without the hand ever going there; so it stays on the sheet, and
+/// goes past it only as far as the hand does, or as the frame already lay.
+pub fn crop_room(world: [f32; 4], sheet: [f32; 4], frame: [f32; 4], hand: P) -> [f32; 4] {
+    let past = (sheet[0] - hand[0]).max(hand[0] - sheet[2]).max(sheet[1] - hand[1]).max(hand[1] - sheet[3]).max(0.0);
+    [
+        (sheet[0] - past).min(frame[0]).max(world[0]),
+        (sheet[1] - past).min(frame[1]).max(world[1]),
+        (sheet[2] + past).max(frame[2]).min(world[2]),
+        (sheet[3] + past).max(frame[3]).min(world[3]),
+    ]
+}
+
+/// The crop frame drawn anew by a drag from `start` to `now`, inside `within`: between the
+/// two, a square from `start` towards `now`, or, about its middle, a frame around `start`.
+pub fn draw_crop(start: P, now: P, within: [f32; 4], keys: CropKeys, shape: f32) -> [f32; 4] {
+    let inside = |q: P| [q[0].clamp(within[0], within[2]), q[1].clamp(within[1], within[3])];
+    let (s, e) = (inside(start), inside(now));
+    let d = [e[0] - s[0], e[1] - s[1]];
+    // a frame of no size yet, pulled by the corner that goes the way of the hand
+    let corner = match (d[0] < 0.0, d[1] < 0.0) {
+        (true, true) => 0,
+        (false, true) => 1,
+        (true, false) => 2,
+        (false, false) => 3,
+    };
+    pull_crop([s[0], s[1], s[0], s[1]], corner, d, within, 0.0, keys, shape)
+}
+
 /// Where an image object lies after its shown part changes from `src` to `new_src`: what is
 /// kept stays exactly where it was. Returns the new `a` and `b`.
 pub fn crop_object(a: P, b: P, src: [f32; 4], new_src: [f32; 4]) -> (P, P) {
@@ -2272,6 +2405,172 @@ mod tests {
         assert_eq!(drag_crop(r, 7, [500.0, 0.0], size, 4.0), [106.0, 10.0, 110.0, 60.0]);
         assert_eq!(drag_crop(r, 4, [0.0, 500.0], size, 4.0), [10.0, 56.0, 110.0, 60.0]);
         assert_eq!(drag_crop(r, 5, [-500.0, 77.0], size, 4.0), [10.0, 10.0, 14.0, 60.0]);
+    }
+
+    const SQUARE: CropKeys = CropKeys { square: true, centred: false };
+    const CENTRED: CropKeys = CropKeys { square: false, centred: true };
+    const BOTH: CropKeys = CropKeys { square: true, centred: true };
+
+    /// As wide as it is high once its sides are rounded, the way a crop is applied.
+    fn is_square(r: [f32; 4]) -> bool {
+        r[2].round() - r[0].round() == r[3].round() - r[1].round()
+    }
+
+    fn is_inside(r: [f32; 4], within: [f32; 4]) -> bool {
+        r[0] >= within[0] && r[1] >= within[1] && r[2] <= within[2] && r[3] <= within[3] && r[0] <= r[2] && r[1] <= r[3]
+    }
+
+    #[test]
+    fn with_no_key_held_the_frame_is_pulled_as_before() {
+        let size = [0.0, 0.0, 400.0, 300.0];
+        let r = [10.0, 10.0, 110.0, 60.0];
+        for handle in 0..9 {
+            for d in [[-50.0, -50.0], [1000.0, 1000.0], [30.0, -7.5], [-500.0, 77.0]] {
+                assert_eq!(pull_crop(r, handle, d, size, 4.0, CropKeys::default(), 1.0), drag_crop(r, handle, d, size, 4.0));
+            }
+        }
+        // moved as a whole it is the same with any key
+        for keys in [SQUARE, CENTRED, BOTH] {
+            assert_eq!(pull_crop(r, 8, [30.0, 40.0], size, 4.0, keys, 1.0), [40.0, 50.0, 140.0, 100.0]);
+        }
+        // and drawn anew it lies between where the drag began and where it is, inside the sheet
+        assert_eq!(draw_crop([50.0, 60.0], [20.0, 100.0], size, CropKeys::default(), 1.0), [20.0, 60.0, 50.0, 100.0]);
+        assert_eq!(draw_crop([-50.0, 60.0], [900.0, 10.0], size, CropKeys::default(), 1.0), [0.0, 10.0, 400.0, 60.0]);
+    }
+
+    #[test]
+    fn with_shift_the_frame_is_a_square() {
+        let size = [0.0, 0.0, 400.0, 300.0];
+        let r = [100.0, 100.0, 200.0, 150.0];
+        // a corner: the opposite one stays, and the square is as large as fits between it
+        // and the hand, so the shorter of the two ways counts
+        assert_eq!(pull_crop(r, 3, [20.0, 10.0], size, 4.0, SQUARE, 1.0), [100.0, 100.0, 160.0, 160.0]);
+        assert_eq!(pull_crop(r, 3, [-70.0, 30.0], size, 4.0, SQUARE, 1.0), [100.0, 100.0, 130.0, 130.0]);
+        assert_eq!(pull_crop(r, 0, [-20.0, 0.0], size, 4.0, SQUARE, 1.0), [150.0, 100.0, 200.0, 150.0]);
+        assert_eq!(pull_crop(r, 1, [0.0, -30.0], size, 4.0, SQUARE, 1.0), [100.0, 70.0, 180.0, 150.0]);
+        assert_eq!(pull_crop(r, 2, [40.0, 10.0], size, 4.0, SQUARE, 1.0), [140.0, 100.0, 200.0, 160.0]);
+        // the whole sheet as the frame, its corner hardly touched: the largest square in it
+        assert_eq!(pull_crop(size, 3, [-10.0, -6.0], size, 4.0, SQUARE, 1.0), [0.0, 0.0, 294.0, 294.0]);
+        // pulled past the sheet it stops whole: at the lower end first here, and stays a square
+        assert_eq!(pull_crop(r, 3, [1000.0, 1000.0], size, 4.0, SQUARE, 1.0), [100.0, 100.0, 300.0, 300.0]);
+        assert_eq!(pull_crop(r, 0, [-1000.0, -1000.0], size, 4.0, SQUARE, 1.0), [50.0, 0.0, 200.0, 150.0]);
+        // pulled through the opposite corner it is as small as a frame may be
+        assert_eq!(pull_crop(r, 3, [-1000.0, -1000.0], size, 4.0, SQUARE, 1.0), [100.0, 100.0, 104.0, 104.0]);
+        // a side: the frame is as high as it is made wide, growing up and down alike
+        assert_eq!(pull_crop(r, 5, [20.0, 500.0], size, 4.0, SQUARE, 1.0), [100.0, 65.0, 220.0, 185.0]);
+        assert_eq!(pull_crop(r, 7, [-40.0, 0.0], size, 4.0, SQUARE, 1.0), [60.0, 55.0, 200.0, 195.0]);
+        assert_eq!(pull_crop(r, 6, [500.0, 30.0], size, 4.0, SQUARE, 1.0), [110.0, 100.0, 190.0, 180.0]);
+        assert_eq!(pull_crop(r, 4, [0.0, -50.0], size, 4.0, SQUARE, 1.0), [100.0, 50.0, 200.0, 150.0]);
+        // and stops where the sheet ends above or below its middle
+        assert_eq!(pull_crop([100.0, 20.0, 200.0, 60.0], 5, [200.0, 0.0], size, 4.0, SQUARE, 1.0), [100.0, 0.0, 180.0, 80.0]);
+    }
+
+    #[test]
+    fn with_alt_the_frame_keeps_its_middle() {
+        let size = [0.0, 0.0, 400.0, 300.0];
+        let r = [100.0, 100.0, 200.0, 150.0];
+        // what one side does, the opposite one does the other way
+        assert_eq!(pull_crop(r, 3, [20.0, 10.0], size, 4.0, CENTRED, 1.0), [80.0, 90.0, 220.0, 160.0]);
+        assert_eq!(pull_crop(r, 0, [10.0, -30.0], size, 4.0, CENTRED, 1.0), [110.0, 70.0, 190.0, 180.0]);
+        // a side changes the frame along its own direction alone
+        assert_eq!(pull_crop(r, 5, [30.0, 99.0], size, 4.0, CENTRED, 1.0), [70.0, 100.0, 230.0, 150.0]);
+        assert_eq!(pull_crop(r, 4, [99.0, 10.0], size, 4.0, CENTRED, 1.0), [100.0, 110.0, 200.0, 140.0]);
+        // one side at the end of the sheet stops the other too: the middle does not move
+        assert_eq!(pull_crop(r, 7, [-1000.0, 0.0], size, 4.0, CENTRED, 1.0), [0.0, 100.0, 300.0, 150.0]);
+        assert_eq!(pull_crop(r, 3, [1000.0, 1000.0], size, 4.0, CENTRED, 1.0), [0.0, 0.0, 300.0, 250.0]);
+        // and it gets no smaller than a frame may be
+        assert_eq!(pull_crop(r, 3, [-1000.0, -1000.0], size, 4.0, CENTRED, 1.0), [148.0, 123.0, 152.0, 127.0]);
+        // with Shift as well: a square about the middle
+        assert_eq!(pull_crop(r, 3, [10.0, 0.0], size, 4.0, BOTH, 1.0), [125.0, 100.0, 175.0, 150.0]);
+        assert_eq!(pull_crop(r, 3, [10.0, 40.0], size, 4.0, BOTH, 1.0), [90.0, 65.0, 210.0, 185.0]);
+        assert_eq!(pull_crop(r, 6, [0.0, 25.0], size, 4.0, BOTH, 1.0), [100.0, 75.0, 200.0, 175.0]);
+        assert_eq!(pull_crop(r, 3, [1000.0, 1000.0], size, 4.0, BOTH, 1.0), [25.0, 0.0, 275.0, 250.0]);
+    }
+
+    #[test]
+    fn a_frame_drawn_anew_follows_the_keys_too() {
+        let size = [0.0, 0.0, 400.0, 300.0];
+        // a square from where the drag began, whichever way it goes
+        assert_eq!(draw_crop([100.0, 100.0], [160.0, 130.0], size, SQUARE, 1.0), [100.0, 100.0, 130.0, 130.0]);
+        assert_eq!(draw_crop([100.0, 100.0], [70.0, 150.0], size, SQUARE, 1.0), [70.0, 100.0, 100.0, 130.0]);
+        assert_eq!(draw_crop([100.0, 100.0], [130.0, 20.0], size, SQUARE, 1.0), [100.0, 70.0, 130.0, 100.0]);
+        assert_eq!(draw_crop([100.0, 100.0], [60.0, 90.0], size, SQUARE, 1.0), [90.0, 90.0, 100.0, 100.0]);
+        // stopped by the sheet
+        assert_eq!(draw_crop([100.0, 100.0], [-500.0, -500.0], size, SQUARE, 1.0), [0.0, 0.0, 100.0, 100.0]);
+        // about where the drag began
+        assert_eq!(draw_crop([100.0, 100.0], [160.0, 130.0], size, CENTRED, 1.0), [40.0, 70.0, 160.0, 130.0]);
+        assert_eq!(draw_crop([100.0, 100.0], [70.0, 150.0], size, CENTRED, 1.0), [70.0, 50.0, 130.0, 150.0]);
+        assert_eq!(draw_crop([100.0, 100.0], [900.0, 110.0], size, CENTRED, 1.0), [0.0, 90.0, 200.0, 110.0]);
+        // and a square about it
+        assert_eq!(draw_crop([100.0, 100.0], [160.0, 130.0], size, BOTH, 1.0), [70.0, 70.0, 130.0, 130.0]);
+        assert_eq!(draw_crop([100.0, 100.0], [900.0, 900.0], size, BOTH, 1.0), [0.0, 0.0, 200.0, 200.0]);
+    }
+
+    #[test]
+    fn a_square_frame_is_square_in_whole_pixels_and_stays_inside() {
+        // frames and drags that fall between the pixels, on a sheet with room past its ends
+        let within = [-100.0, -60.0, 500.0, 400.0];
+        let frames = [[10.4, 20.6, 110.9, 81.3], [-99.5, -59.5, 12.25, 30.75], [399.5, 310.2, 499.6, 399.7], [0.0, 0.0, 400.0, 300.0]];
+        let drags = [[0.0, 0.0], [13.3, -7.7], [-41.5, 66.6], [250.25, 250.75], [-1000.0, 3.5], [0.5, 1000.0], [-0.5, -0.5]];
+        for r in frames {
+            for d in drags {
+                for keys in [SQUARE, BOTH] {
+                    for handle in 0..8 {
+                        let o = pull_crop(r, handle, d, within, 4.0, keys, 1.0);
+                        assert!(is_square(o) && is_inside(o, within), "{r:?} by {handle} {d:?} {keys:?}: {o:?}");
+                        assert!(o[2] - o[0] >= 4.0, "{r:?} by {handle} {d:?} {keys:?}: {o:?}");
+                    }
+                    let o = draw_crop([r[0], r[1]], [r[0] + d[0], r[1] + d[1]], within, keys, 1.0);
+                    assert!(is_square(o) && is_inside(o, within), "drawn from {r:?} by {d:?} {keys:?}: {o:?}");
+                }
+                for handle in 0..8 {
+                    let o = pull_crop(r, handle, d, within, 4.0, CENTRED, 1.0);
+                    assert!(is_inside(o, within), "{r:?} by {handle} {d:?}: {o:?}");
+                    // the middle is where it was
+                    let moved = ((o[0] + o[2]) - (r[0] + r[2])).abs().max(((o[1] + o[3]) - (r[1] + r[3])).abs());
+                    assert!(moved < 0.001, "{r:?} by {handle} {d:?}: {o:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_pulled_with_a_key_leaves_the_sheet_only_with_the_hand() {
+        // a sheet of 400 by 300 shown with room of 80 around it
+        let (world, sheet) = ([-80.0, -80.0, 480.0, 380.0], [0.0, 0.0, 400.0, 300.0]);
+        // the hand on the sheet: the frame has the sheet and no more
+        assert_eq!(crop_room(world, sheet, sheet, [390.0, 150.0]), sheet);
+        // the side of the whole sheet hardly touched for a square: it is the largest one on
+        // the sheet, not one that hangs over it above and below
+        let room = crop_room(world, sheet, sheet, [390.0, 150.0]);
+        assert_eq!(pull_crop(sheet, 5, [-10.0, 0.0], room, 4.0, SQUARE, 1.0), [0.0, 0.0, 300.0, 300.0]);
+        // about its middle the far side stops at the end of the sheet too
+        let r = [200.0, 100.0, 380.0, 200.0];
+        let room = crop_room(world, sheet, r, [20.0, 150.0]);
+        assert_eq!(pull_crop(r, 7, [-180.0, 0.0], room, 4.0, CENTRED, 1.0), [180.0, 100.0, 400.0, 200.0]);
+        // the hand past the sheet by 30: so far the frame may go past it, on every side
+        assert_eq!(crop_room(world, sheet, sheet, [430.0, 150.0]), [-30.0, -30.0, 430.0, 330.0]);
+        let room = crop_room(world, sheet, sheet, [430.0, 330.0]);
+        assert_eq!(pull_crop(sheet, 3, [30.0, 30.0], room, 4.0, SQUARE, 1.0), [0.0, 0.0, 330.0, 330.0]);
+        assert_eq!(pull_crop(sheet, 3, [30.0, 30.0], room, 4.0, CENTRED, 1.0), [-30.0, -30.0, 430.0, 330.0]);
+        // never past the room there is
+        assert_eq!(crop_room(world, sheet, sheet, [900.0, 150.0]), world);
+        // and a frame that lay past the sheet may stay there
+        assert_eq!(crop_room(world, sheet, [-50.0, 20.0, 300.0, 340.0], [200.0, 150.0]), [-50.0, 0.0, 400.0, 340.0]);
+    }
+
+    #[test]
+    fn a_square_on_a_stretched_picture_is_square_as_it_is_shown() {
+        // a picture shown twice as wide as its pixels are: a square on the screen takes half
+        // as many of them across as down, so it is half as wide as it is high in them
+        let within = [0.0, 0.0, 400.0, 300.0];
+        let o = pull_crop([100.0, 100.0, 200.0, 150.0], 3, [0.0, 50.0], within, 4.0, SQUARE, 0.5);
+        assert_eq!(o, [100.0, 100.0, 150.0, 200.0]);
+        // by its side: as high as its width asks for, twice as many pixels
+        let o = pull_crop([100.0, 100.0, 200.0, 150.0], 5, [-40.0, 0.0], within, 4.0, SQUARE, 0.5);
+        assert_eq!(o, [100.0, 65.0, 160.0, 185.0]);
+        let o = draw_crop([100.0, 100.0], [900.0, 900.0], within, SQUARE, 0.5);
+        assert_eq!(o, [100.0, 100.0, 200.0, 300.0]);
     }
 
     #[test]

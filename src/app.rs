@@ -1638,7 +1638,8 @@ pub fn open_with_system(p: &std::path::Path) -> bool {
 impl eframe::App for App {
     /// Works the pointer and the keys from the script given with a screenshot of the window
     /// (`SKRINCHIK_POINTER`), one step each frame: `move x,y`, `press x,y`, `release`, `type text`,
-    /// `away`, `key Name` (with `ctrl+` or `shift+` before the name), `copy`, `paste` and `wait`.
+    /// `away`, `key Name` (with `ctrl+` or `shift+` before the name), `copy`, `paste`, `wait`, and
+    /// `hold shift+alt` for keys kept down from then on (`hold` alone lets them go).
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         let Some(shot) = &mut self.shot else { return };
         if shot.frames < 12 {
@@ -1666,6 +1667,15 @@ impl eframe::App for App {
             "copy" => raw.events.push(egui::Event::Copy),
             "paste" => raw.events.push(egui::Event::Paste(String::new())),
             "type" => raw.events.push(egui::Event::Text(rest.to_string())),
+            "hold" => {
+                let held = rest.split('+').fold(egui::Modifiers::NONE, |held, name| match name.trim() {
+                    "shift" => held | egui::Modifiers::SHIFT,
+                    "alt" => held | egui::Modifiers::ALT,
+                    _ => held,
+                });
+                // they stay down until the next such step: no key of the board says otherwise
+                raw.events.push(egui::Event::ModifiersChanged(held));
+            }
             "key" => {
                 let mut modifiers = egui::Modifiers::NONE;
                 let mut name = rest.trim();
@@ -3044,6 +3054,7 @@ impl App {
         // where the button went down: by the time a drag is noticed the pointer has moved on
         let pressed = ctx.input(|i| i.pointer.press_origin());
         let ptr = resp.interact_pointer_pos();
+        let keys = crop_keys(&ctx);
         let Some(cm) = self.crop_mode.as_mut() else { return };
         let world = cm.world;
         let within = [world[0] as f32, world[1] as f32, (world[0] + world[2]) as f32, (world[1] + world[3]) as f32];
@@ -3059,12 +3070,12 @@ impl App {
         if resp.dragged() {
             if let (Some(p), Some((which, start, orig))) = (ptr, cm.drag) {
                 let now = to_b(p);
+                // with a key held the frame keeps to the sheet unless the hand leaves it
+                let room = |frame: [f32; 4]| if keys == CropKeys::default() { within } else { crop_room(within, [0.0, 0.0, bw as f32, bh as f32], frame, now) };
                 cm.rect = if which == 9 {
-                    let c = |q: P| [q[0].clamp(within[0], within[2]), q[1].clamp(within[1], within[3])];
-                    let (s, e) = (c(start), c(now));
-                    [s[0].min(e[0]), s[1].min(e[1]), s[0].max(e[0]), s[1].max(e[1])]
+                    draw_crop(start, now, room([start[0], start[1], start[0], start[1]]), keys, 1.0)
                 } else {
-                    drag_crop(orig, which, [now[0] - start[0], now[1] - start[1]], within, min)
+                    pull_crop(orig, which, [now[0] - start[0], now[1] - start[1]], room(orig), min, keys, 1.0)
                 };
             }
         }
@@ -3334,6 +3345,7 @@ impl App {
         let min = (8.0 / (kx.min(ky) * scale).max(0.0001)).max(1.0).min(pw.min(ph));
         let ptr = resp.interact_pointer_pos();
         let pressed = ctx.input(|i| i.pointer.press_origin());
+        let keys = crop_keys(&ctx);
         let Some(oc) = self.obj_crop.as_mut() else { return };
         if oc.tex.is_none() {
             let max_side = ctx.input(|i| i.max_texture_side).max(256) as u32;
@@ -3353,13 +3365,9 @@ impl App {
         if resp.dragged() {
             if let (Some(p), Some((which, start, orig))) = (ptr, oc.drag) {
                 let now = to_pic(p);
-                oc.rect = if which == 9 {
-                    let c = |q: P| [q[0].clamp(0.0, pw), q[1].clamp(0.0, ph)];
-                    let (s, e) = (c(start), c(now));
-                    [s[0].min(e[0]), s[1].min(e[1]), s[0].max(e[0]), s[1].max(e[1])]
-                } else {
-                    drag_crop(orig, which, [now[0] - start[0], now[1] - start[1]], [0.0, 0.0, pw, ph], min)
-                };
+                // a picture shown stretched: a square on the screen is not one in its pixels
+                let (within, shape) = ([0.0, 0.0, pw, ph], ky / kx);
+                oc.rect = if which == 9 { draw_crop(start, now, within, keys, shape) } else { pull_crop(orig, which, [now[0] - start[0], now[1] - start[1]], within, min, keys, shape) };
             }
         }
         if resp.drag_stopped() {
@@ -3987,6 +3995,7 @@ impl App {
                     ("Insert a picture / cut a band out", "I / X"),
                     ("Crop a picture on the sheet", "double-click"),
                     ("Crop / reset crop", "Ctrl+R / Ctrl+Shift+R"),
+                    ("Crop frame: a square / about its middle", "hold Shift / Alt"),
                     ("Zoom in / out / reset", "Ctrl++ / Ctrl+− / Ctrl+0"),
                     ("Tools", "0–9 or S P T L A R O H C N"),
                     ("Straight lines, squares", "hold Shift"),
@@ -4552,6 +4561,13 @@ const CENSOR_SIZE: f32 = 6.0;
 /// pixels; `px` is how many of them a point of the window covers.
 /// The tool whose options a shape has under the tools when it is selected, if it has them
 /// there: one line here gives another kind of shape its options.
+/// The keys that shape the crop frame while it is pulled: Shift for a square, Alt for a frame
+/// that keeps its middle. Read anew each frame, so that they can be pressed and let go with
+/// the button held.
+fn crop_keys(ctx: &egui::Context) -> CropKeys {
+    ctx.input(|i| CropKeys { square: i.modifiers.shift, centred: i.modifiers.alt })
+}
+
 fn options_tool(s: &Shape) -> Option<Tool> {
     match s {
         Shape::Text { .. } => Some(Tool::Text),

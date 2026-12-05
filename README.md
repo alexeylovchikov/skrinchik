@@ -75,7 +75,10 @@ The name is the Russian diminutive of "screenshot".
   moves only once it is selected, so that a stray drag does not shift it.
 - **Crop** — the frame is moved by its corners, by any of its sides or as a whole, and can
   be pulled past the picture, which makes the sheet larger. What is added is white, clear
-  (see-through) or any colour: the choice is next to the Confirm button.
+  (see-through) or any colour: the choice is next to the Confirm button. With Shift held the
+  frame is a square, with Alt it grows and shrinks about its middle, both ways at once, and
+  with both it is a square about its middle; the keys can be pressed and let go while the
+  frame is pulled, and work the same for a picture laid on the sheet.
 - **Cut Out** — the scissors button under the tools (or the `X` key): drag a band across the
   picture, or down it, and it is taken out and the rest joined. Six buttons choose how the
   two edges look: joined with no trace, straight with a gap, torn, cut in teeth, wavy or
@@ -230,6 +233,7 @@ first time you extract text with no model on the computer, that window opens by 
 | Copy picture | Ctrl+C |
 | Undo / redo | Ctrl+Z / Ctrl+Shift+Z |
 | Crop / reset crop | Ctrl+R / Ctrl+Shift+R |
+| Crop frame: a square / about its middle | hold Shift / Alt |
 | Zoom in / out / reset | Ctrl++ / Ctrl+− / Ctrl+0 |
 | Quit | Ctrl+Q |
 
