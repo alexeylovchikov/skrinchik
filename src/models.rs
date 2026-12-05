@@ -2,6 +2,7 @@
 //! downloading one, and remembering which languages the user wants to read.
 
 pub use crate::catalog::{CATALOG, Model, SOURCE_COMMIT};
+use crate::i18n::{tr, trf};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -23,22 +24,33 @@ pub fn model_url(m: &Model) -> String {
     format!("https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/{SOURCE_COMMIT}/{}.{MODEL_EXT}", m.code)
 }
 
-/// The models whose English name, own name or code contains every word of `query`.
+/// The models whose name (English or in the interface language), own name or code contains
+/// every word of `query`, sorted by the name they are shown under.
 pub fn search(query: &str) -> Vec<&'static Model> {
+    search_in(crate::i18n::lang(), query)
+}
+
+pub fn search_in(lang: crate::i18n::Lang, query: &str) -> Vec<&'static Model> {
+    use crate::i18n::tr_in;
     let words: Vec<String> = query.split_whitespace().map(|w| w.to_lowercase()).collect();
-    CATALOG
+    let mut found: Vec<&'static Model> = CATALOG
         .iter()
         .filter(|m| {
-            let hay = format!("{} {} {}", m.name, m.native, m.code).to_lowercase();
+            let hay = format!("{} {} {} {}", m.name, tr_in(lang, m.name), m.native, m.code).to_lowercase();
             words.iter().all(|w| hay.contains(w.as_str()))
         })
-        .collect()
+        .collect();
+    // the catalogue is sorted by English name
+    if lang != crate::i18n::Lang::En {
+        found.sort_by_key(|m| crate::i18n::sort_key(tr_in(lang, m.name)));
+    }
+    found
 }
 
 /// "4.1 MB", "431 KB".
 pub fn human_size(bytes: u64) -> String {
     const MB: f64 = 1_000_000.0;
-    if bytes as f64 >= MB { format!("{:.1} MB", bytes as f64 / MB) } else { format!("{:.0} KB", (bytes as f64 / 1000.0).max(1.0)) }
+    if bytes as f64 >= MB { format!("{:.1} {}", bytes as f64 / MB, tr("MB")) } else { format!("{:.0} {}", (bytes as f64 / 1000.0).max(1.0), tr("KB")) }
 }
 
 // ------------------------------------------------------------ places on disk
@@ -261,11 +273,11 @@ impl DownloadError {
     /// A sentence for the user.
     pub fn message(&self) -> String {
         match self {
-            DownloadError::Network(_) => "Couldn't reach the download server. Check the internet connection and try again.".into(),
-            DownloadError::Status(code) => format!("The download server answered with error {code}. Try again later."),
-            DownloadError::Damaged => "The file arrived damaged and was thrown away. Try again.".into(),
-            DownloadError::Disk(e) => format!("Couldn't save the file: {e}"),
-            DownloadError::Cancelled => "Download cancelled.".into(),
+            DownloadError::Network(_) => tr("Couldn't reach the download server. Check the internet connection and try again.").into(),
+            DownloadError::Status(code) => trf("The download server answered with error {}. Try again later.", &[&code]),
+            DownloadError::Damaged => tr("The file arrived damaged and was thrown away. Try again.").into(),
+            DownloadError::Disk(e) => trf("Couldn't save the file: {}", &[&e]),
+            DownloadError::Cancelled => tr("Download cancelled.").into(),
         }
     }
 }
@@ -478,6 +490,26 @@ mod tests {
         assert_eq!(codes("ENGLISH"), ["eng", "enm"]);
         assert_eq!(codes("vertical chinese"), ["chi_sim_vert", "chi_tra_vert"]);
         assert!(codes("no such language").is_empty());
+    }
+
+    #[test]
+    fn search_knows_the_names_in_the_interface_language() {
+        use crate::i18n::{Lang, tr_in};
+        let codes = |lang, q: &str| search_in(lang, q).iter().map(|m| m.code).collect::<Vec<_>>();
+        assert_eq!(codes(Lang::Ru, "немецкий"), ["deu", "deu_latf"]);
+        assert_eq!(codes(Lang::Ru, "german"), ["deu", "deu_latf"], "the English name still finds it");
+        assert_eq!(codes(Lang::Kk, "неміс"), ["deu", "deu_latf"]);
+        assert_eq!(codes(Lang::Kk, "ағылшын"), ["eng", "enm"]);
+        assert!(codes(Lang::En, "немецкий").is_empty());
+        for lang in [Lang::Ru, Lang::Kk] {
+            let all = search_in(lang, "");
+            assert_eq!(all.len(), CATALOG.len());
+            let key = |m: &Model| crate::i18n::sort_key(tr_in(lang, m.name));
+            assert!(all.windows(2).all(|w| key(w[0]) <= key(w[1])), "the list is not sorted by the name shown");
+            for m in &all {
+                assert_ne!(tr_in(lang, m.name), m.name, "{} has no name in this language", m.name);
+            }
+        }
     }
 
     #[test]

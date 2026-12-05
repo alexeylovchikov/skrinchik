@@ -47,7 +47,7 @@ impl Prefs {
 
 /// The name of the "start with the system" setting as the user's system calls it.
 pub fn autostart_label() -> &'static str {
-    if cfg!(windows) { "Start with Windows" } else { "Start at Login" }
+    if cfg!(windows) { crate::i18n::tr("Start with Windows") } else { crate::i18n::tr("Start at Login") }
 }
 
 pub use imp::{apply, on_window_start, run, supported};
@@ -301,11 +301,13 @@ mod imp {
     }
 
     fn tray_menu(hwnd: HWND) {
+        // the language may have been changed in Preferences since this process started
+        crate::i18n::init();
         unsafe {
             let menu = CreatePopupMenu();
-            let shot = wide("Take a Screenshot");
-            let open = wide("Open Skrinchik");
-            let quit_s = wide("Quit");
+            let shot = wide(crate::i18n::tr("Take a Screenshot"));
+            let open = wide(crate::i18n::tr("Open Skrinchik"));
+            let quit_s = wide(crate::i18n::tr("Quit"));
             AppendMenuW(menu, MF_STRING, MENU_SHOT, shot.as_ptr());
             AppendMenuW(menu, MF_STRING, MENU_OPEN, open.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());

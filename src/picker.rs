@@ -334,7 +334,7 @@ impl Picker {
         painter.rect_filled(panel.expand(1.0), CornerRadius::same(19), Color32::from_black_alpha(90));
         painter.rect_filled(panel, CornerRadius::same(18), PANEL);
 
-        let modes = [(Mode::Selection, ic::SELECTION, "Selection"), (Mode::Screen, ic::MONITOR, "Screen"), (Mode::Window, ic::APP_WINDOW, "Window")];
+        let modes = [(Mode::Selection, ic::SELECTION, crate::i18n::tr("Selection")), (Mode::Screen, ic::MONITOR, crate::i18n::tr("Screen")), (Mode::Window, ic::APP_WINDOW, crate::i18n::tr("Window"))];
         for (i, (mode, glyph, label)) in modes.into_iter().enumerate() {
             let r = Rect::from_min_size(panel.min + vec2(pad + i as f32 * (mode_w + gap), pad), vec2(mode_w, mode_h));
             let resp = ui.interact(r, Id::new(("picker-mode", i)), Sense::click());
@@ -378,7 +378,7 @@ impl Picker {
         // the mouse pointer on or off, at the right of the capture button
         if self.pointer.is_some() {
             let c = pos2(panel.right() - pad - 46.0, shutter_c.y);
-            let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(40.0)), Id::new("picker-pointer"), Sense::click()).on_hover_text("Show Pointer (P)");
+            let resp = ui.interact(Rect::from_center_size(c, Vec2::splat(40.0)), Id::new("picker-pointer"), Sense::click()).on_hover_text(crate::i18n::tr("Show Pointer (P)"));
             let fill = match (self.show_pointer, resp.hovered()) {
                 (true, _) => Color32::from_gray(0xe8),
                 (false, true) => MODE_ON,

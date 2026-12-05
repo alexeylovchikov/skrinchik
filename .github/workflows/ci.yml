@@ -167,8 +167,14 @@ jobs:
       - name: Take the pictures
         run: |
           mkdir -p shots
-          for state in welcome solid gradient image snippet shortcuts changelog update update-msi update-install update-none update-error crop crop-wider crop-wider-done cut cut-gap cut-torn cut-zigzag cut-wave cut-frayed cut-columns cut-cross cut-end rotate context menu shapes text-box text-turned shapes-turned insert insert-crop insert-cropped models; do
-            SKRINCHIK_STATE=$state timeout 120 xvfb-run -a ./target/debug/skrinchik --screenshot "shots/$state.png" || echo "no picture for $state"
+          for state in welcome solid gradient image snippet shortcuts changelog update update-msi update-install update-none update-error crop crop-wider crop-wider-done cut cut-gap cut-torn cut-zigzag cut-wave cut-frayed cut-columns cut-cross cut-end rotate context menu shapes text-box text-turned shapes-turned insert insert-crop insert-cropped models prefs prefs-help; do
+            SKRINCHIK_LANG=en SKRINCHIK_STATE=$state timeout 120 xvfb-run -a ./target/debug/skrinchik --screenshot "shots/$state.png" || echo "no picture for $state"
+          done
+          # the windows with the most text, in the other languages of the interface
+          for lang in ru kk; do
+            for state in welcome solid menu context shortcuts prefs prefs-help models snippet update-msi update-error crop; do
+              SKRINCHIK_LANG=$lang SKRINCHIK_STATE=$state timeout 120 xvfb-run -a ./target/debug/skrinchik --screenshot "shots/$lang-$state.png" || echo "no picture for $state in $lang"
+            done
           done
           ls -l shots
       - uses: actions/upload-artifact@v4

@@ -2,6 +2,7 @@
 //! about a newer version and the window with what is new in it — and, where the program was
 //! installed from the MSI, the button that downloads the new one, checks it and installs it.
 
+use crate::i18n::{tr, trf};
 use crate::models::{human_size, read_setting, write_setting};
 use crate::preferences::{frame, header, shade};
 use crate::update::{self, Pack, Release, Step};
@@ -65,8 +66,8 @@ impl State {
     /// The line of the app menu.
     pub fn menu_label(&self) -> String {
         match self.found() {
-            Some(r) => format!("Update to {}…", r.version),
-            None => "Check for Updates…".to_string(),
+            Some(r) => trf("Update to {}…", &[&r.version]),
+            None => tr("Check for Updates…").to_string(),
         }
     }
 
@@ -104,7 +105,7 @@ impl State {
         if !self.msi_told {
             self.msi_told = true;
             if let Some((code, log)) = update::take_failed_msi() {
-                return Some(format!("The update was not installed: Windows Installer ended with code {code}. Its log: {}", log.display()));
+                return Some(trf("The update was not installed: Windows Installer ended with code {}. Its log: {}", &[&code, &log.display()]));
             }
         }
         if !self.looked && auto {
@@ -122,7 +123,7 @@ impl State {
         match answer {
             Ok(r) => {
                 let news = update::newer(&r.version, VERSION) && read_setting(SKIP).as_deref() != Some(r.version.as_str());
-                let notice = (news && !manual && !self.open).then(|| format!("Skrinchik {} is available: see Update in the menu", r.version));
+                let notice = (news && !manual && !self.open).then(|| trf("Skrinchik {} is available: see Update in the menu", &[&r.version]));
                 self.latest = Some(r);
                 notice
             }
@@ -151,7 +152,7 @@ impl State {
         self.shown_as = Some(Pack::Unknown);
         match what {
             "none" => self.latest = Some(Release { version: VERSION.into(), ..release }),
-            "error" => self.error = Some("the server answered 500".into()),
+            "error" => self.error = Some(trf("the server answered {}", &[&500])),
             "install" => {
                 let (_, rx) = std::sync::mpsc::channel();
                 (self.latest, self.shown_as, self.install) = (Some(release), Some(Pack::Msi), Some((rx, Step::Downloading(4_200_000))));
@@ -208,7 +209,7 @@ impl State {
                 ui.set_width(w);
                 ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                 ui.spacing_mut().button_padding = vec2(16.0, 7.0);
-                close |= header(ui, "Check for Updates");
+                close |= header(ui, tr("Check for Updates"));
                 let say = |ui: &mut Ui, text: &str, size: f32, color: Color32| {
                     ui.add(egui::Label::new(RichText::new(text).font(regular(size)).color(color)).wrap());
                 };
@@ -219,37 +220,37 @@ impl State {
                 if checking {
                     ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new().size(18.0).color(TEXT));
-                        say(ui, "Looking for a newer version on GitHub…", 14.0, TEXT);
+                        say(ui, tr("Looking for a newer version on GitHub…"), 14.0, TEXT);
                     });
                 } else if let Some(e) = &self.error {
-                    say(ui, &format!("Could not check: {e}"), 14.0, RED);
+                    say(ui, &trf("Could not check: {}", &[&e]), 14.0, RED);
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        again = button(ui, "Check Again", true, true);
-                        if button(ui, "The Releases on GitHub", false, true) {
+                        again = button(ui, tr("Check Again"), true, true);
+                        if button(ui, tr("The Releases on GitHub"), false, true) {
                             open_url = Some(format!("https://github.com/{}/releases", update::REPO));
                         }
                     });
                 } else if let Some(r) = &found {
-                    ui.label(RichText::new(format!("Skrinchik {} is available", r.version)).font(bold(17.0)).color(TEXT));
-                    say(ui, &format!("You have {VERSION}."), 13.5, DIM);
+                    ui.label(RichText::new(trf("Skrinchik {} is available", &[&r.version])).font(bold(17.0)).color(TEXT));
+                    say(ui, &trf("You have {}.", &[&VERSION]), 13.5, DIM);
                     ui.add_space(2.0);
                     let how = match &asset {
-                        Some(_) if installable => "Install downloads the installer and checks it against the release's checksums. Windows asks to allow it; then Skrinchik closes, the update is installed without questions and Skrinchik starts again. Save or copy your picture first: what is open is not kept.",
-                        Some(_) => "The file is downloaded by your browser. Close Skrinchik, then install it the way you installed this version.",
-                        None => "The release page lists the files for every system.",
+                        Some(_) if installable => tr("Install downloads the installer and checks it against the release's checksums. Windows asks to allow it; then Skrinchik closes, the update is installed without questions and Skrinchik starts again. Save or copy your picture first: what is open is not kept."),
+                        Some(_) => tr("The file is downloaded by your browser. Close Skrinchik, then install it the way you installed this version."),
+                        None => tr("The release page lists the files for every system."),
                     };
                     say(ui, how, 12.5, DIM);
                     // how far the installation got
                     if let Some(s) = &step {
                         ui.add_space(6.0);
                         let (text, color) = match s {
-                            Step::Downloading(n) if *n > 0 => (format!("Downloading the installer… {}", human_size(*n)), TEXT),
-                            Step::Downloading(_) => ("Downloading the installer…".to_string(), TEXT),
-                            Step::Checking => ("Checking the installer…".to_string(), TEXT),
-                            Step::Installing => ("Installing — allow it in the window of Windows…".to_string(), TEXT),
-                            Step::HandedOver => ("Skrinchik closes now; the update is installed and Skrinchik starts again.".to_string(), TEXT),
-                            Step::Failed(e) => (format!("Could not install: {e}"), RED),
+                            Step::Downloading(n) if *n > 0 => (trf("Downloading the installer… {}", &[&human_size(*n)]), TEXT),
+                            Step::Downloading(_) => (tr("Downloading the installer…").to_string(), TEXT),
+                            Step::Checking => (tr("Checking the installer…").to_string(), TEXT),
+                            Step::Installing => (tr("Installing — allow it in the window of Windows…").to_string(), TEXT),
+                            Step::HandedOver => (tr("Skrinchik closes now; the update is installed and Skrinchik starts again.").to_string(), TEXT),
+                            Step::Failed(e) => (trf("Could not install: {}", &[&e]), RED),
                         };
                         ui.horizontal_wrapped(|ui| {
                             if busy {
@@ -267,37 +268,37 @@ impl State {
                     ui.horizontal_wrapped(|ui| {
                         match &asset {
                             Some((_, url)) if installable => {
-                                install = button(ui, &format!("Install {}", r.version), true, !busy);
-                                if button(ui, "Download in the Browser", false, true) {
+                                install = button(ui, &trf("Install {}", &[&r.version]), true, !busy);
+                                if button(ui, tr("Download in the Browser"), false, true) {
                                     open_url = Some(url.clone());
                                 }
                             }
                             Some((_, url)) => {
-                                if button(ui, "Download", true, true) {
+                                if button(ui, tr("Download"), true, true) {
                                     open_url = Some(url.clone());
                                 }
-                                if button(ui, "Release Page", false, true) {
+                                if button(ui, tr("Release Page"), false, true) {
                                     open_url = Some(r.url.clone());
                                 }
                             }
                             None => {
-                                if button(ui, "Open the Release Page", true, true) {
+                                if button(ui, tr("Open the Release Page"), true, true) {
                                     open_url = Some(r.url.clone());
                                 }
                             }
                         }
-                        skip = button(ui, "Skip This Version", false, !busy);
+                        skip = button(ui, tr("Skip This Version"), false, !busy);
                     });
                 } else {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(egui_phosphor::regular::CHECK_CIRCLE).font(icon_font(18.0)).color(GREEN));
-                        say(ui, &format!("Skrinchik {VERSION} is the latest version."), 15.0, GREEN);
+                        say(ui, &trf("Skrinchik {} is the latest version.", &[&VERSION]), 15.0, GREEN);
                     });
                     if let Some(v) = latest.as_ref().filter(|v| *v != VERSION) {
-                        say(ui, &format!("The latest release is {v}: this build is newer."), 13.5, DIM);
+                        say(ui, &trf("The latest release is {}: this build is newer.", &[&v]), 13.5, DIM);
                     }
                     ui.add_space(8.0);
-                    again = button(ui, "Check Again", false, true);
+                    again = button(ui, tr("Check Again"), false, true);
                 }
             });
         });
@@ -318,7 +319,7 @@ impl State {
                 if self.shown_as.is_none() {
                     let _ = write_setting(SKIP, &r.version);
                 }
-                event = Some(Event::Toast(format!("Skrinchik {} will not be offered at start", r.version)));
+                event = Some(Event::Toast(trf("Skrinchik {} will not be offered at start", &[&r.version])));
             }
             close = true;
         }

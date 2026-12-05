@@ -6,6 +6,8 @@ mod capture;
 mod catalog;
 mod changelog;
 mod cover;
+mod i18n;
+mod i18n_text;
 mod json;
 mod models;
 mod ocr;
@@ -49,6 +51,7 @@ fn setup_fonts(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result<()> {
+    i18n::init();
     let args: Vec<String> = std::env::args().collect();
     let mut screenshot: Option<std::path::PathBuf> = None;
     let mut open_path: Option<std::path::PathBuf> = None;

@@ -252,6 +252,18 @@ release's `SHA256SUMS.txt` and installs it: Windows asks to allow it, Skrinchik 
 starts again updated. Save or copy the open picture first. Everywhere else the window leads
 to the release page.
 
+## Interface language
+
+The interface is in English, Russian and Kazakh. At its first start the program takes the
+language of the system when that is one of the three, and English otherwise; **Language** in
+Preferences changes it at once, with no restart. `SKRINCHIK_LANG=ru` (or `en`, `kk`) sets the
+language for one run. The changelog is written in English only.
+
+The translations are in `src/i18n_text.rs`, a line for each text: the English one as it is
+written in the code, then the Russian and the Kazakh one. The tests fail when a text shown
+with `tr("…")` has no line there, when a line is left over, or when a translation has a
+letter the program's fonts cannot draw.
+
 ## Origin
 
 Skrinchik is inspired by [Gradia](https://github.com/AlexanderVanhee/Gradia) by Alexander

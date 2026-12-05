@@ -1,3 +1,4 @@
+use crate::i18n::{tr, trf};
 use crate::render::*;
 use crate::widgets::*;
 use crate::{APP_NAME, background, capture, cover, models, ocr, picker, preferences, sample, snippet};
@@ -431,7 +432,7 @@ impl App {
         }
         if let Some(path) = screenshot {
             if app.base.is_none() {
-                app.set_image(sample::sample_image(), "Sample".into(), "Built-in".into(), None);
+                app.set_image(sample::sample_image(), tr("Sample").into(), tr("Built-in").into(), None);
             }
             // "press 400,300; move 420,330; release; key Enter": the pointer and the keys worked
             // without a hand, for checking what a still picture of the window cannot show
@@ -466,6 +467,11 @@ impl App {
                 "update-none" => self.update.show_as("none"),
                 "update-error" => self.update.show_as("error"),
                 "models" => self.open_models(None),
+                "prefs" => self.prefs_win.open = true,
+                "prefs-help" => {
+                    self.prefs_win.open = true;
+                    self.prefs_win.show_help();
+                }
                 "crop" => self.toggle_crop(),
                 // the frame pulled past the picture on the left and below, on a clear sheet
                 "crop-wider" => {
@@ -646,12 +652,12 @@ impl App {
     fn open_path(&mut self, p: &std::path::Path) {
         match image::open(p) {
             Ok(img) => {
-                let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Image".into());
+                let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| tr("Image").into());
                 let dir = p.parent().map(|d| d.to_path_buf());
                 let loc = dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
                 self.set_image(img.to_rgba8(), name, loc, dir);
             }
-            Err(e) => self.show_toast(format!("Couldn't open the image: {e}")),
+            Err(e) => self.show_toast(trf("Couldn't open the image: {}", &[&e])),
         }
     }
 
@@ -815,9 +821,9 @@ impl App {
             self.clipboard = arboard::Clipboard::new().ok();
         }
         match self.clipboard.as_mut().map(|c| c.set_image(data)) {
-            Some(Ok(())) => self.show_toast("Image Copied"),
-            Some(Err(e)) => self.show_toast(format!("Copy failed: {e}")),
-            None => self.show_toast("Clipboard isn't available"),
+            Some(Ok(())) => self.show_toast(tr("Image Copied")),
+            Some(Err(e)) => self.show_toast(trf("Copy failed: {}", &[&e])),
+            None => self.show_toast(tr("Clipboard isn't available")),
         }
     }
 
@@ -843,7 +849,7 @@ impl App {
                 if as_object {
                     self.insert_picture(rgba);
                 } else {
-                    self.set_image(rgba, "Pasted Image".into(), "Clipboard".into(), None);
+                    self.set_image(rgba, tr("Pasted Image").into(), tr("Clipboard").into(), None);
                 }
                 return true;
             }
@@ -857,13 +863,13 @@ impl App {
                 } else {
                     match image::open(&p) {
                         Ok(i) => self.insert_picture(i.to_rgba8()),
-                        Err(e) => self.show_toast(format!("Couldn't open the image: {e}")),
+                        Err(e) => self.show_toast(trf("Couldn't open the image: {}", &[&e])),
                     }
                 }
                 return true;
             }
         }
-        self.show_toast("No image in the clipboard");
+        self.show_toast(tr("No image in the clipboard"));
         false
     }
 
@@ -871,8 +877,8 @@ impl App {
         let Some(img) = self.render_full() else { return };
         // the chosen format first: the save dialog offers the first filter
         let format = self.prefs.format;
-        let mut dlg = rfd::FileDialog::new().set_file_name(format!("{} (Edit).{}", if self.file_name.is_empty() { "Image" } else { &self.file_name }, format.ext()));
-        let filters = [(preferences::Format::Png, "PNG image", &["png"][..]), (preferences::Format::Jpeg, "JPEG image", &["jpg", "jpeg"][..]), (preferences::Format::Webp, "WebP image", &["webp"][..])];
+        let mut dlg = rfd::FileDialog::new().set_file_name(trf("{} (Edit).{}", &[&if self.file_name.is_empty() { "Image" } else { &self.file_name }, &format.ext()]));
+        let filters = [(preferences::Format::Png, tr("PNG image"), &["png"][..]), (preferences::Format::Jpeg, tr("JPEG image"), &["jpg", "jpeg"][..]), (preferences::Format::Webp, tr("WebP image"), &["webp"][..])];
         for (f, name, exts) in filters.iter().filter(|f| f.0 == format).chain(filters.iter().filter(|f| f.0 != format)) {
             let _ = f;
             dlg = dlg.add_filter(*name, exts);
@@ -904,8 +910,8 @@ impl App {
             }
         };
         match res {
-            Ok(()) => self.show_toast("Image Saved"),
-            Err(e) => self.show_toast(format!("Save failed: {e}")),
+            Ok(()) => self.show_toast(tr("Image Saved")),
+            Err(e) => self.show_toast(trf("Save failed: {}", &[&e])),
         }
     }
 
@@ -913,13 +919,13 @@ impl App {
         let Some(img) = self.render_full() else { return };
         let p = std::env::temp_dir().join(format!("{}-share-{}.png", APP_NAME.to_lowercase(), std::process::id()));
         if let Err(e) = img.save(&p) {
-            self.show_toast(format!("Couldn't prepare the image: {e}"));
+            self.show_toast(trf("Couldn't prepare the image: {}", &[&e]));
             return;
         }
         if open_with_system(&p) {
-            self.show_toast("Opened in your default app");
+            self.show_toast(tr("Opened in your default app"));
         } else {
-            self.show_toast(format!("Saved to {}", p.display()));
+            self.show_toast(trf("Saved to {}", &[&p.display()]));
         }
     }
 
@@ -936,7 +942,7 @@ impl App {
 
     fn save_langs(&mut self) {
         if let Err(e) = models::save_languages(&self.ocr_langs) {
-            self.show_toast(format!("Couldn't remember the languages: {e}"));
+            self.show_toast(trf("Couldn't remember the languages: {}", &[&e]));
         }
     }
 
@@ -952,16 +958,16 @@ impl App {
         }
         self.refresh_installed();
         let Some(dir) = self.tessdata.clone() else {
-            self.dialog = Some(Dialog::Ocr { view: OcrView::Failed("This system gives the app no folder of its own to keep language models in, so text can't be extracted.".into()), langs: String::new() });
+            self.dialog = Some(Dialog::Ocr { view: OcrView::Failed(tr("This system gives the app no folder of its own to keep language models in, so text can't be extracted.").into()), langs: String::new() });
             return;
         };
         if self.installed.is_empty() {
-            self.open_models(Some("Text extraction reads a picture with a language model, and none is on this computer yet. Download the languages you need below.".into()));
+            self.open_models(Some(tr("Text extraction reads a picture with a language model, and none is on this computer yet. Download the languages you need below.").into()));
             return;
         }
         let langs = self.active_langs();
         if langs.is_empty() {
-            self.open_models(Some("No language is ticked. Tick the languages the text is written in.".into()));
+            self.open_models(Some(tr("No language is ticked. Tick the languages the text is written in.").into()));
             return;
         }
         // the pictures alone, as they lie on the sheet: what is drawn over them would only
@@ -970,7 +976,7 @@ impl App {
         let (frame, sheet) = (self.frame(), self.sheet);
         let (tx, rx) = mpsc::channel();
         self.ocr_rx = Some(rx);
-        let names = langs.iter().filter_map(|c| models::find(c)).map(|m| m.name).collect::<Vec<_>>().join(", ");
+        let names = langs.iter().filter_map(|c| models::find(c)).map(|m| tr(m.name)).collect::<Vec<_>>().join(", ");
         self.dialog = Some(Dialog::Ocr { view: OcrView::Running, langs: names });
         let ctx2 = ctx.clone();
         std::thread::spawn(move || {
@@ -997,16 +1003,16 @@ impl App {
 
     fn delete_model(&mut self, code: &'static str) {
         let Some(dir) = self.tessdata.clone() else { return };
-        let name = models::find(code).map_or(code, |m| m.name);
+        let name = models::find(code).map_or(code, |m| tr(m.name));
         match models::remove_model(&dir, code) {
             Ok(()) => {
                 if self.ocr_langs.contains(&code) {
                     self.ocr_langs.retain(|c| *c != code);
                     self.save_langs();
                 }
-                self.show_toast(format!("{name} model deleted"));
+                self.show_toast(trf("{} model deleted", &[&name]));
             }
-            Err(e) => self.models_win.notice = Some(format!("Couldn't delete the {name} model: {e}")),
+            Err(e) => self.models_win.notice = Some(trf("Couldn't delete the {} model: {}", &[&name, &e])),
         }
         self.refresh_installed();
     }
@@ -1026,7 +1032,7 @@ impl App {
             }
         });
         for (code, result) in finished {
-            let name = models::find(code).map_or(code, |m| m.name);
+            let name = models::find(code).map_or(code, |m| tr(m.name));
             match result {
                 Ok(()) => {
                     // A language that was just downloaded is one the user wants to read.
@@ -1035,7 +1041,7 @@ impl App {
                         self.save_langs();
                     }
                     self.refresh_installed();
-                    self.show_toast(format!("{name} model installed"));
+                    self.show_toast(trf("{} model installed", &[&name]));
                 }
                 Err(models::DownloadError::Cancelled) => {}
                 Err(e) => {
@@ -1052,7 +1058,7 @@ impl App {
             let result = match rx.try_recv() {
                 Ok(r) => Some(r),
                 Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err("Recognition stopped unexpectedly.".into())),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(tr("Recognition stopped unexpectedly.").into())),
             };
             if let Some(result) = result {
                 self.ocr_rx = None;
@@ -1184,14 +1190,14 @@ impl App {
             self.open_dialog();
             return;
         }
-        let mut dlg = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "ico", "avif"]);
+        let mut dlg = rfd::FileDialog::new().add_filter(tr("Images"), &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "ico", "avif"]);
         if let Some(d) = &self.file_dir {
             dlg = dlg.set_directory(d);
         }
         if let Some(p) = dlg.pick_file() {
             match image::open(&p) {
                 Ok(i) => self.insert_picture(i.to_rgba8()),
-                Err(e) => self.show_toast(format!("Couldn't open the image: {e}")),
+                Err(e) => self.show_toast(trf("Couldn't open the image: {}", &[&e])),
             }
         }
     }
@@ -1333,7 +1339,7 @@ impl App {
     }
 
     fn open_dialog(&mut self) {
-        let mut dlg = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "ico", "avif"]);
+        let mut dlg = rfd::FileDialog::new().add_filter(tr("Images"), &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "ico", "avif"]);
         if let Some(d) = &self.file_dir {
             dlg = dlg.set_directory(d);
         }
@@ -1343,7 +1349,7 @@ impl App {
     }
 
     fn pick_bg_image(&mut self) {
-        if let Some(p) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"]).pick_file() {
+        if let Some(p) = rfd::FileDialog::new().add_filter(tr("Images"), &["png", "jpg", "jpeg", "webp", "bmp"]).pick_file() {
             match image::open(&p) {
                 Ok(i) => {
                     let mut img = i.to_rgba8();
@@ -1354,7 +1360,7 @@ impl App {
                     self.bg_preview_tex = None;
                     self.dirty = true;
                 }
-                Err(e) => self.show_toast(format!("Couldn't open the image: {e}")),
+                Err(e) => self.show_toast(trf("Couldn't open the image: {}", &[&e])),
             }
         }
     }
@@ -1618,8 +1624,8 @@ impl App {
             if p.as_os_str().is_empty() {
                 if let Ok(bytes) = f.bytes() {
                     match image::load_from_memory(&bytes) {
-                        Ok(img) => self.set_image(img.to_rgba8(), "Dropped Image".into(), "Drag and drop".into(), None),
-                        Err(e) => self.show_toast(format!("Couldn't open the image: {e}")),
+                        Ok(img) => self.set_image(img.to_rgba8(), tr("Dropped Image").into(), tr("Drag and drop").into(), None),
+                        Err(e) => self.show_toast(trf("Couldn't open the image: {}", &[&e])),
                     }
                 }
             } else {
@@ -1738,8 +1744,8 @@ impl eframe::App for App {
                 }
                 match r {
                     Some(Ok(cap)) => {
-                        let name = format!("Screenshot {}", clock_now());
-                        self.set_image(cap.image, name, "Screenshot".into(), None);
+                        let name = trf("Screenshot {}", &[&clock_now()]);
+                        self.set_image(cap.image, name, tr("Screenshot").into(), None);
                     }
                     // a window opened only for this screenshot has nothing else to show
                     Some(Err(_)) if self.capture_only && self.base.is_none() => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -1792,8 +1798,8 @@ impl eframe::App for App {
                 }
                 match outcome {
                     picker::Outcome::Take(img) => {
-                        let name = format!("Screenshot {}", clock_now());
-                        self.set_image(img, name, "Screenshot".into(), None);
+                        let name = trf("Screenshot {}", &[&clock_now()]);
+                        self.set_image(img, name, tr("Screenshot").into(), None);
                     }
                     // nothing was taken, and this window was opened only to take it
                     picker::Outcome::Cancel if self.capture_only && self.base.is_none() => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -1849,7 +1855,7 @@ impl eframe::App for App {
             if let Some(cb) = self.clipboard.as_mut() {
                 let _ = cb.set_text(t);
             }
-            self.show_toast("Command Copied");
+            self.show_toast(tr("Command Copied"));
         }
         self.toast_ui(ui, full);
         self.resize_edges(ui, full);
@@ -1976,7 +1982,7 @@ impl App {
         ui.painter().rect_filled(full, CornerRadius::ZERO, SIDEBAR);
         self.drag_region(ui, Rect::from_min_max(pos2(full.left() + 44.0, full.top()), pos2(full.right() - 160.0, full.top() + HEADER_H)), "welcome-drag");
         if round_icon_button(ui, Rect::from_center_size(full.min + vec2(22.0, 22.0), vec2(34.0, 34.0)), Id::new("w-snip"), ic::CODE, 18.0, false, None, true)
-            .on_hover_text("Code Snippet (Ctrl+P)")
+            .on_hover_text(tr("Code Snippet (Ctrl+P)"))
             .clicked()
         {
             self.snippet.open = true;
@@ -1993,26 +1999,26 @@ impl App {
         let inner = frame.shrink(12.0);
         ui.painter().rect_filled(inner, CornerRadius::same(6), Color32::from_rgb(0x2b, 0x6f, 0xd6));
         ui.painter().circle_filled(inner.left_top() + vec2(20.0, 18.0), 8.0, Color32::from_rgb(0xf6, 0xd3, 0x2d));
-        ui.painter().text(c - vec2(0.0, 30.0), Align2::CENTER_CENTER, "Dress Up a Screenshot", bold(28.0), TEXT);
-        ui.painter().text(c + vec2(0.0, 8.0), Align2::CENTER_CENTER, "Drop an image here to start", regular(15.0), DIM);
+        ui.painter().text(c - vec2(0.0, 30.0), Align2::CENTER_CENTER, tr("Dress Up a Screenshot"), bold(28.0), TEXT);
+        ui.painter().text(c + vec2(0.0, 8.0), Align2::CENTER_CENTER, tr("Drop an image here to start"), regular(15.0), DIM);
         let b1 = Rect::from_center_size(c + vec2(0.0, 70.0), vec2(240.0, 44.0));
-        if pill_button(ui, b1, Id::new("w-shot"), "Take a Screenshot…", Some(ic::SELECTION_PLUS), ACCENT, ACCENT_HOVER, 22.0).clicked() {
+        if pill_button(ui, b1, Id::new("w-shot"), tr("Take a Screenshot…"), Some(ic::SELECTION_PLUS), ACCENT, ACCENT_HOVER, 22.0).clicked() {
             self.start_capture(&ctx);
         }
         let b2 = Rect::from_center_size(c + vec2(0.0, 124.0), vec2(240.0, 44.0));
-        if pill_button(ui, b2, Id::new("w-open"), "Open Image…", Some(ic::FOLDER_OPEN), BTN, BTN_HOVER, 22.0).clicked() {
+        if pill_button(ui, b2, Id::new("w-open"), tr("Open Image…"), Some(ic::FOLDER_OPEN), BTN, BTN_HOVER, 22.0).clicked() {
             self.open_dialog();
         }
         let b3 = Rect::from_center_size(c + vec2(0.0, 172.0), vec2(240.0, 28.0));
         let r3 = ui.interact(b3, Id::new("w-sample"), Sense::click());
-        ui.painter().text(b3.center(), Align2::CENTER_CENTER, "or try a sample picture", regular(14.0), if r3.hovered() { TEXT } else { ACCENT });
+        ui.painter().text(b3.center(), Align2::CENTER_CENTER, tr("or try a sample picture"), regular(14.0), if r3.hovered() { TEXT } else { ACCENT });
         if r3.clicked() {
-            self.set_image(sample::sample_image(), "Sample".into(), "Built-in".into(), None);
+            self.set_image(sample::sample_image(), tr("Sample").into(), tr("Built-in").into(), None);
         }
         ui.painter().text(
             pos2(c.x, full.bottom() - 26.0),
             Align2::CENTER_CENTER,
-            "Ctrl+V pastes an image  ·  Ctrl+O opens one  ·  Ctrl+P makes a code snippet",
+            tr("Ctrl+V pastes an image  ·  Ctrl+O opens one  ·  Ctrl+P makes a code snippet"),
             regular(12.5),
             Color32::from_gray(0x80),
         );
@@ -2039,13 +2045,13 @@ impl App {
         // header
         self.drag_region(ui, Rect::from_min_max(pos2(rect.left() + 82.0, rect.top()), pos2(rect.right() - 46.0, rect.top() + HEADER_H)), "side-drag");
         if round_icon_button(ui, Rect::from_center_size(rect.min + vec2(22.0, 22.0), vec2(34.0, 34.0)), Id::new("h-open"), ic::FOLDER_OPEN, 18.0, false, None, true)
-            .on_hover_text("Open Image (Ctrl+O)")
+            .on_hover_text(tr("Open Image (Ctrl+O)"))
             .clicked()
         {
             self.open_dialog();
         }
         if round_icon_button(ui, Rect::from_center_size(rect.min + vec2(62.0, 22.0), vec2(34.0, 34.0)), Id::new("h-shot"), ic::SELECTION_PLUS, 18.0, false, None, true)
-            .on_hover_text("Take a Screenshot (Ctrl+A)")
+            .on_hover_text(tr("Take a Screenshot (Ctrl+A)"))
             .clicked()
         {
             self.start_capture(&ctx);
@@ -2084,19 +2090,19 @@ impl App {
         ui.painter().hline(bot.x_range(), bot.top(), Stroke::new(1.0, Color32::from_rgb(0x1f, 0x1f, 0x24)));
         let cy = bot.center().y;
         if pill_button(ui, Rect::from_center_size(pos2(rect.left() + 61.0, cy), vec2(88.0, 44.0)), Id::new("b-save"), "", Some(ic::DOWNLOAD_SIMPLE), ACCENT, ACCENT_HOVER, 22.0)
-            .on_hover_text("Save Image (Ctrl+S)")
+            .on_hover_text(tr("Save Image (Ctrl+S)"))
             .clicked()
         {
             self.save_as();
         }
         if pill_button(ui, Rect::from_center_size(pos2(rect.left() + 170.0, cy), vec2(88.0, 44.0)), Id::new("b-copy"), "", Some(ic::COPY), BTN, BTN_HOVER, 22.0)
-            .on_hover_text("Copy to Clipboard (Ctrl+C)")
+            .on_hover_text(tr("Copy to Clipboard (Ctrl+C)"))
             .clicked()
         {
             self.copy_image();
         }
         if pill_button(ui, Rect::from_center_size(pos2(rect.left() + 257.0, cy), vec2(44.0, 44.0)), Id::new("b-share"), "", Some(ic::EXPORT), BTN, BTN_HOVER, 22.0)
-            .on_hover_text("Open in another app (Ctrl+M)")
+            .on_hover_text(tr("Open in another app (Ctrl+M)"))
             .clicked()
         {
             self.share();
@@ -2104,7 +2110,7 @@ impl App {
     }
 
     fn tools_section(&mut self, ui: &mut Ui) {
-        section_title(ui, "Annotation Tools");
+        section_title(ui, tr("Annotation Tools"));
         let w = ui.available_width();
         let (grid, _) = ui.allocate_exact_size(vec2(w, 147.0), Sense::hover());
         let glyphs = [ic::CURSOR, ic::PENCIL_SIMPLE, ic::TEXT_AA, ic::LINE_SEGMENT, ic::ARROW_UP_RIGHT, ic::SQUARE, ic::CIRCLE, ic::HIGHLIGHTER, ic::CHECKERBOARD, ic::NUMBER_CIRCLE_ONE];
@@ -2117,7 +2123,7 @@ impl App {
             if resp.clicked() {
                 self.set_tool(*t);
             }
-            resp.on_hover_text(format!("{} ({})", t.name(), t.key_hint()));
+            resp.on_hover_text(format!("{} ({})", tr(t.name()), t.key_hint()));
         }
         // the third row adds something at once instead of choosing a tool
         let c = pos2(grid.left() + 20.0, grid.top() + 24.5 + 2.0 * 49.0);
@@ -2125,13 +2131,13 @@ impl App {
         if resp.clicked() {
             self.insert_image_dialog();
         }
-        resp.on_hover_text("Insert Image (I)");
+        resp.on_hover_text(tr("Insert Image (I)"));
         let c = pos2(grid.left() + 20.0 + step, grid.top() + 24.5 + 2.0 * 49.0);
         let resp = round_icon_button(ui, Rect::from_center_size(c, vec2(40.0, 40.0)), Id::new("tool-cut"), ic::SCISSORS, 19.0, self.cut.is_some(), None, true);
         if resp.clicked() {
             self.toggle_cut();
         }
-        resp.on_hover_text("Cut Out (X)");
+        resp.on_hover_text(tr("Cut Out (X)"));
         // options for the current tool
         let tool = self.tool;
         // a text that is being written, and a text, a rectangle, an oval or a marker that is
@@ -2180,7 +2186,7 @@ impl App {
         if mr.clicked() {
             self.toggle_pop(Pop::Custom(ColorTarget::Tool), mr.rect.left_bottom() + vec2(-120.0, 4.0));
         }
-        mr.on_hover_text("Custom colour");
+        mr.on_hover_text(tr("Custom colour"));
         let (srow, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
         // for the censor the slider is the strength: how large the squares are. It sets it for
         // the blocks to come and for the block just drawn. With Select it shows and sets what
@@ -2225,7 +2231,7 @@ impl App {
             Tool::Rect | Tool::Oval => {
                 ui.add_space(4.0);
                 let (r, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
-                if self.fill_button(ui, r, "fill", "Fill", ic::PAINT_BUCKET, shape_fill).clicked() {
+                if self.fill_button(ui, r, "fill", tr("Fill"), ic::PAINT_BUCKET, shape_fill).clicked() {
                     self.toggle_pop(Pop::FillPick(FillTarget::Shape), r.left_bottom() + vec2(-6.0, 6.0));
                 }
                 ui.add_space(6.0);
@@ -2237,10 +2243,10 @@ impl App {
                 let r1 = Rect::from_min_size(r.min, vec2(half, r.height()));
                 let r2 = Rect::from_min_size(r.min + vec2(half + 8.0, 0.0), vec2(half, r.height()));
                 let (f, b) = (num_fill, num_border);
-                if self.fill_button(ui, r1, "nfill", "Fill", ic::PAINT_BUCKET, f).clicked() {
+                if self.fill_button(ui, r1, "nfill", tr("Fill"), ic::PAINT_BUCKET, f).clicked() {
                     self.toggle_pop(Pop::FillPick(FillTarget::NumFill), r1.left_bottom() + vec2(-6.0, 6.0));
                 }
-                if self.fill_button(ui, r2, "nborder", "Border", ic::SQUARE_HALF, b).clicked() {
+                if self.fill_button(ui, r2, "nborder", tr("Border"), ic::SQUARE_HALF, b).clicked() {
                     self.toggle_pop(Pop::FillPick(FillTarget::NumBorder), r2.left_bottom() + vec2(-150.0, 6.0));
                 }
                 ui.add_space(6.0);
@@ -2252,10 +2258,10 @@ impl App {
                 let r2 = Rect::from_min_size(r.min + vec2(58.0, 0.0), vec2(52.0, 40.0));
                 let r3 = Rect::from_min_max(pos2(r.left() + 116.0, r.top()), r.max);
                 let (f, o) = (own_fill, own_outline);
-                if self.fill_button(ui, r1, "tfill", "", ic::PAINT_BUCKET, f).on_hover_text("Background").clicked() {
+                if self.fill_button(ui, r1, "tfill", "", ic::PAINT_BUCKET, f).on_hover_text(tr("Background")).clicked() {
                     self.toggle_pop(Pop::FillPick(FillTarget::TextFill), r1.left_bottom() + vec2(-6.0, 6.0));
                 }
-                if self.fill_button(ui, r2, "toutline", "", ic::SQUARE_HALF, o).on_hover_text("Outline").clicked() {
+                if self.fill_button(ui, r2, "toutline", "", ic::SQUARE_HALF, o).on_hover_text(tr("Outline")).clicked() {
                     self.toggle_pop(Pop::FillPick(FillTarget::TextOutline), r2.left_bottom() + vec2(-60.0, 6.0));
                 }
                 let fr = ui.interact(r3, Id::new("tfont"), Sense::click());
@@ -2347,7 +2353,7 @@ impl App {
         let w = ui.available_width();
         let (r, _) = ui.allocate_exact_size(vec2(w, 77.0), Sense::hover());
         let half = (w - 8.0) / 2.0;
-        let modes = [(BgMode::None, "None"), (BgMode::Solid, "Solid"), (BgMode::Gradient, "Gradient"), (BgMode::Image, "Image")];
+        let modes = [(BgMode::None, tr("None")), (BgMode::Solid, tr("Solid")), (BgMode::Gradient, tr("Gradient")), (BgMode::Image, tr("Image"))];
         for (i, (m, label)) in modes.iter().enumerate() {
             let (cx, cy) = (i % 2, i / 2);
             let br = Rect::from_min_size(pos2(r.left() + cx as f32 * (half + 8.0), r.top() + cy as f32 * 44.0), vec2(half, 33.0));
@@ -2362,7 +2368,7 @@ impl App {
         match self.settings.mode {
             BgMode::None => {}
             BgMode::Solid => {
-                section_title(ui, "Solid Color Background");
+                section_title(ui, tr("Solid Color Background"));
                 let (card, _) = ui.allocate_exact_size(vec2(w, 166.0), Sense::hover());
                 ui.painter().rect_filled(card, CornerRadius::same(12), CARD);
                 for i in 0..15 {
@@ -2380,7 +2386,7 @@ impl App {
                         if !SOLID_PALETTE.contains(&self.settings.solid) {
                             ui.painter().circle_stroke(c, 22.0, Stroke::new(2.0, TEXT));
                         }
-                        if resp.on_hover_text("Custom colour").clicked() {
+                        if resp.on_hover_text(tr("Custom colour")).clicked() {
                             self.toggle_pop(Pop::Custom(ColorTarget::Solid), c + vec2(-200.0, 26.0));
                         }
                     }
@@ -2388,15 +2394,15 @@ impl App {
                 ui.add_space(4.0);
             }
             BgMode::Gradient => {
-                let tr = section_title(ui, "Gradient Background");
-                let sw = round_icon_button(ui, Rect::from_center_size(pos2(tr.right() - 51.0, tr.center().y + 2.0), vec2(30.0, 30.0)), Id::new("g-swap"), ic::ARROWS_LEFT_RIGHT, 17.0, false, None, true);
-                if sw.on_hover_text("Swap colours").clicked() {
+                let head = section_title(ui, tr("Gradient Background"));
+                let sw = round_icon_button(ui, Rect::from_center_size(pos2(head.right() - 51.0, head.center().y + 2.0), vec2(30.0, 30.0)), Id::new("g-swap"), ic::ARROWS_LEFT_RIGHT, 17.0, false, None, true);
+                if sw.on_hover_text(tr("Swap colours")).clicked() {
                     std::mem::swap(&mut self.settings.grad.a, &mut self.settings.grad.b);
                     self.dirty = true;
                 }
-                let pr = round_icon_button(ui, Rect::from_center_size(pos2(tr.right() - 17.0, tr.center().y + 2.0), vec2(30.0, 30.0)), Id::new("g-presets"), ic::SQUARES_FOUR, 18.0, false, None, true);
-                if pr.on_hover_text("Presets").clicked() {
-                    self.toggle_pop(Pop::GradPresets, tr.right_bottom() + vec2(-240.0, 4.0));
+                let pr = round_icon_button(ui, Rect::from_center_size(pos2(head.right() - 17.0, head.center().y + 2.0), vec2(30.0, 30.0)), Id::new("g-presets"), ic::SQUARES_FOUR, 18.0, false, None, true);
+                if pr.on_hover_text(tr("Presets")).clicked() {
+                    self.toggle_pop(Pop::GradPresets, head.right_bottom() + vec2(-240.0, 4.0));
                 }
                 let (card, _) = ui.allocate_exact_size(vec2(w, 166.0), Sense::hover());
                 ui.painter().rect_filled(card, CornerRadius::same(12), CARD);
@@ -2404,17 +2410,17 @@ impl App {
                 ui.add_space(4.0);
             }
             BgMode::Image => {
-                let tr = section_title(ui, "Image Background");
-                let pr = round_icon_button(ui, Rect::from_center_size(pos2(tr.right() - 17.0, tr.center().y + 2.0), vec2(30.0, 30.0)), Id::new("i-presets"), ic::SQUARES_FOUR, 18.0, false, None, true);
-                if pr.on_hover_text("Presets").clicked() {
-                    self.toggle_pop(Pop::ImagePresets, tr.right_bottom() + vec2(-240.0, 4.0));
+                let head = section_title(ui, tr("Image Background"));
+                let pr = round_icon_button(ui, Rect::from_center_size(pos2(head.right() - 17.0, head.center().y + 2.0), vec2(30.0, 30.0)), Id::new("i-presets"), ic::SQUARES_FOUR, 18.0, false, None, true);
+                if pr.on_hover_text(tr("Presets")).clicked() {
+                    self.toggle_pop(Pop::ImagePresets, head.right_bottom() + vec2(-240.0, 4.0));
                 }
                 let rows = card_rows(ui, &[44.0, 124.0]);
                 let sel = ui.interact(rows[0], Id::new("i-select"), Sense::click());
                 if sel.hovered() {
                     ui.painter().rect_filled(rows[0], CornerRadius { nw: 12, ne: 12, sw: 0, se: 0 }, Color32::from_white_alpha(10));
                 }
-                let g = ui.painter().layout_no_wrap("Select Image".into(), bold(15.0), TEXT);
+                let g = ui.painter().layout_no_wrap(tr("Select Image").into(), bold(15.0), TEXT);
                 let x0 = rows[0].center().x - (g.size().x + 22.0) / 2.0;
                 icon(ui, pos2(x0 + 8.0, rows[0].center().y), ic::IMAGE, 15.0, TEXT);
                 ui.painter().galley(pos2(x0 + 22.0, rows[0].center().y - g.size().y / 2.0), g, TEXT);
@@ -2482,7 +2488,7 @@ impl App {
         // type toggles
         let tg = Rect::from_min_size(pos2(card.left() + 102.0, card.top() + 15.0), vec2(160.0, 34.0));
         ui.painter().rect_filled(tg, CornerRadius::same(8), Color32::from_rgb(0x51, 0x51, 0x55));
-        let kinds = [(GradKind::Linear, ic::GRADIENT, "Linear"), (GradKind::Radial, ic::CIRCLE, "Radial"), (GradKind::Conic, ic::SUN, "Conic")];
+        let kinds = [(GradKind::Linear, ic::GRADIENT, tr("Linear")), (GradKind::Radial, ic::CIRCLE, tr("Radial")), (GradKind::Conic, ic::SUN, tr("Conic"))];
         for (i, (k, g, name)) in kinds.iter().enumerate() {
             let br = Rect::from_min_size(pos2(tg.left() + 3.0 + i as f32 * 51.5, tg.top() + 3.0), vec2(50.0, 28.0));
             let resp = ui.interact(br, Id::new(("gkind", i)), Sense::click());
@@ -2507,7 +2513,7 @@ impl App {
             self.settings.grad.angle = (self.settings.grad.angle + 45.0) % 360.0;
             self.dirty = true;
         }
-        abr.on_hover_text("Click to turn by 45°, or drag the dial");
+        abr.on_hover_text(tr("Click to turn by 45°, or drag the dial"));
         // gradient bar
         let bar = Rect::from_min_size(pos2(card.left() + 14.0, card.top() + 118.0), vec2(card.width() - 28.0, 36.0));
         let mut mesh = egui::Mesh::default();
@@ -2534,7 +2540,7 @@ impl App {
             ui.painter().circle_stroke(c, 14.0, Stroke::new(1.5, Color32::WHITE));
             let lum = col.r() as f32 * 0.3 + col.g() as f32 * 0.59 + col.b() as f32 * 0.11;
             icon(ui, c, ic::PENCIL_SIMPLE, 14.0, if lum > 150.0 { Color32::BLACK } else { TEXT });
-            if resp.on_hover_text("Change colour").clicked() {
+            if resp.on_hover_text(tr("Change colour")).clicked() {
                 let t = if i == 0 { ColorTarget::GradA } else { ColorTarget::GradB };
                 self.toggle_pop(Pop::Custom(t), c + vec2(-110.0, 20.0));
             }
@@ -2542,39 +2548,39 @@ impl App {
     }
 
     fn image_options_section(&mut self, ui: &mut Ui) {
-        section_title(ui, "Image Options");
+        section_title(ui, tr("Image Options"));
         let none = self.settings.mode == BgMode::None;
         let heights: Vec<f32> = if none { vec![55.0; 3] } else { vec![55.0; 6] };
         let rows = card_rows(ui, &heights);
         let mut i = 0;
-        let p = stepper_row(ui, rows[i], "pad", "Padding", self.settings.padding, 0, 75, 5, !none);
+        let p = stepper_row(ui, rows[i], "pad", tr("Padding"), self.settings.padding, 0, 75, 5, !none);
         if p != self.settings.padding {
             self.settings.padding = p;
             self.dirty = true;
         }
         i += 1;
         if !none {
-            let r = stepper_row(ui, rows[i], "radius", "Corner Radius", self.settings.radius, 0, 50, 1, true);
+            let r = stepper_row(ui, rows[i], "radius", tr("Corner Radius"), self.settings.radius, 0, 50, 1, true);
             if r != self.settings.radius {
                 self.settings.radius = r;
                 self.dirty = true;
             }
             i += 1;
             let row = rows[i];
-            row_label(ui, row, "Aspect Ratio", true);
+            row_label(ui, row, tr("Aspect Ratio"), true);
             let ar = Rect::from_min_max(pos2(row.right() - 120.0, row.top() + 8.0), pos2(row.right() - 8.0, row.bottom() - 8.0));
             let resp = ui.interact(ar, Id::new("aspect"), Sense::click());
             if resp.hovered() {
                 ui.painter().rect_filled(ar, CornerRadius::same(8), Color32::from_white_alpha(12));
             }
-            ui.painter().text(pos2(ar.right() - 34.0, row.center().y), Align2::RIGHT_CENTER, ASPECTS[self.settings.aspect].0, regular(14.0), TEXT);
+            ui.painter().text(pos2(ar.right() - 34.0, row.center().y), Align2::RIGHT_CENTER, tr(ASPECTS[self.settings.aspect].0), regular(14.0), TEXT);
             icon(ui, pos2(ar.right() - 16.0, row.center().y), ic::CARET_DOWN, 15.0, TEXT);
             if resp.clicked() {
                 self.toggle_pop(Pop::Aspect, ar.left_bottom() + vec2(-10.0, 4.0));
             }
             i += 1;
             let row = rows[i];
-            row_label(ui, row, "Shadow", true);
+            row_label(ui, row, tr("Shadow"), true);
             let mut v = self.settings.shadow as f32;
             let sr = Rect::from_min_max(pos2(row.right() - 128.0, row.top()), pos2(row.right() - 42.0, row.bottom()));
             if slider(ui, sr, Id::new("shadow"), &mut v, 0.0, 10.0, true) {
@@ -2588,10 +2594,10 @@ impl App {
             i += 1;
         }
         let row = rows[i];
-        row_label(ui, row, "Auto Balance", true);
+        row_label(ui, row, tr("Auto Balance"), true);
         let mut ab = self.settings.auto_balance;
         if switch(ui, pos2(row.right() - 14.0, row.center().y), Id::new("autobal"), &mut ab)
-            .on_hover_text("Even out the plain margins around the screenshot")
+            .on_hover_text(tr("Even out the plain margins around the screenshot"))
             .clicked()
         {
             self.settings.auto_balance = ab;
@@ -2599,37 +2605,37 @@ impl App {
         }
         i += 1;
         let row = rows[i];
-        row_label(ui, row, "Rotation", true);
-        if small_round(ui, pos2(row.right() - 70.0, row.center().y), Id::new("rot-l"), ic::ARROW_COUNTER_CLOCKWISE, true).on_hover_text("Rotate left").clicked() {
+        row_label(ui, row, tr("Rotation"), true);
+        if small_round(ui, pos2(row.right() - 70.0, row.center().y), Id::new("rot-l"), ic::ARROW_COUNTER_CLOCKWISE, true).on_hover_text(tr("Rotate left")).clicked() {
             self.rotate(false);
         }
-        if small_round(ui, pos2(row.right() - 30.0, row.center().y), Id::new("rot-r"), ic::ARROW_CLOCKWISE, true).on_hover_text("Rotate right").clicked() {
+        if small_round(ui, pos2(row.right() - 30.0, row.center().y), Id::new("rot-r"), ic::ARROW_CLOCKWISE, true).on_hover_text(tr("Rotate right")).clicked() {
             self.rotate(true);
         }
         ui.add_space(6.0);
     }
 
     fn file_section(&mut self, ui: &mut Ui) {
-        section_title(ui, "Current File");
+        section_title(ui, tr("Current File"));
         let rows = card_rows(ui, &[57.0, 57.0, 57.0]);
         let small = |ui: &Ui, r: Rect, label: &str, value: &str| {
             ui.painter().text(pos2(r.left() + 14.0, r.top() + 16.0), Align2::LEFT_CENTER, label, regular(11.5), DIM);
             let v = truncate(value, 30);
             ui.painter().text(pos2(r.left() + 14.0, r.top() + 38.0), Align2::LEFT_CENTER, v, regular(14.5), TEXT);
         };
-        small(ui, rows[0], "Name", &self.file_name);
-        small(ui, rows[1], "Location", &self.file_location);
+        small(ui, rows[0], tr("Name"), &self.file_name);
+        small(ui, rows[1], tr("Location"), &self.file_location);
         let fb = Rect::from_center_size(pos2(rows[1].right() - 30.0, rows[1].center().y), vec2(28.0, 28.0));
         let enabled = self.file_dir.is_some();
         let resp = ui.interact(fb, Id::new("open-folder"), if enabled { Sense::click() } else { Sense::hover() });
         icon(ui, fb.center(), ic::FOLDER_OPEN, 17.0, if enabled && resp.hovered() { TEXT } else { Color32::from_white_alpha(if enabled { 160 } else { 50 }) });
-        if resp.on_hover_text("Open the folder").clicked() {
+        if resp.on_hover_text(tr("Open the folder")).clicked() {
             if let Some(d) = &self.file_dir {
                 open_with_system(d);
             }
         }
         let size = format!("{}×{}", self.layout.out_w, self.layout.out_h);
-        small(ui, rows[2], "Output size", &size);
+        small(ui, rows[2], tr("Output size"), &size);
     }
 
     // ------------------------------------------------------------ canvas
@@ -3152,18 +3158,18 @@ impl App {
         let cy = area.bottom() - 35.0;
         let cx = area.center().x - 64.0;
         let confirm = Rect::from_center_size(pos2(cx, cy), vec2(120.0, 40.0));
-        if pill_button(ui, confirm, Id::new("crop-ok"), "Confirm", Some(ic::CHECK), ACCENT, ACCENT_HOVER, 20.0).clicked() {
+        if pill_button(ui, confirm, Id::new("crop-ok"), tr("Confirm"), Some(ic::CHECK), ACCENT, ACCENT_HOVER, 20.0).clicked() {
             self.apply_crop();
             return;
         }
         let reset = Rect::from_center_size(pos2(cx + 110.0, cy), vec2(40.0, 40.0));
-        if pill_button(ui, reset, Id::new("crop-reset"), "", Some(ic::ARROW_COUNTER_CLOCKWISE), PILL, BTN, 20.0).on_hover_text("The sheet as it was opened").clicked() {
+        if pill_button(ui, reset, Id::new("crop-reset"), "", Some(ic::ARROW_COUNTER_CLOCKWISE), PILL, BTN, 20.0).on_hover_text(tr("The sheet as it was opened")).clicked() {
             if let Some(cm) = self.crop_mode.as_mut() {
                 cm.rect = [0.0, 0.0, bw as f32, bh as f32];
             }
         }
         let back = Rect::from_center_size(pos2(cx - 110.0, cy), vec2(40.0, 40.0));
-        if pill_button(ui, back, Id::new("crop-back"), "", Some(ic::X), PILL, BTN, 20.0).on_hover_text("Leave crop (Esc)").clicked() {
+        if pill_button(ui, back, Id::new("crop-back"), "", Some(ic::X), PILL, BTN, 20.0).on_hover_text(tr("Leave crop (Esc)")).clicked() {
             self.toggle_crop();
             return;
         }
@@ -3172,17 +3178,17 @@ impl App {
         let _ = ui.interact(group, Id::new("crop-sheet"), Sense::click());
         let dot = |k: f32| pos2(group.left() + 24.0 + k * 34.0, cy);
         let sheet = self.sheet;
-        if color_dot(ui, dot(0.0), 11.0, Id::new("sheet-white"), Color32::WHITE, sheet == Color32::WHITE, true).on_hover_text("White where the sheet is larger than the picture").clicked() {
+        if color_dot(ui, dot(0.0), 11.0, Id::new("sheet-white"), Color32::WHITE, sheet == Color32::WHITE, true).on_hover_text(tr("White where the sheet is larger than the picture")).clicked() {
             self.sheet = Color32::WHITE;
             self.dirty = true;
         }
-        if color_dot(ui, dot(1.0), 11.0, Id::new("sheet-clear"), Color32::TRANSPARENT, sheet.a() == 0, true).on_hover_text("Nothing there: see-through").clicked() {
+        if color_dot(ui, dot(1.0), 11.0, Id::new("sheet-clear"), Color32::TRANSPARENT, sheet.a() == 0, true).on_hover_text(tr("Nothing there: see-through")).clicked() {
             self.sheet = Color32::TRANSPARENT;
             self.dirty = true;
         }
         let own = sheet != Color32::WHITE && sheet.a() > 0;
         let more = if own { color_dot(ui, dot(2.0), 11.0, Id::new("sheet-own"), sheet, true, true) } else { rainbow_dot(ui, dot(2.0), 11.0, Id::new("sheet-own")) };
-        if more.on_hover_text("Another colour").clicked() {
+        if more.on_hover_text(tr("Another colour")).clicked() {
             self.toggle_pop(Pop::Custom(ColorTarget::Sheet), dot(2.0) + vec2(-130.0, -330.0));
         }
     }
@@ -3214,7 +3220,7 @@ impl App {
         let frame = self.frame();
         let cut = Cut { rows: self.cut_rows, from, to, edge: self.cut_edge };
         let Some((shapes, new)) = cut_out(&self.shapes, frame, &cut) else {
-            self.show_toast("Nothing would be left of the picture");
+            self.show_toast(tr("Nothing would be left of the picture"));
             return;
         };
         self.finish_text();
@@ -3311,7 +3317,7 @@ impl App {
         let cy = area.bottom() - 35.0;
         let left = area.center().x - 193.0;
         let back = Rect::from_center_size(pos2(left + 20.0, cy), vec2(40.0, 40.0));
-        if pill_button(ui, back, Id::new("cut-back"), "", Some(ic::X), PILL, BTN, 20.0).on_hover_text("Leave Cut Out (Esc)").clicked() {
+        if pill_button(ui, back, Id::new("cut-back"), "", Some(ic::X), PILL, BTN, 20.0).on_hover_text(tr("Leave Cut Out (Esc)")).clicked() {
             self.cut = None;
             return;
         }
@@ -3325,10 +3331,10 @@ impl App {
             let r = Rect::from_center_size(pos2(x, cy), vec2(34.0, 34.0));
             round_icon_button(ui, r, Id::new(id), glyph, 18.0, on, None, true).on_hover_text(tip).clicked()
         };
-        if button(ui, gl + 27.0, "cut-rows", ic::ROWS, rows, "A band across the picture") {
+        if button(ui, gl + 27.0, "cut-rows", ic::ROWS, rows, tr("A band across the picture")) {
             self.cut_rows = true;
         }
-        if button(ui, gl + 65.0, "cut-columns", ic::COLUMNS, !rows, "A band down the picture") {
+        if button(ui, gl + 65.0, "cut-columns", ic::COLUMNS, !rows, tr("A band down the picture")) {
             self.cut_rows = false;
         }
         // each look is drawn as the two edges it leaves
@@ -3429,17 +3435,17 @@ impl App {
         painter.text(r.center_top() + vec2(0.0, -14.0), Align2::CENTER_CENTER, label, semibold(13.0), TEXT);
         let cy = area.bottom() - 35.0;
         let confirm = Rect::from_center_size(pos2(area.center().x, cy), vec2(120.0, 40.0));
-        if pill_button(ui, confirm, Id::new("objcrop-ok"), "Confirm", Some(ic::CHECK), ACCENT, ACCENT_HOVER, 20.0).clicked() {
+        if pill_button(ui, confirm, Id::new("objcrop-ok"), tr("Confirm"), Some(ic::CHECK), ACCENT, ACCENT_HOVER, 20.0).clicked() {
             self.apply_obj_crop();
         }
         let reset = Rect::from_center_size(pos2(area.center().x + 110.0, cy), vec2(40.0, 40.0));
-        if pill_button(ui, reset, Id::new("objcrop-reset"), "", Some(ic::ARROW_COUNTER_CLOCKWISE), PILL, BTN, 20.0).on_hover_text("The whole picture").clicked() {
+        if pill_button(ui, reset, Id::new("objcrop-reset"), "", Some(ic::ARROW_COUNTER_CLOCKWISE), PILL, BTN, 20.0).on_hover_text(tr("The whole picture")).clicked() {
             if let Some(oc) = self.obj_crop.as_mut() {
                 oc.rect = [0.0, 0.0, pw, ph];
             }
         }
         let back = Rect::from_center_size(pos2(area.center().x - 110.0, cy), vec2(40.0, 40.0));
-        if pill_button(ui, back, Id::new("objcrop-back"), "", Some(ic::X), PILL, BTN, 20.0).on_hover_text("Leave crop (Esc)").clicked() {
+        if pill_button(ui, back, Id::new("objcrop-back"), "", Some(ic::X), PILL, BTN, 20.0).on_hover_text(tr("Leave crop (Esc)")).clicked() {
             self.leave_obj_crop();
         }
     }
@@ -3469,38 +3475,38 @@ impl App {
             2
         };
         let gl = group(ui, area.left() + 13.0, n_left);
-        if btn(ui, pos2(gl.left() + 24.0, y), "t-crop", ic::CROP, true, "Crop (Ctrl+R)") {
+        if btn(ui, pos2(gl.left() + 24.0, y), "t-crop", ic::CROP, true, tr("Crop (Ctrl+R)")) {
             self.toggle_crop();
         }
-        if btn(ui, pos2(gl.left() + 58.0, y), "t-ocr", ic::SCAN, true, "Extract text") {
+        if btn(ui, pos2(gl.left() + 58.0, y), "t-ocr", ic::SCAN, true, tr("Extract text")) {
             let ctx = ui.ctx().clone();
             self.extract_text(&ctx);
         }
-        if n_left >= 3 && btn(ui, pos2(gl.left() + 92.0, y), "t-erase", ic::ERASER, true, "Erase selected (Delete)") {
+        if n_left >= 3 && btn(ui, pos2(gl.left() + 92.0, y), "t-erase", ic::ERASER, true, tr("Erase selected (Delete)")) {
             self.delete_selected();
         }
         if let Some(i) = picture {
-            if btn(ui, pos2(gl.left() + 126.0, y), "t-objcrop", ic::FRAME_CORNERS, true, "Crop this picture (double-click)") {
+            if btn(ui, pos2(gl.left() + 126.0, y), "t-objcrop", ic::FRAME_CORNERS, true, tr("Crop this picture (double-click)")) {
                 self.begin_obj_crop(i);
             }
         }
         let gh = group(ui, area.right() - 12.0 - 116.0, 3);
         let can_undo = !self.undo.is_empty();
         let can_redo = !self.redo.is_empty();
-        if btn(ui, pos2(gh.left() + 24.0, y), "t-undo", ic::ARROW_U_UP_LEFT, can_undo, "Undo (Ctrl+Z)") {
+        if btn(ui, pos2(gh.left() + 24.0, y), "t-undo", ic::ARROW_U_UP_LEFT, can_undo, tr("Undo (Ctrl+Z)")) {
             self.do_undo();
         }
-        if btn(ui, pos2(gh.left() + 58.0, y), "t-redo", ic::ARROW_U_UP_RIGHT, can_redo, "Redo (Ctrl+Shift+Z)") {
+        if btn(ui, pos2(gh.left() + 58.0, y), "t-redo", ic::ARROW_U_UP_RIGHT, can_redo, tr("Redo (Ctrl+Shift+Z)")) {
             self.do_redo();
         }
-        if btn(ui, pos2(gh.left() + 92.0, y), "t-clear", ic::TRASH, true, "Clear all annotations") {
+        if btn(ui, pos2(gh.left() + 92.0, y), "t-clear", ic::TRASH, true, tr("Clear all annotations")) {
             self.clear_all();
         }
         let gz = group(ui, gh.left() - 13.0 - 82.0, 2);
-        if btn(ui, pos2(gz.left() + 24.0, y), "t-zout", ic::MAGNIFYING_GLASS_MINUS, true, "Zoom out (Ctrl+−)") {
+        if btn(ui, pos2(gz.left() + 24.0, y), "t-zout", ic::MAGNIFYING_GLASS_MINUS, true, tr("Zoom out (Ctrl+−)")) {
             self.zoom_by(0.8);
         }
-        if btn(ui, pos2(gz.left() + 58.0, y), "t-zin", ic::MAGNIFYING_GLASS_PLUS, true, "Zoom in (Ctrl++)") {
+        if btn(ui, pos2(gz.left() + 58.0, y), "t-zin", ic::MAGNIFYING_GLASS_PLUS, true, tr("Zoom in (Ctrl++)")) {
             self.zoom_by(1.2);
         }
         // the scale against the picture's real size; hidden while the picture is at 100%
@@ -3513,11 +3519,11 @@ impl App {
             ui.painter().rect_filled(zr, CornerRadius::same(10), PILL);
             ui.painter().text(zr.center(), Align2::CENTER_CENTER, format!("{percent:.0}%"), semibold(13.0), TEXT);
             if zoomed {
-                if resp.on_hover_text("Reset zoom (Ctrl+0)").clicked() {
+                if resp.on_hover_text(tr("Reset zoom (Ctrl+0)")).clicked() {
                     self.zoom = 1.0;
                     self.pan = Vec2::ZERO;
                 }
-            } else if resp.on_hover_text("Made smaller to fit the window. Click for the real size").clicked() {
+            } else if resp.on_hover_text(tr("Made smaller to fit the window. Click for the real size")).clicked() {
                 // it was shrunk to fit: this many times larger is its real size
                 self.zoom = (1.0 / (self.disp_scale * ppp)).min(self.zoom_max);
             }
@@ -3552,21 +3558,21 @@ impl App {
                 ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
                 match pop {
                     Pop::Menu => {
-                        ui.set_width(220.0);
                         let update = self.update.menu_label();
                         let items: [(&str, &str, u8); 11] = [
-                            ("Open Image…", "Ctrl+O", 0),
-                            ("Paste Image", "Ctrl+V", 1),
-                            ("Insert Image…", "I", 8),
-                            ("Take a Screenshot", "Ctrl+A", 2),
-                            ("Code Snippet", "Ctrl+P", 3),
-                            ("Recognition Languages", "", 6),
-                            ("Preferences", "Ctrl+,", 7),
-                            ("Keyboard Shortcuts", "", 4),
-                            ("Changelog", "", 9),
+                            (tr("Open Image…"), "Ctrl+O", 0),
+                            (tr("Paste Image"), "Ctrl+V", 1),
+                            (tr("Insert Image…"), "I", 8),
+                            (tr("Take a Screenshot"), "Ctrl+A", 2),
+                            (tr("Code Snippet"), "Ctrl+P", 3),
+                            (tr("Recognition Languages"), "", 6),
+                            (tr("Preferences"), "Ctrl+,", 7),
+                            (tr("Keyboard Shortcuts"), "", 4),
+                            (tr("Changelog"), "", 9),
                             (update.as_str(), "", 10),
-                            ("About", "", 5),
+                            (tr("About"), "", 5),
                         ];
+                        ui.set_width(menu_width(ui, items.iter().map(|(label, key, _)| (*label, *key)), 0.0, 220.0));
                         for (label, key, k) in items {
                             if k == 6 || k == 4 {
                                 ui.separator();
@@ -3594,6 +3600,7 @@ impl App {
                     Pop::Aspect => {
                         ui.set_width(130.0);
                         for (i, (name, _)) in ASPECTS.iter().enumerate() {
+                            let name = tr(name);
                             let label = if i == self.settings.aspect { format!("✔  {name}") } else { format!("     {name}") };
                             if menu_item(ui, &label, "") {
                                 self.settings.aspect = i;
@@ -3761,7 +3768,17 @@ impl App {
                         }
                     }
                     Pop::Context => {
-                        ui.set_width(220.0);
+                        let rows = [
+                            (tr("Edit Text"), tr("Double-click")),
+                            (tr("Fit Box to Text"), ""),
+                            (tr("Reset Rotation"), ""),
+                            (tr("Crop Picture"), tr("Double-click")),
+                            (tr("Duplicate"), "Ctrl+D"),
+                            (tr("Bring to Front"), "Ctrl+]"),
+                            (tr("Send to Back"), "Ctrl+["),
+                            (tr("Delete"), "Delete"),
+                        ];
+                        ui.set_width(menu_width(ui, rows.into_iter(), 24.0, 220.0));
                         let Some(sel) = self.selected.filter(|i| *i < self.shapes.len()) else {
                             close = true;
                             return;
@@ -3789,12 +3806,12 @@ impl App {
                             }
                             ui.separator();
                         }
-                        if is_text && menu_item_icon(ui, ic::PENCIL_SIMPLE, "Edit Text", "Double-click") {
+                        if is_text && menu_item_icon(ui, ic::PENCIL_SIMPLE, tr("Edit Text"), tr("Double-click")) {
                             close = true;
                             self.begin_text_edit(sel);
                         }
                         let boxed = matches!(self.shapes[sel], Shape::Text { area, .. } if area != [0.0, 0.0]);
-                        if boxed && menu_item_icon(ui, ic::ARROWS_IN, "Fit Box to Text", "") {
+                        if boxed && menu_item_icon(ui, ic::ARROWS_IN, tr("Fit Box to Text"), "") {
                             close = true;
                             self.push_undo();
                             self.apply_to_selected(|s| {
@@ -3806,7 +3823,7 @@ impl App {
                             });
                         }
                         let is_turned = self.shapes[sel].angle() != 0.0;
-                        if is_turned && menu_item_icon(ui, ic::ARROW_COUNTER_CLOCKWISE, "Reset Rotation", "") {
+                        if is_turned && menu_item_icon(ui, ic::ARROW_COUNTER_CLOCKWISE, tr("Reset Rotation"), "") {
                             close = true;
                             self.push_undo();
                             self.apply_to_selected(|s| {
@@ -3815,25 +3832,25 @@ impl App {
                                 }
                             });
                         }
-                        if is_picture && menu_item_icon(ui, ic::CROP, "Crop Picture", "Double-click") {
+                        if is_picture && menu_item_icon(ui, ic::CROP, tr("Crop Picture"), tr("Double-click")) {
                             close = true;
                             self.begin_obj_crop(sel);
                         }
-                        if menu_item_icon(ui, ic::COPY_SIMPLE, "Duplicate", "Ctrl+D") {
+                        if menu_item_icon(ui, ic::COPY_SIMPLE, tr("Duplicate"), "Ctrl+D") {
                             close = true;
                             self.duplicate_selected();
                         }
                         let last = self.shapes.len() - 1;
-                        if menu_item_icon_enabled(ui, ic::STACK_PLUS, "Bring to Front", "Ctrl+]", sel != last) {
+                        if menu_item_icon_enabled(ui, ic::STACK_PLUS, tr("Bring to Front"), "Ctrl+]", sel != last) {
                             close = true;
                             self.restack_selected(true);
                         }
-                        if menu_item_icon_enabled(ui, ic::STACK_MINUS, "Send to Back", "Ctrl+[", sel != 0) {
+                        if menu_item_icon_enabled(ui, ic::STACK_MINUS, tr("Send to Back"), "Ctrl+[", sel != 0) {
                             close = true;
                             self.restack_selected(false);
                         }
                         ui.separator();
-                        if menu_item_icon(ui, ic::TRASH, "Delete", "Delete") {
+                        if menu_item_icon(ui, ic::TRASH, tr("Delete"), "Delete") {
                             close = true;
                             self.delete_selected();
                         }
@@ -3917,7 +3934,7 @@ impl App {
                         .id(Id::new("text-edit"))
                         .desired_rows(2)
                         .desired_width(234.0)
-                        .hint_text("Text")
+                        .hint_text(tr("Text"))
                         .font(regular(14.0))
                         .frame(egui::Frame::new().fill(Color32::from_rgb(0x2e, 0x2e, 0x32)).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(8)));
                     let r = ui.add(te);
@@ -3960,7 +3977,7 @@ impl App {
                             }
                             self.dirty = true;
                         }
-                        if ui.add(egui::Button::new(egui::RichText::new(ic::CHECK).font(icon_font(14.0))).min_size(vec2(34.0, 30.0))).on_hover_text("Done").clicked() {
+                        if ui.add(egui::Button::new(egui::RichText::new(ic::CHECK).font(icon_font(14.0))).min_size(vec2(34.0, 30.0))).on_hover_text(tr("Done")).clicked() {
                             done = true;
                         }
                     });
@@ -3968,11 +3985,11 @@ impl App {
                     ui.horizontal(|ui| {
                         // any angle: pulled like a slider or typed after a click
                         let cur = if let Some(Shape::Text { angle, .. }) = self.shapes.get(i) { *angle } else { 0.0 };
-                        ui.label(egui::RichText::new("Angle").font(regular(14.0)).color(TEXT));
+                        ui.label(egui::RichText::new(tr("Angle")).font(regular(14.0)).color(TEXT));
                         ui.add_space((ui.available_width() - 120.0).max(0.0));
                         let mut nv = cur;
-                        ui.add_sized(vec2(72.0, 30.0), egui::DragValue::new(&mut nv).speed(1.0).range(-360.0..=360.0).max_decimals(1).suffix("°")).on_hover_text("Drag to turn the text, or click and type the angle");
-                        if ui.add(egui::Button::new(egui::RichText::new(ic::ARROW_COUNTER_CLOCKWISE).font(icon_font(14.0))).min_size(vec2(34.0, 30.0))).on_hover_text("Upright again").clicked() {
+                        ui.add_sized(vec2(72.0, 30.0), egui::DragValue::new(&mut nv).speed(1.0).range(-360.0..=360.0).max_decimals(1).suffix("°")).on_hover_text(tr("Drag to turn the text, or click and type the angle"));
+                        if ui.add(egui::Button::new(egui::RichText::new(ic::ARROW_COUNTER_CLOCKWISE).font(icon_font(14.0))).min_size(vec2(34.0, 30.0))).on_hover_text(tr("Upright again")).clicked() {
                             nv = 0.0;
                         }
                         if (nv - cur).abs() > 0.001 {
@@ -4003,49 +4020,46 @@ impl App {
         let changelog = matches!(d, Dialog::Changelog);
         let (title, body): (&str, String) = match d {
             Dialog::Shortcuts => (
-                "Keyboard Shortcuts",
+                tr("Keyboard Shortcuts"),
                 [
-                    ("Open image", "Ctrl+O"),
-                    ("Paste a picture, over the open one", "Ctrl+V"),
-                    ("Paste in place of the open picture", "Ctrl+Shift+V"),
-                    ("Take a screenshot", "Ctrl+A"),
-                    ("Save", "Ctrl+S"),
-                    ("Copy picture", "Ctrl+C"),
-                    ("Open in another app", "Ctrl+M"),
-                    ("Code snippet", "Ctrl+P"),
-                    ("Preferences", "Ctrl+,"),
-                    ("Undo / Redo", "Ctrl+Z / Ctrl+Shift+Z"),
-                    ("Delete selected annotation", "Delete"),
-                    ("Duplicate selected annotation", "Ctrl+D"),
-                    ("Bring to front / send to back", "Ctrl+] / Ctrl+["),
-                    ("Annotation menu", "right-click (Select tool)"),
-                    ("Insert a picture / cut a band out", "I / X"),
-                    ("Crop a picture on the sheet", "double-click"),
-                    ("Crop / reset crop", "Ctrl+R / Ctrl+Shift+R"),
-                    ("Crop frame: a square / about its middle", "hold Shift / Alt"),
-                    ("Zoom in / out / reset", "Ctrl++ / Ctrl+− / Ctrl+0"),
-                    ("Tools", "0–9 or S P T L A R O H C N"),
-                    ("Straight lines, squares", "hold Shift"),
-                    ("Quit", "Ctrl+Q"),
+                    (tr("Open image"), "Ctrl+O"),
+                    (tr("Paste a picture, over the open one"), "Ctrl+V"),
+                    (tr("Paste in place of the open picture"), "Ctrl+Shift+V"),
+                    (tr("Take a screenshot"), "Ctrl+A"),
+                    (tr("Save"), "Ctrl+S"),
+                    (tr("Copy picture"), "Ctrl+C"),
+                    (tr("Open in another app"), "Ctrl+M"),
+                    (tr("Code snippet"), "Ctrl+P"),
+                    (tr("Preferences"), "Ctrl+,"),
+                    (tr("Undo / Redo"), "Ctrl+Z / Ctrl+Shift+Z"),
+                    (tr("Delete selected annotation"), "Delete"),
+                    (tr("Duplicate selected annotation"), "Ctrl+D"),
+                    (tr("Bring to front / send to back"), "Ctrl+] / Ctrl+["),
+                    (tr("Annotation menu"), tr("right-click (Select tool)")),
+                    (tr("Insert a picture / cut a band out"), "I / X"),
+                    (tr("Crop a picture on the sheet"), tr("double-click")),
+                    (tr("Crop / reset crop"), "Ctrl+R / Ctrl+Shift+R"),
+                    (tr("Crop frame: a square / about its middle"), tr("hold Shift / Alt")),
+                    (tr("Zoom in / out / reset"), "Ctrl++ / Ctrl+− / Ctrl+0"),
+                    (tr("Tools"), tr("0–9 or S P T L A R O H C N")),
+                    (tr("Straight lines, squares"), tr("hold Shift")),
+                    (tr("Quit"), "Ctrl+Q"),
                 ]
                 .iter()
                 .map(|(a, b)| format!("{a}\t{b}"))
                 .collect::<Vec<_>>()
                 .join("\n"),
             ),
-            Dialog::Changelog => ("Changelog", String::new()),
+            Dialog::Changelog => (tr("Changelog"), String::new()),
             Dialog::About => (
-                "About",
-                format!(
-                    "{APP_NAME} {}\nMake screenshots ready to share: backgrounds, padding, shadows and annotations.\nWorks on Windows, macOS and Linux.\n\nFonts: Inter (SIL Open Font License), DejaVu Sans Mono, Phosphor icons (MIT).\n\nCopyright (C) 2026 Alexey Lovchikov. Free software under the GNU General Public License, version 3 or later; it comes with no warranty.",
-                    env!("CARGO_PKG_VERSION")
-                ),
+                tr("About"),
+                format!("{APP_NAME} {}\n{}", env!("CARGO_PKG_VERSION"), tr("Make screenshots ready to share: backgrounds, padding, shadows and annotations.\nWorks on Windows, macOS and Linux.\n\nFonts: Inter (SIL Open Font License), DejaVu Sans Mono, Phosphor icons (MIT).\n\nCopyright (C) 2026 Alexey Lovchikov. Free software under the GNU General Public License, version 3 or later; it comes with no warranty.")),
             ),
             Dialog::Ocr { view, .. } => match view {
-                OcrView::Running => ("Text Extraction", "Reading the text…".into()),
-                OcrView::Text(t) => ("Extracted Text", t.clone()),
-                OcrView::Nothing => ("Text Extraction", "No text was found in this picture. If it is written in a language that isn't ticked, tick that language and try again.".into()),
-                OcrView::Failed(e) => ("Text Extraction", e.clone()),
+                OcrView::Running => (tr("Text Extraction"), tr("Reading the text…").into()),
+                OcrView::Text(t) => (tr("Extracted Text"), t.clone()),
+                OcrView::Nothing => (tr("Text Extraction"), tr("No text was found in this picture. If it is written in a language that isn't ticked, tick that language and try again.").into()),
+                OcrView::Failed(e) => (tr("Text Extraction"), e.clone()),
             },
         };
         let ocr_langs: Option<String> = if let Dialog::Ocr { langs, .. } = d { Some(langs.clone()) } else { None };
@@ -4098,15 +4112,15 @@ impl App {
                     if let Some(langs) = &ocr_langs {
                         if !langs.is_empty() {
                             ui.add_space(10.0);
-                            ui.label(egui::RichText::new(format!("Read as: {langs}")).font(regular(12.5)).color(DIM));
+                            ui.label(egui::RichText::new(trf("Read as: {}", &[&langs])).font(regular(12.5)).color(DIM));
                         }
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            if is_ocr_text && ui.add(egui::Button::new(egui::RichText::new("Copy Text").font(bold(14.0))).fill(ACCENT).corner_radius(CornerRadius::same(16)).min_size(vec2(120.0, 34.0))).clicked() {
+                            if is_ocr_text && ui.add(egui::Button::new(egui::RichText::new(tr("Copy Text")).font(bold(14.0))).fill(ACCENT).corner_radius(CornerRadius::same(16)).min_size(vec2(120.0, 34.0))).clicked() {
                                 copy = Some(body.clone());
                             }
-                            if !ocr_running && ui.add(egui::Button::new(egui::RichText::new("Languages…").font(bold(14.0))).fill(BTN).corner_radius(CornerRadius::same(16)).min_size(vec2(120.0, 34.0))).clicked() {
+                            if !ocr_running && ui.add(egui::Button::new(egui::RichText::new(tr("Languages…")).font(bold(14.0))).fill(BTN).corner_radius(CornerRadius::same(16)).min_size(vec2(120.0, 34.0))).clicked() {
                                 to_models = true;
                             }
                         });
@@ -4117,7 +4131,7 @@ impl App {
             if let Some(cb) = self.clipboard.as_mut() {
                 let _ = cb.set_text(t);
             }
-            self.show_toast("Text Copied");
+            self.show_toast(tr("Text Copied"));
         }
         if to_models {
             self.dialog = None;
@@ -4157,7 +4171,7 @@ impl App {
             let painter = ui.painter().clone();
             painter.rect_filled(r, CornerRadius::same(14), Color32::from_rgb(0x24, 0x24, 0x28));
             painter.rect_stroke(r, CornerRadius::same(14), Stroke::new(1.0, Color32::from_rgb(0x44, 0x44, 0x48)), StrokeKind::Inside);
-            painter.text(pos2(r.center().x, r.top() + 24.0), Align2::CENTER_CENTER, "Recognition Languages", bold(15.0), TEXT);
+            painter.text(pos2(r.center().x, r.top() + 24.0), Align2::CENTER_CENTER, tr("Recognition Languages"), bold(15.0), TEXT);
             if round_icon_button(ui, Rect::from_center_size(pos2(r.right() - 28.0, r.top() + 24.0), vec2(26.0, 26.0)), Id::new("models-x"), ic::X, 13.0, false, Some(Color32::from_rgb(0x3a, 0x3a, 0x3e)), true).clicked() {
                 close = true;
             }
@@ -4165,7 +4179,7 @@ impl App {
             let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(egui::Layout::top_down(egui::Align::Min)));
             let ui = &mut ui;
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            ui.label(egui::RichText::new("Skrinchik reads text in a picture with a model for each language. Download the ones you need; the ticked ones are used by Extract text.").font(regular(13.0)).color(DIM));
+            ui.label(egui::RichText::new(tr("Skrinchik reads text in a picture with a model for each language. Download the ones you need; the ticked ones are used by Extract text.")).font(regular(13.0)).color(DIM));
             if let Some(notice) = &self.models_win.notice {
                 egui::Frame::new().fill(Color32::from_rgb(0x4a, 0x3a, 0x1e)).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::symmetric(12, 9)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -4175,7 +4189,7 @@ impl App {
             let search = ui.add(
                 egui::TextEdit::singleline(&mut self.models_win.query)
                     .id(Id::new("models-search"))
-                    .hint_text(egui::RichText::new(format!("{}  Search {} languages", ic::MAGNIFYING_GLASS, models::CATALOG.len())).color(DIM))
+                    .hint_text(egui::RichText::new(trf("{}  Search {} languages", &[&ic::MAGNIFYING_GLASS, &models::CATALOG.len()])).color(DIM))
                     .font(regular(14.0))
                     .desired_width(f32::INFINITY)
                     .margin(egui::Margin::symmetric(10, 8)),
@@ -4196,7 +4210,7 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 if list.is_empty() {
                     ui.add_space(24.0);
-                    ui.vertical_centered(|ui| ui.label(egui::RichText::new("No language matches the search.").font(regular(14.0)).color(DIM)));
+                    ui.vertical_centered(|ui| ui.label(egui::RichText::new(tr("No language matches the search.")).font(regular(14.0)).color(DIM)));
                 }
                 for (i, m) in list.iter().enumerate() {
                     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
@@ -4222,13 +4236,13 @@ impl App {
                         } else {
                             p.rect_stroke(box_r, CornerRadius::same(6), Stroke::new(1.5, if resp.hovered() { TEXT } else { DIM }), StrokeKind::Inside);
                         }
-                        if resp.on_hover_text(if ticked { "Used when extracting text" } else { "Not used when extracting text" }).clicked() {
+                        if resp.on_hover_text(if ticked { tr("Used when extracting text") } else { tr("Not used when extracting text") }).clicked() {
                             toggle = Some(m.code);
                         }
                     }
 
                     let text_x = row.left() + 40.0;
-                    p.text(pos2(text_x, cy - 9.0), Align2::LEFT_CENTER, m.name, regular(14.0), if installed || job.is_some() { TEXT } else { Color32::from_gray(0xd8) });
+                    p.text(pos2(text_x, cy - 9.0), Align2::LEFT_CENTER, tr(m.name), regular(14.0), if installed || job.is_some() { TEXT } else { Color32::from_gray(0xd8) });
                     let second = if m.native.is_empty() { m.code.to_string() } else { format!("{}  ·  {}", m.native, m.code) };
                     p.text(pos2(text_x, cy + 10.0), Align2::LEFT_CENTER, second, regular(12.0), DIM);
 
@@ -4241,17 +4255,17 @@ impl App {
                         p.rect_filled(bar, CornerRadius::same(2), SWITCH_OFF);
                         p.rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * t, bar.height())), CornerRadius::same(2), ACCENT);
                         p.text(pos2(bar.left() - 10.0, cy), Align2::RIGHT_CENTER, format!("{:.0}%", t * 100.0), regular(12.5), DIM);
-                        if round_icon_button(ui, btn_r, Id::new(("model-cancel", m.code)), ic::X, 15.0, false, Some(BTN), true).on_hover_text("Cancel the download").clicked() {
+                        if round_icon_button(ui, btn_r, Id::new(("model-cancel", m.code)), ic::X, 15.0, false, Some(BTN), true).on_hover_text(tr("Cancel the download")).clicked() {
                             cancel = Some(m.code);
                         }
                     } else if installed {
-                        p.text(pos2(row.right() - 46.0, cy), Align2::RIGHT_CENTER, format!("{}  Installed  ·  {}", ic::CHECK_CIRCLE, models::human_size(m.size)), regular(12.5), Color32::from_rgb(0x8f, 0xf0, 0xa4));
-                        if round_icon_button(ui, btn_r, Id::new(("model-del", m.code)), ic::TRASH, 16.0, false, None, true).on_hover_text("Delete this model from the computer").clicked() {
+                        p.text(pos2(row.right() - 46.0, cy), Align2::RIGHT_CENTER, trf("{}  Installed  ·  {}", &[&ic::CHECK_CIRCLE, &models::human_size(m.size)]), regular(12.5), Color32::from_rgb(0x8f, 0xf0, 0xa4));
+                        if round_icon_button(ui, btn_r, Id::new(("model-del", m.code)), ic::TRASH, 16.0, false, None, true).on_hover_text(tr("Delete this model from the computer")).clicked() {
                             delete = Some(m.code);
                         }
                     } else {
                         p.text(pos2(row.right() - 46.0, cy), Align2::RIGHT_CENTER, models::human_size(m.size), regular(12.5), DIM);
-                        if round_icon_button(ui, btn_r, Id::new(("model-get", m.code)), ic::DOWNLOAD_SIMPLE, 16.0, false, Some(BTN), !no_folder).on_hover_text(format!("Download ({})", models::human_size(m.size))).clicked() {
+                        if round_icon_button(ui, btn_r, Id::new(("model-get", m.code)), ic::DOWNLOAD_SIMPLE, 16.0, false, Some(BTN), !no_folder).on_hover_text(trf("Download ({})", &[&models::human_size(m.size)])).clicked() {
                             download = Some(m.code);
                         }
                     }
@@ -4260,16 +4274,16 @@ impl App {
 
             let foot = Rect::from_min_max(pos2(inner.left(), inner.bottom() - footer_h), inner.max);
             let where_to = match &self.tessdata {
-                Some(_) => "Models come from the Tesseract project (tessdata_fast collection).".to_string(),
-                None => "This system gives the app no folder of its own, so models can't be downloaded.".to_string(),
+                Some(_) => tr("Models come from the Tesseract project (tessdata_fast collection).").to_string(),
+                None => tr("This system gives the app no folder of its own, so models can't be downloaded.").to_string(),
             };
-            let folder_w = if self.tessdata.is_some() { 104.0 } else { 0.0 };
+            let folder_w = if self.tessdata.is_some() { (ui.painter().layout_no_wrap(tr("Open Folder").to_string(), bold(15.0), TEXT).size().x + 30.0).max(104.0) } else { 0.0 };
             let galley = ui.painter().layout(where_to, regular(11.5), DIM, foot.width() - folder_w - 10.0);
             ui.painter().galley(pos2(foot.left(), foot.center().y - galley.size().y / 2.0), galley, DIM);
             if self.tessdata.is_some() {
                 let br = Rect::from_min_max(pos2(foot.right() - folder_w, foot.top()), foot.max);
-                let tip = self.tessdata.as_ref().map(|d| format!("The models are kept in {}", d.display())).unwrap_or_default();
-                if pill_button(ui, br, Id::new("models-folder"), "Open Folder", None, BTN, BTN_HOVER, 15.0).on_hover_text(tip).clicked() {
+                let tip = self.tessdata.as_ref().map(|d| trf("The models are kept in {}", &[&d.display()])).unwrap_or_default();
+                if pill_button(ui, br, Id::new("models-folder"), tr("Open Folder"), None, BTN, BTN_HOVER, 15.0).on_hover_text(tip).clicked() {
                     open_folder = true;
                 }
             }
@@ -4301,7 +4315,7 @@ impl App {
             if let Some(dir) = self.tessdata.clone() {
                 let _ = std::fs::create_dir_all(&dir);
                 if !open_with_system(&dir) {
-                    self.show_toast(format!("Models folder: {}", dir.display()));
+                    self.show_toast(trf("Models folder: {}", &[&dir.display()]));
                 }
             }
         }
@@ -4326,7 +4340,7 @@ impl App {
             let painter = ui.painter().clone();
             painter.rect_filled(r, CornerRadius::same(14), Color32::from_rgb(0x24, 0x24, 0x28));
             painter.rect_stroke(r, CornerRadius::same(14), Stroke::new(1.0, Color32::from_rgb(0x44, 0x44, 0x48)), StrokeKind::Inside);
-            painter.text(pos2(r.center().x, r.top() + 24.0), Align2::CENTER_CENTER, "Code Snippet", bold(15.0), TEXT);
+            painter.text(pos2(r.center().x, r.top() + 24.0), Align2::CENTER_CENTER, tr("Code Snippet"), bold(15.0), TEXT);
             if round_icon_button(ui, Rect::from_center_size(pos2(r.right() - 28.0, r.top() + 24.0), vec2(26.0, 26.0)), Id::new("snip-x"), ic::X, 13.0, false, Some(Color32::from_rgb(0x3a, 0x3a, 0x3e)), true).clicked() {
                 close = true;
             }
@@ -4341,7 +4355,7 @@ impl App {
             }
             let r1 = Rect::from_min_size(left.min, vec2(half, 55.0));
             let r2 = Rect::from_min_size(left.min + vec2(0.0, 55.0), vec2(half, 55.0));
-            for (k, (row, label, value)) in [(r1, "Language", snippet::LANGS[self.snippet.lang].name), (r2, "Style", snippet::THEMES[self.snippet.theme].name)].into_iter().enumerate() {
+            for (k, (row, label, value)) in [(r1, tr("Language"), tr(snippet::LANGS[self.snippet.lang].name)), (r2, tr("Style"), tr(snippet::THEMES[self.snippet.theme].name))].into_iter().enumerate() {
                 painter.text(pos2(row.left() + 14.0, row.center().y), Align2::LEFT_CENTER, label, regular(14.0), TEXT);
                 let resp = ui.interact(Rect::from_min_max(pos2(row.center().x - 20.0, row.top() + 6.0), pos2(row.right() - 6.0, row.bottom() - 6.0)), Id::new(("snip-dd", k)), Sense::click());
                 if resp.hovered() {
@@ -4355,8 +4369,8 @@ impl App {
             }
             let s1 = Rect::from_min_size(right.min, vec2(half, 55.0));
             let s2 = Rect::from_min_size(right.min + vec2(0.0, 55.0), vec2(half, 55.0));
-            painter.text(pos2(s1.left() + 14.0, s1.center().y), Align2::LEFT_CENTER, "Window Frame", regular(14.0), TEXT);
-            painter.text(pos2(s2.left() + 14.0, s2.center().y), Align2::LEFT_CENTER, "Line Numbers", regular(14.0), TEXT);
+            painter.text(pos2(s1.left() + 14.0, s1.center().y), Align2::LEFT_CENTER, tr("Window Frame"), regular(14.0), TEXT);
+            painter.text(pos2(s2.left() + 14.0, s2.center().y), Align2::LEFT_CENTER, tr("Line Numbers"), regular(14.0), TEXT);
             switch(ui, pos2(s1.right() - 14.0, s1.center().y), Id::new("snip-frame"), &mut self.snippet.frame);
             switch(ui, pos2(s2.right() - 14.0, s2.center().y), Id::new("snip-lines"), &mut self.snippet.line_numbers);
 
@@ -4368,8 +4382,8 @@ impl App {
             if self.snippet.frame {
                 let hdr = Rect::from_min_size(code_r.min, vec2(code_r.width(), 46.0));
                 painter.rect_filled(hdr, CornerRadius { nw: 12, ne: 12, sw: 0, se: 0 }, th.header);
-                let tr = Rect::from_center_size(hdr.center(), vec2(220.0, 24.0));
-                let mut title_ui = ui.new_child(egui::UiBuilder::new().max_rect(tr));
+                let title_r = Rect::from_center_size(hdr.center(), vec2(220.0, 24.0));
+                let mut title_ui = ui.new_child(egui::UiBuilder::new().max_rect(title_r));
                 title_ui.add(
                     egui::TextEdit::singleline(&mut self.snippet.title)
                         .id(Id::new("snip-title"))
@@ -4410,25 +4424,26 @@ impl App {
             if show_lines {
                 let n_lines = self.snippet.code.split('\n').count();
                 let off = out.state.offset().y;
-                let tr = out.inner.rect;
+                let text_r = out.inner.rect;
                 let lp = painter.with_clip_rect(Rect::from_min_max(pos2(body.left(), ed.top()), pos2(ed.left(), ed.bottom())));
                 for k in 0..n_lines {
-                    let y = tr.top() + off * 0.0 + 2.0 + k as f32 * 18.0 + 9.0;
+                    let y = text_r.top() + off * 0.0 + 2.0 + k as f32 * 18.0 + 9.0;
                     lp.text(pos2(ed.left() - 10.0, y), Align2::RIGHT_CENTER, (k + 1).to_string(), egui::FontId::monospace(13.0), th.line_no);
                 }
             }
 
             let ex = Rect::from_center_size(pos2(r.center().x, r.bottom() - 40.0), vec2(116.0, 44.0));
-            if pill_button(ui, ex, Id::new("snip-export"), "Export", None, ACCENT, ACCENT_HOVER, 22.0).clicked() {
+            if pill_button(ui, ex, Id::new("snip-export"), tr("Export"), None, ACCENT, ACCENT_HOVER, 22.0).clicked() {
                 export = true;
             }
             if let Some(k) = self.snippet.pop {
                 let anchor = if k == 0 { r1.right_bottom() } else { r2.right_bottom() };
-                let items: Vec<&str> = if k == 0 { snippet::LANGS.iter().map(|l| l.name).collect() } else { snippet::THEMES.iter().map(|t| t.name).collect() };
+                let items: Vec<&str> = if k == 0 { snippet::LANGS.iter().map(|l| tr(l.name)).collect() } else { snippet::THEMES.iter().map(|t| tr(t.name)).collect() };
                 let mut chosen = None;
-                let pr = egui::Area::new(Id::new("snip-pop")).order(egui::Order::Tooltip).fixed_pos(anchor + vec2(-170.0, 2.0)).show(&ctx, |ui| {
+                let pop_w = menu_width(ui, items.iter().map(|it| (*it, "")), 0.0, 160.0);
+                let pr = egui::Area::new(Id::new("snip-pop")).order(egui::Order::Tooltip).fixed_pos(anchor + vec2(-pop_w - 10.0, 2.0)).show(&ctx, |ui| {
                     egui::Frame::new().fill(POPOVER).corner_radius(CornerRadius::same(10)).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-                        ui.set_width(160.0);
+                        ui.set_width(pop_w);
                         for (i, it) in items.iter().enumerate() {
                             if menu_item(ui, it, "") {
                                 chosen = Some(i);
@@ -4461,7 +4476,7 @@ impl App {
                 line_numbers: self.snippet.line_numbers,
             });
             self.snippet.open = false;
-            self.set_image(img, format!("Snippet {}", clock_now()), "Code Snippet".into(), None);
+            self.set_image(img, trf("Snippet {}", &[&clock_now()]), tr("Code Snippet").into(), None);
             if self.settings.mode == BgMode::None {
                 self.settings.mode = BgMode::Gradient;
             }
@@ -4532,6 +4547,13 @@ fn shape_color(s: &Shape) -> Option<Color32> {
         Shape::Pen { color, .. } | Shape::Highlight { color, .. } | Shape::Line { color, .. } | Shape::Arrow { color, .. } | Shape::Rect { color, .. } | Shape::Oval { color, .. } | Shape::Text { color, .. } | Shape::Number { color, .. } => Some(*color),
         Shape::Censor { .. } | Shape::Image { .. } => None,
     }
+}
+
+/// The width a menu needs for its rows of a label and a key, each as `menu_item` draws it:
+/// no narrower than `least`. `lead` is the room an icon takes before the label.
+fn menu_width<'a>(ui: &Ui, rows: impl Iterator<Item = (&'a str, &'a str)>, lead: f32, least: f32) -> f32 {
+    let wide = |text: &str, size: f32| ui.painter().layout_no_wrap(text.to_string(), regular(size), TEXT).size().x;
+    rows.map(|(label, key)| lead + 10.0 + wide(label, 14.0) + if key.is_empty() { 10.0 } else { 24.0 + wide(key, 12.5) + 10.0 }).fold(least, f32::max).ceil()
 }
 
 fn menu_item(ui: &mut Ui, label: &str, key: &str) -> bool {
@@ -4669,12 +4691,12 @@ fn sized_by_slider(s: &Shape, size: f32, px: f32) -> Option<f32> {
 /// What a look of the edges of a cut is called: for the program and for the user.
 fn cut_edge_name(edge: CutEdge) -> (&'static str, &'static str) {
     match edge {
-        CutEdge::Straight => ("cut-straight", "Join the two parts with no trace"),
-        CutEdge::Gap => ("cut-gap", "Leave straight edges and a gap"),
-        CutEdge::Torn => ("cut-torn", "Leave torn edges and a gap"),
-        CutEdge::Zigzag => ("cut-zigzag", "Leave edges cut in teeth and a gap"),
-        CutEdge::Wave => ("cut-wave", "Leave wavy edges and a gap"),
-        CutEdge::Frayed => ("cut-frayed", "Leave frayed edges and a gap"),
+        CutEdge::Straight => ("cut-straight", tr("Join the two parts with no trace")),
+        CutEdge::Gap => ("cut-gap", tr("Leave straight edges and a gap")),
+        CutEdge::Torn => ("cut-torn", tr("Leave torn edges and a gap")),
+        CutEdge::Zigzag => ("cut-zigzag", tr("Leave edges cut in teeth and a gap")),
+        CutEdge::Wave => ("cut-wave", tr("Leave wavy edges and a gap")),
+        CutEdge::Frayed => ("cut-frayed", tr("Leave frayed edges and a gap")),
     }
 }
 

@@ -4,6 +4,7 @@
 //! which `make release-all` runs. Only the small Markdown subset it writes is understood:
 //! `#`, `##`, `###` headings, `- ` items, `**bold**`, `` `code` `` and blank lines.
 
+use crate::i18n::{tr, trf};
 use crate::widgets::*;
 use egui::{Color32, CornerRadius, FontId, RichText, Stroke, TextFormat, Ui, text::LayoutJob};
 
@@ -123,20 +124,20 @@ fn lines(ui: &mut Ui, lines: Vec<Line<'_>>) {
                 first = false;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    ui.label(RichText::new(format!("Version {v}")).font(bold(17.0)).color(TEXT));
+                    ui.label(RichText::new(trf("Version {}", &[&v])).font(bold(17.0)).color(TEXT));
                     if !date.is_empty() {
                         ui.label(RichText::new(date).font(regular(13.0)).color(DIM));
                     }
                     if v == current {
                         egui::Frame::new().fill(ACCENT).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::symmetric(7, 1)).show(ui, |ui| {
-                            ui.label(RichText::new("current").font(semibold(11.5)).color(Color32::WHITE));
+                            ui.label(RichText::new(tr("current")).font(semibold(11.5)).color(Color32::WHITE));
                         });
                     }
                 });
             }
             Line::Group(g) => {
                 ui.add_space(4.0);
-                ui.label(RichText::new(g).font(semibold(13.5)).color(DIM));
+                ui.label(RichText::new(tr(g)).font(semibold(13.5)).color(DIM));
             }
             Line::Item(t) => {
                 ui.horizontal_top(|ui| {

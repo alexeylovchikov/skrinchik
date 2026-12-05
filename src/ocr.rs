@@ -1,5 +1,6 @@
 //! Text recognition with the Tesseract engine that is built into the program.
 
+use crate::i18n::{tr, trf};
 use crate::models;
 use image::RgbaImage;
 use std::path::Path;
@@ -51,7 +52,7 @@ pub fn tidy(text: &str) -> String {
 /// Slow: call it off the UI thread.
 pub fn recognize(img: &RgbaImage, tessdata: &Path, langs: &[&str]) -> Result<String, String> {
     if langs.is_empty() {
-        return Err("No language is chosen.".into());
+        return Err(tr("No language is chosen.").into());
     }
     if img.width() == 0 || img.height() == 0 {
         return Ok(String::new());
@@ -60,12 +61,12 @@ pub fn recognize(img: &RgbaImage, tessdata: &Path, langs: &[&str]) -> Result<Str
     // broken one, so each is looked at first.
     for code in langs {
         if !models::looks_like_model(&models::model_path(tessdata, code)) {
-            let name = models::find(code).map_or(*code, |m| m.name);
-            return Err(format!("The {name} model is missing or damaged. Delete it and download it again."));
+            let name = models::find(code).map_or(*code, |m| tr(m.name));
+            return Err(trf("The {} model is missing or damaged. Delete it and download it again.", &[&name]));
         }
     }
     let Some(dir) = tessdata.to_str() else {
-        return Err(format!("The models folder has a name the recognition engine cannot use: {}", tessdata.display()));
+        return Err(trf("The models folder has a name the recognition engine cannot use: {}", &[&tessdata.display()]));
     };
     let page = prepare(img);
     let (w, h) = (page.width as i32, page.height as i32);
@@ -73,16 +74,16 @@ pub fn recognize(img: &RgbaImage, tessdata: &Path, langs: &[&str]) -> Result<Str
         let mut msg = format!("{what}: {e}.");
         if cfg!(windows) && !dir.is_ascii() {
             // The program's manifest makes such paths work from Windows 10 version 1903 on.
-            msg.push_str(&format!(" The models folder ({dir}) has letters outside the basic Latin alphabet in its path, which the engine cannot open on older versions of Windows; set SKRINCHIK_DATA_DIR to a folder with a plain path."));
+            msg.push_str(&trf(" The models folder ({}) has letters outside the basic Latin alphabet in its path, which the engine cannot open on older versions of Windows; set SKRINCHIK_DATA_DIR to a folder with a plain path.", &[&dir]));
         }
         msg
     };
     let api = TesseractAPI::new();
-    api.init(dir, &language_arg(langs)).map_err(|e| fail("The recognition engine could not load the language models", e))?;
-    api.set_image(&page.rgb, w, h, 3, w * 3).map_err(|e| fail("The picture could not be handed to the recognition engine", e))?;
+    api.init(dir, &language_arg(langs)).map_err(|e| fail(tr("The recognition engine could not load the language models"), e))?;
+    api.set_image(&page.rgb, w, h, 3, w * 3).map_err(|e| fail(tr("The picture could not be handed to the recognition engine"), e))?;
     // Screenshots carry no resolution; without one the engine guesses and warns.
     let _ = api.set_source_resolution(144);
-    let text = api.get_utf8_text().map_err(|e| fail("Recognition failed", e))?;
+    let text = api.get_utf8_text().map_err(|e| fail(tr("Recognition failed"), e))?;
     Ok(tidy(&text))
 }
 

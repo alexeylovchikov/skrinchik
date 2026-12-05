@@ -6,6 +6,7 @@
 //! installs the MSI without questions and starts Skrinchik again. Elsewhere the release page
 //! is opened in the browser.
 
+use crate::i18n::{tr, trf};
 use crate::json::Json;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -87,9 +88,9 @@ fn agent() -> ureq::Agent {
 /// What went wrong with a request, in words for the window.
 fn net_error(e: ureq::Error) -> String {
     match e {
-        ureq::Error::StatusCode(403 | 429) => "GitHub answers too many requests from this network for now; try later".into(),
-        ureq::Error::StatusCode(404) => "no release is published yet".into(),
-        ureq::Error::StatusCode(c) => format!("the server answered {c}"),
+        ureq::Error::StatusCode(403 | 429) => tr("GitHub answers too many requests from this network for now; try later").into(),
+        ureq::Error::StatusCode(404) => tr("no release is published yet").into(),
+        ureq::Error::StatusCode(c) => trf("the server answered {}", &[&c]),
         other => other.to_string(),
     }
 }
@@ -105,7 +106,7 @@ pub fn fetch(api: &str) -> Result<Release, String> {
         .map_err(net_error)?;
     let mut answer = String::new();
     response.body_mut().as_reader().take(4 * 1024 * 1024).read_to_string(&mut answer).map_err(|e| e.to_string())?;
-    crate::json::parse(&answer).as_ref().and_then(release_from).ok_or_else(|| "the answer names no release of Skrinchik".to_string())
+    crate::json::parse(&answer).as_ref().and_then(release_from).ok_or_else(|| tr("the answer names no release of Skrinchik").to_string())
 }
 
 /// How the running program was installed, as far as it can be told.
@@ -266,7 +267,7 @@ fn download(url: &str, dest: &Path, coming: &dyn Fn(u64)) -> Result<String, Stri
         };
         got += n as u64;
         if got > MAX_PACKAGE {
-            return Err("the download is larger than any package of the program".into());
+            return Err(tr("the download is larger than any package of the program").into());
         }
         sum.update(&buf[..n]);
         file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
@@ -347,8 +348,8 @@ fn other_windows(exe: &Path) -> Result<u32, String> {
     let cmd = other_windows_command(exe, std::process::id());
     let mut c = std::process::Command::new(&cmd[0]);
     no_console(&mut c);
-    let out = c.args(&cmd[1..]).output().map_err(|e| format!("could not run PowerShell: {e}"))?;
-    String::from_utf8_lossy(&out.stdout).trim().parse().map_err(|_| "could not tell whether other Skrinchik windows are open".to_string())
+    let out = c.args(&cmd[1..]).output().map_err(|e| trf("could not run PowerShell: {}", &[&e]))?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().map_err(|_| tr("could not tell whether other Skrinchik windows are open").to_string())
 }
 
 /// Where the script leaves msiexec's code and its log.
@@ -376,11 +377,11 @@ pub fn take_failed_msi() -> Option<(i32, PathBuf)> {
 /// Windows: write the script next to the MSI and have it run as administrator.
 fn hand_over(msi: &Path, step: &dyn Fn(Step)) {
     let (Some((result, log)), Ok(exe)) = (msi_result_files(), std::env::current_exe()) else {
-        return step(Step::Failed("no folder to download to".into()));
+        return step(Step::Failed(tr("no folder to download to").into()));
     };
     match other_windows(&exe) {
         Ok(0) => {}
-        Ok(_) => return step(Step::Failed("other Skrinchik windows are open; close them first".into())),
+        Ok(_) => return step(Step::Failed(tr("other Skrinchik windows are open; close them first").into())),
         Err(e) => return step(Step::Failed(e)),
     }
     let _ = std::fs::remove_file(&result);
@@ -397,9 +398,9 @@ fn hand_over(msi: &Path, step: &dyn Fn(Step)) {
     no_console(&mut c);
     match c.args(&cmd[1..]).output() {
         Ok(out) if out.status.success() => step(Step::HandedOver),
-        Ok(out) if out.status.code() == Some(1223) => step(Step::Failed("the installation was cancelled".into())),
-        Ok(out) => step(Step::Failed(format!("PowerShell ended with code {}", out.status.code().unwrap_or(-1)))),
-        Err(e) => step(Step::Failed(format!("could not run PowerShell: {e}"))),
+        Ok(out) if out.status.code() == Some(1223) => step(Step::Failed(tr("the installation was cancelled").into())),
+        Ok(out) => step(Step::Failed(trf("PowerShell ended with code {}", &[&out.status.code().unwrap_or(-1)]))),
+        Err(e) => step(Step::Failed(trf("could not run PowerShell: {}", &[&e]))),
     }
 }
 
@@ -407,12 +408,12 @@ fn hand_over(msi: &Path, step: &dyn Fn(Step)) {
 /// to install.
 pub fn prepare(r: &Release, pack: Pack, step: &dyn Fn(Step)) -> Result<PathBuf, String> {
     let (Some((name, url)), Some((_, sums_url))) = (r.asset_for(pack), r.assets.iter().find(|(n, _)| n == SUMS)) else {
-        return Err("the release has no package or no checksums for this system".into());
+        return Err(tr("the release has no package or no checksums for this system").into());
     };
     if !plain_name(name) {
-        return Err("the package has an unexpected name".into());
+        return Err(tr("the package has an unexpected name").into());
     }
-    let dir = download_dir().ok_or("no folder to download to")?;
+    let dir = download_dir().ok_or(tr("no folder to download to"))?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     step(Step::Downloading(0));
     let file = dir.join(name);
@@ -420,8 +421,8 @@ pub fn prepare(r: &Release, pack: Pack, step: &dyn Fn(Step)) -> Result<PathBuf, 
     let got = download(url, &file, &|n| step(Step::Downloading(n)));
     step(Step::Checking);
     let checked = got.and_then(|sum| {
-        let want = sum_for(&text_at(sums_url)?, name).ok_or("SHA256SUMS.txt does not list the package")?;
-        if sum == want { Ok(()) } else { Err("the downloaded package does not match its checksum".to_string()) }
+        let want = sum_for(&text_at(sums_url)?, name).ok_or(tr("SHA256SUMS.txt does not list the package"))?;
+        if sum == want { Ok(()) } else { Err(tr("the downloaded package does not match its checksum").to_string()) }
     });
     if let Err(e) = checked {
         let _ = std::fs::remove_file(&file);
@@ -434,7 +435,7 @@ pub fn prepare(r: &Release, pack: Pack, step: &dyn Fn(Step)) -> Result<PathBuf, 
 /// `step`. Runs on a thread.
 pub fn install(r: &Release, pack: Pack, step: &dyn Fn(Step)) {
     if !can_install(pack) {
-        return step(Step::Failed("this system has no installer for it".into()));
+        return step(Step::Failed(tr("this system has no installer for it").into()));
     }
     match prepare(r, pack, step) {
         Ok(file) => hand_over(&file, step),

@@ -109,7 +109,7 @@ mod imp {
                 }
             }
         }
-        Err("no screenshot tool answered".into())
+        Err(crate::i18n::tr("no screenshot tool answered").into())
     }
 
     pub fn capture(_near: Option<(i32, i32)>) -> Result<Capture, String> {
@@ -118,7 +118,7 @@ mod imp {
             Err(portal_err) => {
                 let tmp = std::env::temp_dir().join(format!("skrinchik-capture-{}.png", std::process::id()));
                 let _ = std::fs::remove_file(&tmp);
-                cli(&tmp).map_err(|e| format!("Screen capture failed ({portal_err}; {e})"))?;
+                cli(&tmp).map_err(|e| crate::i18n::trf("Screen capture failed ({}; {})", &[&portal_err, &e]))?;
                 tmp
             }
         };
@@ -191,7 +191,7 @@ mod imp {
 mod imp {
     use super::*;
     pub fn capture(_near: Option<(i32, i32)>) -> Result<Capture, String> {
-        Err("Screen capture is not supported on this system".into())
+        Err(crate::i18n::tr("Screen capture is not supported on this system").into())
     }
 }
 
