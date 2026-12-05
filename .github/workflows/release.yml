@@ -1,10 +1,12 @@
-# A version tag (vX.Y.Z, made by `make release-all` and pushed) builds the Windows program,
-# packs it into an installer and a zip and publishes them as a GitHub release, with the section
-# of that version from the changelog as its description. Started by hand (Actions → Release →
-# Run workflow) it only builds: the files stay with the run and nothing is published.
+# A version tag (vX.Y.Z, made by `make release-all` and pushed) builds the packages — RPM for
+# RHEL 9 and 10, deb, AppImage, and the Windows installer and zip — and publishes them as a
+# GitHub release, with the section of that version from the changelog as its description.
+# Started by hand (Actions → Release → Run workflow) it only builds: the files stay with the
+# run and nothing is published.
 #
-# Only Windows packages for now. A Linux package later is one more job that uploads its file
-# as an artifact, plus its name in `needs` of `publish`.
+# The Linux packages are made by the same scripts as `make dist`. One more package is one more
+# job that uploads its file as an artifact named `package-…`, plus its name in `needs` of
+# `publish`.
 name: Release
 
 on:
@@ -17,8 +19,114 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # The packaging scripts build right here instead of starting a container of their own.
+  SKRINCHIK_IN_CONTAINER: "1"
+
+# Every job compiles the text recognition engine (Tesseract and Leptonica) from source, which
+# is why each one installs CMake, make and a C++ compiler.
 
 jobs:
+  rpm:
+    name: RPM for RHEL ${{ matrix.rhel }}
+    runs-on: ubuntu-latest
+    container: registry.access.redhat.com/ubi${{ matrix.rhel }}/ubi
+    strategy:
+      matrix:
+        rhel: [9, 10]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tools
+        run: |
+          dnf install -y -q gcc gcc-c++ make cmake rpm-build findutils
+          curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build the package
+        run: sh packaging/build-rpm.sh
+      # What the package says about itself and holds, then the package installed here: every
+      # library the program is linked with has to be found.
+      - name: Check the package
+        run: |
+          rpm=$(ls dist/*.el${{ matrix.rhel }}.x86_64.rpm)
+          rpm -qpi "$rpm"
+          rpm -qpR "$rpm"
+          rpm -qplv "$rpm"
+          dnf install -y -q "$rpm"
+          ldd /usr/bin/skrinchik | tee libraries.txt
+          if grep -q 'not found' libraries.txt; then exit 1; fi
+          test -f /usr/share/applications/skrinchik.desktop
+          test -f /usr/share/licenses/skrinchik/LICENSE
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-rpm-el${{ matrix.rhel }}
+          path: dist/*.rpm
+          if-no-files-found: error
+
+  # Compiled on Ubuntu 22.04 so the package also installs on Debian 12.
+  deb:
+    name: Debian and Ubuntu package
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tools
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gcc g++ libc6-dev make cmake curl ca-certificates
+          curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build the package
+        run: sh packaging/build-deb.sh
+      # The package installed here with what it depends on: every library the program is
+      # linked with has to be found.
+      - name: Check the package
+        run: |
+          deb=$(ls dist/*.deb)
+          dpkg-deb --contents "$deb"
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "./$deb"
+          ldd /usr/bin/skrinchik | tee libraries.txt
+          if grep -q 'not found' libraries.txt; then exit 1; fi
+          test -f /usr/share/applications/skrinchik.desktop
+          test -f /usr/share/doc/skrinchik/copyright
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-deb
+          path: dist/*.deb
+          if-no-files-found: error
+
+  # Compiled on RHEL 8 so the one file also starts on older systems. Its own compiler is too
+  # old for Tesseract; the script uses the newer one installed beside it (gcc-toolset-14).
+  appimage:
+    name: AppImage
+    runs-on: ubuntu-latest
+    container: registry.access.redhat.com/ubi8/ubi
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tools
+        run: |
+          dnf install -y -q gcc gcc-c++ make cmake findutils file gcc-toolset-14-gcc gcc-toolset-14-gcc-c++
+          curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build the AppImage
+        run: sh packaging/build-appimage.sh
+      # Unpacked again: the program is inside with its licences, and asks for no C library
+      # newer than the one of RHEL 8 (2.28).
+      - name: Check the AppImage
+        run: |
+          file=$(ls "$PWD"/dist/*.AppImage)
+          mkdir unpacked && cd unpacked
+          "$file" --appimage-extract >/dev/null
+          ls -l squashfs-root squashfs-root/usr/bin squashfs-root/usr/share/licenses/skrinchik
+          ldd squashfs-root/usr/bin/skrinchik | tee libraries.txt
+          if grep -q 'not found' libraries.txt; then exit 1; fi
+          newest=$(objdump -T squashfs-root/usr/bin/skrinchik | grep -o 'GLIBC_2\.[0-9]*' | sort -u -t. -k2 -n | tail -n 1)
+          echo "The newest C library asked for: $newest"
+          test "${newest#GLIBC_2.}" -le 28
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-appimage
+          path: dist/*.AppImage
+          if-no-files-found: error
+
   # The program is compiled on Windows with the same compiler as in CI, where its tests run:
   # Tesseract and Leptonica are C and C++ compiled from source, and this is the build of them
   # that is known to work. The C runtime is linked in (.cargo/config.toml), so the program
@@ -116,25 +224,65 @@ jobs:
           ( cd dist && sha256sum * )
       - uses: actions/upload-artifact@v7
         with:
-          name: windows
+          name: package-windows
           path: |
             dist/*.msi
             dist/*.zip
           if-no-files-found: error
 
+  # One program for Apple silicon and Intel. Signed "ad hoc" only: no Apple certificate.
+  # Switched off: the program is neither used nor tested on macOS yet, and this job and
+  # packaging/build-macos.sh have never been run. To try it, drop the `if`; once it works, put
+  # `macos` into `needs` of `publish`.
+  macos:
+    name: macOS application
+    if: false
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tools
+        run: |
+          uname -m && sw_vers
+          rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build the application and the .dmg
+        run: sh packaging/build-macos.sh
+      # Both architectures are inside, the signature holds and the .dmg opens.
+      - name: Check what was built
+        run: |
+          dmg=$(ls dist/*.dmg)
+          hdiutil attach -quiet -nobrowse -readonly -mountpoint /tmp/skrinchik-dmg "$dmg"
+          app=/tmp/skrinchik-dmg/Skrinchik.app
+          ls -la /tmp/skrinchik-dmg "$app/Contents" "$app/Contents/Resources"
+          lipo -archs "$app/Contents/MacOS/skrinchik" | tee archs.txt
+          grep -q arm64 archs.txt && grep -q x86_64 archs.txt
+          codesign --verify --deep --strict --verbose=2 "$app"
+          plutil -lint "$app/Contents/Info.plist"
+          sips -g pixelWidth "$app/Contents/Resources/Skrinchik.icns"
+          hdiutil detach -quiet /tmp/skrinchik-dmg || true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-macos
+          path: dist/*.dmg
+          if-no-files-found: error
+
   publish:
     name: Publish the release
     runs-on: ubuntu-latest
-    needs: [windows]
+    needs: [rpm, deb, appimage, windows]
     if: github.ref_type == 'tag'
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
+      # Only the packages: the Windows program on its own (`windows-exe`) is not a file of
+      # the release.
       - uses: actions/download-artifact@v8
         with:
-          name: windows
+          pattern: package-*
           path: dist
+          merge-multiple: true
+      - name: What was built
+        run: ls -l dist
       - name: Checksums and notes
         run: |
           version="${GITHUB_REF_NAME#v}"

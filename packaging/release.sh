@@ -37,7 +37,7 @@ fi
 [ -z "$(git status --porcelain)" ] || die "there are uncommitted changes; commit or stash them first"
 git symbolic-ref -q HEAD >/dev/null || die "not on a branch (detached HEAD)"
 
-files="Cargo.toml Cargo.lock CHANGELOG.md"
+files="Cargo.toml Cargo.lock packaging/rpm/skrinchik.spec CHANGELOG.md"
 # If anything below fails, put the version files and the changelog back as they were.
 trap 'git checkout -- $files 2>/dev/null; echo "release: stopped, the version and CHANGELOG.md were put back" >&2' EXIT
 

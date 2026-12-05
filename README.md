@@ -135,6 +135,29 @@ The name is the Russian diminutive of "screenshot".
   at a folder with a plain path there.
 - macOS — not supported for now: the code is there, but it is neither built nor tested.
 
+## Installing on Linux
+
+Download the file for your system from the
+[releases page](https://github.com/alexeylovchikov/skrinchik/releases) (all are for 64-bit
+x86 processors):
+
+- `skrinchik-<version>-<release>.el10.x86_64.rpm` — RHEL 10 and compatible systems;
+  `…el9.x86_64.rpm` — RHEL 9 and compatible. Install with `sudo dnf install ./<file>`.
+- `skrinchik_<version>-<release>_amd64.deb` — Debian 12 and newer, Ubuntu 22.04 and newer.
+  Install with `sudo apt install ./<file>`.
+- `skrinchik-<version>-x86_64.AppImage` — one file for most other systems (glibc 2.28 or
+  newer). Make it executable (`chmod +x <file>`) and start it; nothing is installed.
+
+The RPM and deb packages put the program into the applications menu with its icon and add it
+to "Open With" for pictures; remove them with `dnf remove skrinchik` or `apt remove skrinchik`.
+`SHA256SUMS.txt` on the same page holds the checksums of the files (`sha256sum <file>` prints
+the one to compare). Language models for text recognition are not in the packages: the
+program downloads the ones you ask for (see [Text extraction](#text-extraction)).
+
+The packages are new. Each is built on the oldest system it is for (RHEL 9, RHEL 10,
+Ubuntu 22.04, and RHEL 8 for the AppImage) and checked there as far as installing it and
+finding every library the program is linked with; none has been in daily use yet.
+
 ## Installing on Windows
 
 Download one of the two files of the latest version from the
@@ -178,10 +201,10 @@ on Linux, `~/Library/Application Support/tesseract-rs` on macOS, `%APPDATA%\tess
 Windows (set `TESSERACT_RS_CACHE_DIR` to choose another one). No language models are
 downloaded during the build.
 
-### Installing on Linux
+### Installing a build of your own on Linux
 
-To get the program into the applications menu with its icon (on Wayland this is also what
-gives the window its icon):
+To get a program you built yourself into the applications menu with its icon (on Wayland this
+is also what gives the window its icon; the packages do the same):
 
 ```bash
 cargo build --release
@@ -200,25 +223,46 @@ git push && git push origin v<version>
 ```
 
 `make release-all` (`packaging/release.sh`) needs a clean working tree. It raises the version
-in `Cargo.toml` and `Cargo.lock`, has [Claude Code](https://claude.com/claude-code) write the
+in `Cargo.toml` and `Cargo.lock` (the release number of the packages starts again at 1), has [Claude Code](https://claude.com/claude-code) write the
 section of that version in [CHANGELOG.md](CHANGELOG.md) from the commits made since the last
-release (the rules are in `.claude/skills/changelog/SKILL.md`), commits both and tags the
+release (the rules are in `.claude/skills/changelog/SKILL.md`), commits these and tags the
 commit `v<version>`. It pushes nothing. To release the version that is already in
 `Cargo.toml`, name it: `make release-all BUMP=0.1.0`. `make changelog` only updates the
 changelog, and `make` lists the other commands. If the dependencies have changed, write the
 list of their licences again before the release: `make notices`.
 
-The pushed tag starts [`.github/workflows/release.yml`](.github/workflows/release.yml): it
-compiles `skrinchik.exe` on Windows, packs it into the installer and the zip
-(`packaging/build-windows.sh`, with [wixl](https://wiki.gnome.org/msitools) on Linux; the
-installer is described in `packaging/windows/skrinchik.wxs`) and publishes both with
-`SHA256SUMS.txt` as a GitHub release, with the changelog section as its description. It
-refuses a tag that does not match the version in `Cargo.toml`.
+The pushed tag starts [`.github/workflows/release.yml`](.github/workflows/release.yml), which
+builds the packages and publishes them with `SHA256SUMS.txt` as a GitHub release, with the
+changelog section as its description. It refuses a tag that does not match the version in
+`Cargo.toml`. What it builds:
+
+- the RPM packages for RHEL 9 and 10 (`packaging/build-rpm.sh`, described in
+  `packaging/rpm/skrinchik.spec`), each in a container of that system;
+- the Debian and Ubuntu package (`packaging/build-deb.sh`, described in
+  `packaging/deb/control`), in an Ubuntu 22.04 container;
+- the AppImage (`packaging/build-appimage.sh`), compiled in a RHEL 8 container so that it
+  also starts on older systems;
+- `skrinchik.exe`, compiled on Windows and packed into the installer and the zip
+  (`packaging/build-windows.sh`, with [wixl](https://wiki.gnome.org/msitools) on Linux; the
+  installer is described in `packaging/windows/skrinchik.wxs`).
 
 To get the packages without publishing anything, start the workflow by hand: Actions →
-Release → Run workflow. The installer and the zip are then kept with that run as the
-artifact `windows`. With a `skrinchik.exe` built on Windows at hand,
+Release → Run workflow. They are then kept with that run as the artifacts `package-…`.
+
+The Linux packages can also be built on your own computer, into `dist/`: `make dist` builds
+the RHEL 10 package right here (`make rpm-el10`, on RHEL 10) and the RHEL 9 package, the deb
+and the AppImage in containers (`make rpm-el9`, `make deb`, `make appimage`), which needs
+podman or docker. `make rpm-el8` builds one package for RHEL 8 that also installs on 9 and
+10. The first build for each system downloads a Rust toolchain into its container image and
+compiles Tesseract, so it takes a while; what was compiled is kept under `target/`. The RPM
+and deb packages carry a release number after the version (`-1`), written in the spec:
+`make bump-release` raises it to pack the same version again, and a new version starts it
+again at 1. With a `skrinchik.exe` built on Windows at hand,
 `make windows EXE=path/to/skrinchik.exe` packs it on Linux into `dist/`.
+
+`packaging/build-macos.sh` (`make macos`, on a Mac only) is meant to build a `.dmg` with the
+application for Apple silicon and Intel, and the workflow has a job for it, switched off. Both
+are written but have never been run: macOS is not supported yet.
 
 ## Text extraction
 

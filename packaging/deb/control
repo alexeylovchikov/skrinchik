@@ -1,0 +1,16 @@
+Package: skrinchik
+Version: @VERSION@
+Architecture: amd64
+Maintainer: Alexey Lovchikov <9040295+alexeylovchikov@users.noreply.github.com>
+Installed-Size: @SIZE@
+Depends: libc6 (>= 2.35), libgcc-s1, libstdc++6 (>= 11), libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libxkbcommon0, libxkbcommon-x11-0, libgl1, libegl1
+Recommends: libwayland-client0, libwayland-cursor0, libwayland-egl1, xdg-desktop-portal
+Section: graphics
+Priority: optional
+Homepage: https://github.com/alexeylovchikov/skrinchik
+Description: Screenshot beautifier: backgrounds, annotations and text recognition
+ Skrinchik puts a screenshot or any other picture on a background, lets you
+ crop, cut and annotate it, reads the text in it and saves the result or
+ copies it to the clipboard. It also renders a piece of code as a picture.
+ Language models for text recognition are not in the package: the program
+ downloads the ones you ask for.

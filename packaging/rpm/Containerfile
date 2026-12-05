@@ -1,0 +1,12 @@
+# Build environment for the RHEL package. By default RHEL 8 (UBI) so the program also runs on
+# RHEL 9 and 10; build with --build-arg BASE=registry.access.redhat.com/ubi9/ubi for an .el9 package.
+# The text recognition engine (Tesseract) is C++17 compiled from source with CMake. The compiler
+# of RHEL 8 is too old for it, so there a newer one is installed beside it (gcc-toolset-14);
+# packaging/build-rpm.sh and build-appimage.sh put it on the PATH when they find it.
+ARG BASE=registry.access.redhat.com/ubi8/ubi
+FROM $BASE
+RUN dnf install -y gcc gcc-c++ make cmake rpm-build findutils file \
+ && if [ "$(rpm -E %rhel)" = 8 ]; then dnf install -y gcc-toolset-14-gcc gcc-toolset-14-gcc-c++; fi \
+ && dnf clean all \
+ && curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+ENV PATH=/root/.cargo/bin:$PATH
