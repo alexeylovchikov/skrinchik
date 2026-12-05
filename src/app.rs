@@ -2786,7 +2786,7 @@ impl App {
         // on whole screen pixels, or a picture at its real size comes out blurred
         let min = ((center - size / 2.0).to_vec2() * ppp).round() / ppp;
         self.img_rect = Rect::from_min_size(min.to_pos2(), size);
-        if self.crop_mode.is_some() && self.sheet.a() < 255 {
+        if self.sheet.a() < 255 {
             // a clear sheet is shown as a chequered one, to tell it from a dark picture
             checker(ui, self.img_rect.intersect(area), 9.0, 0);
         }
@@ -3269,9 +3269,9 @@ impl App {
         let label = format!("{} × {}", (rect[2].round() - rect[0].round()).max(1.0), (rect[3].round() - rect[1].round()).max(1.0));
         painter.text(r.center_top() + vec2(0.0, -14.0), Align2::CENTER_CENTER, label, semibold(13.0), TEXT);
 
-        // the buttons, with the colour of the sheet at their right
+        // the buttons
         let cy = area.bottom() - 35.0;
-        let cx = area.center().x - 64.0;
+        let cx = area.center().x;
         let confirm = Rect::from_center_size(pos2(cx, cy), vec2(120.0, 40.0));
         if pill_button(ui, confirm, Id::new("crop-ok"), tr("Confirm"), Some(ic::CHECK), ACCENT, ACCENT_HOVER, 20.0).clicked() {
             self.apply_crop();
@@ -3287,24 +3287,6 @@ impl App {
         if pill_button(ui, back, Id::new("crop-back"), "", Some(ic::X), PILL, BTN, 20.0).on_hover_text(tr("Leave crop (Esc)")).clicked() {
             self.toggle_crop();
             return;
-        }
-        let group = Rect::from_min_size(pos2(cx + 142.0, cy - 20.0), vec2(116.0, 40.0));
-        ui.painter().rect_filled(group, CornerRadius::same(20), PILL);
-        let _ = ui.interact(group, Id::new("crop-sheet"), Sense::click());
-        let dot = |k: f32| pos2(group.left() + 24.0 + k * 34.0, cy);
-        let sheet = self.sheet;
-        if color_dot(ui, dot(0.0), 11.0, Id::new("sheet-white"), Color32::WHITE, sheet == Color32::WHITE, true).on_hover_text(tr("White where the sheet is larger than the picture")).clicked() {
-            self.sheet = Color32::WHITE;
-            self.dirty = true;
-        }
-        if color_dot(ui, dot(1.0), 11.0, Id::new("sheet-clear"), Color32::TRANSPARENT, sheet.a() == 0, true).on_hover_text(tr("Nothing there: see-through")).clicked() {
-            self.sheet = Color32::TRANSPARENT;
-            self.dirty = true;
-        }
-        let own = sheet != Color32::WHITE && sheet.a() > 0;
-        let more = if own { color_dot(ui, dot(2.0), 11.0, Id::new("sheet-own"), sheet, true, true) } else { rainbow_dot(ui, dot(2.0), 11.0, Id::new("sheet-own")) };
-        if more.on_hover_text(tr("Another colour")).clicked() {
-            self.toggle_pop(Pop::Custom(ColorTarget::Sheet), dot(2.0) + vec2(-130.0, -330.0));
         }
     }
 
@@ -3606,6 +3588,9 @@ impl App {
                 self.begin_obj_crop(i);
             }
         }
+        // the colour of the sheet, seen where it is larger than the picture or the picture is clear
+        let gs = group(ui, gl.right() + 13.0, 3);
+        self.sheet_buttons(ui, gs, y);
         let gh = group(ui, area.right() - 12.0 - 116.0, 3);
         let can_undo = !self.undo.is_empty();
         let can_redo = !self.redo.is_empty();
@@ -3643,6 +3628,30 @@ impl App {
                 // it was shrunk to fit: this many times larger is its real size
                 self.zoom = (1.0 / (self.disp_scale * ppp)).min(self.zoom_max);
             }
+        }
+    }
+
+    /// White, see-through or another colour for the sheet under the picture, in `group`.
+    fn sheet_buttons(&mut self, ui: &mut Ui, group: Rect, cy: f32) {
+        let dot = |k: f32| pos2(group.left() + 24.0 + k * 34.0, cy);
+        let sheet = self.sheet;
+        let mut set = |app: &mut Self, c: Color32| {
+            if app.sheet != c {
+                app.push_undo();
+                app.sheet = c;
+                app.dirty = true;
+            }
+        };
+        if color_dot(ui, dot(0.0), 11.0, Id::new("sheet-white"), Color32::WHITE, sheet == Color32::WHITE, true).on_hover_text(tr("White where the sheet is larger than the picture")).clicked() {
+            set(self, Color32::WHITE);
+        }
+        if color_dot(ui, dot(1.0), 11.0, Id::new("sheet-clear"), Color32::TRANSPARENT, sheet.a() == 0, true).on_hover_text(tr("Nothing there: see-through")).clicked() {
+            set(self, Color32::TRANSPARENT);
+        }
+        let own = sheet != Color32::WHITE && sheet.a() > 0;
+        let more = if own { color_dot(ui, dot(2.0), 11.0, Id::new("sheet-own"), sheet, true, true) } else { rainbow_dot(ui, dot(2.0), 11.0, Id::new("sheet-own")) };
+        if more.on_hover_text(tr("Another colour")).clicked() {
+            self.toggle_pop(Pop::Custom(ColorTarget::Sheet), dot(2.0) + vec2(-130.0, -330.0));
         }
     }
 
@@ -3992,7 +4001,14 @@ impl App {
                         let before = c;
                         if egui::color_picker::color_picker_color32(ui, &mut c, egui::color_picker::Alpha::Opaque) && c != before {
                             match target {
-                                ColorTarget::Sheet => self.sheet = c,
+                                ColorTarget::Sheet => {
+                                    // one opening of the picker is one step back
+                                    if self.picker_undo != self.pop_opened_frame {
+                                        self.picker_undo = self.pop_opened_frame;
+                                        self.push_undo();
+                                    }
+                                    self.sheet = c;
+                                }
                                 ColorTarget::Tool => {
                                     if self.tool != Tool::Select {
                                         self.tool_color[self.tool as usize] = c;
