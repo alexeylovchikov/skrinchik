@@ -259,6 +259,8 @@ pub struct App {
     zoom_max: f32,
     pan: Vec2,
     texture: Option<TextureHandle>,
+    /// The picture of a healing stroke being drawn, kept until it is drawn on the screen.
+    heal_preview: Option<TextureHandle>,
     layout: Layout,
     dirty: bool,
     img_rect: Rect,
@@ -391,6 +393,7 @@ impl App {
             zoom_max: 5.0,
             pan: Vec2::ZERO,
             texture: None,
+            heal_preview: None,
             layout: Layout::default(),
             dirty: true,
             img_rect: Rect::NOTHING,
@@ -3157,6 +3160,7 @@ impl App {
 
     fn annotation_overlay(&mut self, ui: &mut Ui, area: Rect) {
         let painter = ui.painter().with_clip_rect(area);
+        let mut heal_tex = None;
         if let Some(Drag::Draw(shape)) = &self.drag {
             let sc = self.disp_scale;
             match shape {
@@ -3173,15 +3177,12 @@ impl App {
                     }
                 }
                 Shape::Heal { pts, width } => {
-                    // where it will heal, see-through, until it is let go
+                    // where it will heal, as a round brush, until it is let go
                     let line: Vec<Pos2> = pts.iter().map(|p| self.to_screen(*p)).collect();
-                    let w = width * sc;
-                    let tint = Color32::from_rgba_unmultiplied(255, 255, 255, 110);
-                    if line.len() > 1 {
-                        painter.add(egui::Shape::line(line.clone(), Stroke::new(w, tint)));
-                    }
-                    for p in &line {
-                        painter.circle_filled(*p, w / 2.0, tint);
+                    if let Some((img, r)) = heal_preview(&line, width * sc, ui.ctx().pixels_per_point()) {
+                        let tex = ui.ctx().load_texture("heal-preview", img, egui::TextureOptions::LINEAR);
+                        painter.image(tex.id(), r, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+                        heal_tex = Some(tex);
                     }
                 }
                 Shape::Line { a, b, color, width } => {
@@ -3225,6 +3226,7 @@ impl App {
                 _ => {}
             }
         }
+        self.heal_preview = heal_tex;
         if let Some(i) = self.selected {
             // the frame turns with the shape, and so do the handles on it
             self.paint_frame(&painter, i, 1.5, 8.0);
@@ -5263,4 +5265,39 @@ mod tests {
         // on a dense screen it fits at its real size only while it has the pixels for it
         assert_eq!(opening_scale(vec2(1000.0, 700.0), vec2(4000.0, 1000.0), 2.0), 0.25);
     }
+}
+
+/// The picture of a healing stroke along `line` on the screen, `width` points wide: one round
+/// brush, see-through and with a darker rim, whose overlaps do not add up. Made at `ppp`
+/// pixels for a point, with the place on the screen it goes to.
+fn heal_preview(line: &[Pos2], width: f32, ppp: f32) -> Option<(egui::ColorImage, Rect)> {
+    use tiny_skia as sk;
+    let width = width.max(1.0);
+    let r = Rect::from_points(line).expand(width / 2.0 + 2.0);
+    let (pw, ph) = ((r.width() * ppp).ceil() as u32, (r.height() * ppp).ceil() as u32);
+    if pw == 0 || ph == 0 || pw > 8192 || ph > 8192 {
+        return None;
+    }
+    let mut pm = sk::Pixmap::new(pw, ph)?;
+    let mut pb = sk::PathBuilder::new();
+    let first = line.first()?;
+    pb.move_to(first.x, first.y);
+    if line.len() == 1 {
+        pb.line_to(first.x + 0.01, first.y);
+    }
+    for p in &line[1..] {
+        pb.line_to(p.x, p.y);
+    }
+    let path = pb.finish()?;
+    let t = sk::Transform::from_row(ppp, 0.0, 0.0, ppp, -r.min.x * ppp, -r.min.y * ppp);
+    let stroke = |w: f32| sk::Stroke { width: w, line_cap: sk::LineCap::Round, line_join: sk::LineJoin::Round, ..Default::default() };
+    let mut paint = sk::Paint::default();
+    // the rim, then the inside laid in place of it, not over it
+    paint.set_color_rgba8(40, 40, 40, 150);
+    pm.stroke_path(&path, &paint, &stroke(width), t, None);
+    paint.set_color_rgba8(255, 255, 255, 100);
+    paint.blend_mode = sk::BlendMode::Source;
+    pm.stroke_path(&path, &paint, &stroke((width - 3.0).max(0.5)), t, None);
+    let img = egui::ColorImage::from_rgba_premultiplied([pw as usize, ph as usize], pm.data());
+    Some((img, Rect::from_min_size(r.min, vec2(pw as f32 / ppp, ph as f32 / ppp))))
 }
