@@ -1714,6 +1714,22 @@ impl App {
         self.dirty = true;
     }
 
+    /// Pulls the crop frame in to what lies on the sheet, leaving out the bare sheet around it.
+    fn trim_crop(&mut self) {
+        let Some(cm) = self.crop_mode.as_ref() else { return };
+        let (x0, y0) = (cm.rect[0].round() as i32, cm.rect[1].round() as i32);
+        let frame = [x0, y0, (cm.rect[2].round() as i32 - x0).clamp(1, MAX_SHEET), (cm.rect[3].round() as i32 - y0).clamp(1, MAX_SHEET)];
+        let pm = annotate(&self.shapes, frame, self.sheet);
+        match content_bounds(&pm, self.sheet) {
+            Some([l, t, r, b]) => {
+                if let Some(cm) = self.crop_mode.as_mut() {
+                    cm.rect = [(x0 + l as i32) as f32, (y0 + t as i32) as f32, (x0 + r as i32) as f32, (y0 + b as i32) as f32];
+                }
+            }
+            None => self.show_toast(tr("There is nothing but the sheet in the frame")),
+        }
+    }
+
     fn handle_drop(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if let Some(f) = dropped.first() {
@@ -3271,7 +3287,7 @@ impl App {
 
         // the buttons
         let cy = area.bottom() - 35.0;
-        let cx = area.center().x;
+        let cx = area.center().x - 25.0;
         let confirm = Rect::from_center_size(pos2(cx, cy), vec2(120.0, 40.0));
         if pill_button(ui, confirm, Id::new("crop-ok"), tr("Confirm"), Some(ic::CHECK), ACCENT, ACCENT_HOVER, 20.0).clicked() {
             self.apply_crop();
@@ -3282,6 +3298,10 @@ impl App {
             if let Some(cm) = self.crop_mode.as_mut() {
                 cm.rect = [0.0, 0.0, bw as f32, bh as f32];
             }
+        }
+        let trim = Rect::from_center_size(pos2(cx + 160.0, cy), vec2(40.0, 40.0));
+        if pill_button(ui, trim, Id::new("crop-trim"), "", Some(ic::CORNERS_IN), PILL, BTN, 20.0).on_hover_text(tr("Trim: the frame around what lies on the sheet")).clicked() {
+            self.trim_crop();
         }
         let back = Rect::from_center_size(pos2(cx - 110.0, cy), vec2(40.0, 40.0));
         if pill_button(ui, back, Id::new("crop-back"), "", Some(ic::X), PILL, BTN, 20.0).on_hover_text(tr("Leave crop (Esc)")).clicked() {

@@ -112,6 +112,8 @@ pub const TEXTS: &[[&str; 3]] = &[
     // ------------------------------------------------------------ crop and cut out
     ["Confirm", "Применить", "Қолдану"],
     ["The sheet as it was opened", "Лист, каким он был открыт", "Парақ ашылған кездегі күйінде"],
+    ["Trim: the frame around what lies on the sheet", "Обрезать по содержимому листа", "Парақтағы мазмұн бойынша кесу"],
+    ["There is nothing but the sheet in the frame", "В рамке нет ничего, кроме листа", "Жақтауда парақтан басқа ештеңе жоқ"],
     ["Leave crop (Esc)", "Выйти из обрезки (Esc)", "Қиюдан шығу (Esc)"],
     ["White where the sheet is larger than the picture", "Белый там, где лист больше изображения", "Парақ суреттен үлкен жерде ақ түс"],
     ["Nothing there: see-through", "Там пусто: прозрачно", "Ол жерде ештеңе жоқ: мөлдір"],

@@ -1597,6 +1597,24 @@ pub fn draw_shape(pm: &mut sk::Pixmap, shape: &Shape, number: usize) {
 }
 
 /// The part `frame` of the sheet: the sheet's own colour with everything drawn on it.
+/// The smallest box `[x0, y0, x1, y1]` (the ends not included) around everything in `pm` that
+/// is not the bare sheet; `None` where there is only sheet. A pixel within a few steps of the
+/// sheet's colour counts as sheet, so the soft edge of a shadow is not left behind in a sliver.
+pub fn content_bounds(pm: &sk::Pixmap, sheet: Color32) -> Option<[u32; 4]> {
+    let (w, h) = (pm.width() as usize, pm.height() as usize);
+    // the pixmap's pixels are premultiplied, as a Color32 is
+    let bare = sheet.to_array();
+    let is_content = |p: &[u8]| p.iter().zip(bare).any(|(a, b)| a.abs_diff(b) > 8);
+    let data = pm.data();
+    let row_has = |y: usize| data[y * w * 4..(y + 1) * w * 4].chunks_exact(4).any(is_content);
+    let top = (0..h).find(|&y| row_has(y))?;
+    let bottom = (top..h).rev().find(|&y| row_has(y)).unwrap_or(top);
+    let col_has = |x: usize| (top..=bottom).any(|y| is_content(&data[(y * w + x) * 4..(y * w + x) * 4 + 4]));
+    let left = (0..w).find(|&x| col_has(x)).unwrap_or(0);
+    let right = (left..w).rev().find(|&x| col_has(x)).unwrap_or(left);
+    Some([left as u32, top as u32, right as u32 + 1, bottom as u32 + 1])
+}
+
 pub fn annotate(shapes: &[Shape], frame: Frame, sheet: Color32) -> sk::Pixmap {
     let mut pm = sk::Pixmap::new(frame[2].clamp(1, MAX_SHEET) as u32, frame[3].clamp(1, MAX_SHEET) as u32).unwrap();
     if sheet.a() > 0 {
@@ -2399,6 +2417,19 @@ mod tests {
 
     const RED: [u8; 4] = [255, 0, 0, 255];
     const BLUE: [u8; 4] = [0, 0, 255, 255];
+
+    #[test]
+    fn trimming_finds_what_lies_on_the_bare_sheet() {
+        let red = Color32::from_rgb(0xe0, 0x1b, 0x24);
+        let shapes = vec![Shape::Rect { a: [30.0, 20.0], b: [70.0, 50.0], color: red, width: 4.0, fill: red, angle: 0.0 }];
+        for sheet in [Color32::WHITE, Color32::TRANSPARENT, Color32::from_rgb(0x35, 0x84, 0xe4)] {
+            let pm = annotate(&shapes, [0, 0, 120, 90], sheet);
+            let [l, t, r, b] = content_bounds(&pm, sheet).unwrap();
+            assert!((28..=30).contains(&l) && (18..=20).contains(&t), "{sheet:?}: {l} {t}");
+            assert!((70..=72).contains(&r) && (50..=52).contains(&b), "{sheet:?}: {r} {b}");
+        }
+        assert!(content_bounds(&annotate(&[], [0, 0, 50, 50], Color32::WHITE), Color32::WHITE).is_none());
+    }
 
     #[test]
     fn a_copied_object_is_pictured_by_itself() {
