@@ -178,6 +178,8 @@ struct Shot {
     script: std::collections::VecDeque<String>,
     /// Where the scripted pointer is.
     pointer: Pos2,
+    /// The run has a script: it says at the end which cursor the pointer shows.
+    scripted: bool,
     frames: u32,
     requested: bool,
     result: Arc<Mutex<Option<Arc<egui::ColorImage>>>>,
@@ -436,8 +438,9 @@ impl App {
             }
             // "press 400,300; move 420,330; release; key Enter": the pointer and the keys worked
             // without a hand, for checking what a still picture of the window cannot show
-            let script = std::env::var("SKRINCHIK_POINTER").unwrap_or_default().split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-            app.shot = Some(Shot { path, script, pointer: Pos2::ZERO, frames: 0, requested: false, result: Arc::new(Mutex::new(None)), started: std::time::Instant::now() });
+            let script: std::collections::VecDeque<String> = std::env::var("SKRINCHIK_POINTER").unwrap_or_default().split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            let scripted = !script.is_empty();
+            app.shot = Some(Shot { path, script, pointer: Pos2::ZERO, scripted, frames: 0, requested: false, result: Arc::new(Mutex::new(None)), started: std::time::Instant::now() });
             // Optional state to photograph, for checking other screens.
             if let Ok(state) = std::env::var("SKRINCHIK_STATE") {
                 app.apply_demo_state(&state);
@@ -1883,6 +1886,10 @@ impl App {
         ctx.request_repaint();
         if shot.frames >= 120 && !shot.requested {
             shot.requested = true;
+            // a picture does not show the pointer: a scripted run says which one it would be
+            if shot.scripted {
+                eprintln!("cursor: {:?}", ctx.output(|o| o.cursor_icon));
+            }
             let slot = shot.result.clone();
             ctx.request_screenshot(move |img| {
                 *slot.lock().unwrap() = Some(img);
@@ -2707,7 +2714,7 @@ impl App {
         let shift = ctx.input(|i| i.modifiers.shift);
         let ptr = resp.interact_pointer_pos().or(resp.hover_pos());
         let middle = ctx.input(|i| i.pointer.middle_down());
-        if resp.hovered() {
+        if hovered_alone(&ctx, resp) {
             let mut c = match self.tool {
                 Tool::Select => egui::CursorIcon::Default,
                 Tool::Text => egui::CursorIcon::Text,
@@ -3127,7 +3134,8 @@ impl App {
             }
         }
         let r = on_screen(rect);
-        if let Some(k) = held.or_else(|| resp.hover_pos().map(|p| catch_frame(r, p).unwrap_or(if r.contains(p) { 8 } else { 9 }))) {
+        let over = resp.hover_pos().filter(|_| hovered_alone(&ctx, resp));
+        if let Some(k) = held.or_else(|| over.map(|p| catch_frame(r, p).unwrap_or(if r.contains(p) { 8 } else { 9 }))) {
             ctx.set_cursor_icon(frame_cursor(k));
         }
         let painter = ui.painter().with_clip_rect(area);
@@ -3274,7 +3282,7 @@ impl App {
         if let Some((from, to)) = marked {
             self.apply_cut(from, to);
         }
-        if resp.hovered() {
+        if hovered_alone(&ctx, resp) {
             ctx.set_cursor_icon(if rows { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal });
         }
         let painter = ui.painter().with_clip_rect(area);
@@ -3412,7 +3420,8 @@ impl App {
         painter.rect_filled(self.img_rect, CornerRadius::ZERO, Color32::from_black_alpha(120));
         let whole = Rect::from_two_pos(to_s([0.0, 0.0]), to_s([pw, ph]));
         let r = Rect::from_two_pos(to_s([rect[0], rect[1]]), to_s([rect[2], rect[3]]));
-        if let Some(k) = held.or_else(|| resp.hover_pos().map(|p| catch_frame(r, p).unwrap_or(if r.contains(p) { 8 } else { 9 }))) {
+        let over = resp.hover_pos().filter(|_| hovered_alone(&ctx, resp));
+        if let Some(k) = held.or_else(|| over.map(|p| catch_frame(r, p).unwrap_or(if r.contains(p) { 8 } else { 9 }))) {
             ctx.set_cursor_icon(frame_cursor(k));
         }
         if let Some(tex) = &tex {
@@ -4547,6 +4556,17 @@ fn shape_color(s: &Shape) -> Option<Color32> {
         Shape::Pen { color, .. } | Shape::Highlight { color, .. } | Shape::Line { color, .. } | Shape::Arrow { color, .. } | Shape::Rect { color, .. } | Shape::Oval { color, .. } | Shape::Text { color, .. } | Shape::Number { color, .. } => Some(*color),
         Shape::Censor { .. } | Shape::Image { .. } => None,
     }
+}
+
+/// Whether the pointer is over the widget of `resp` with no button or other control lying on
+/// it there. A control that takes clicks only leaves the drags to the widget under it, so
+/// egui counts that one as hovered too, and its cursor would show over the button.
+fn hovered_alone(ctx: &egui::Context, resp: &egui::Response) -> bool {
+    if !resp.hovered() {
+        return false;
+    }
+    let others: Vec<Id> = ctx.interaction_snapshot(|s| s.hovered.iter().copied().filter(|id| *id != resp.id).collect());
+    !others.into_iter().any(|id| ctx.read_response(id).is_some_and(|r| r.sense.senses_click() || r.sense.senses_drag()))
 }
 
 /// The width a menu needs for its rows of a label and a key, each as `menu_item` draws it:
