@@ -1,6 +1,21 @@
 # Changelog
 
-<!-- last-commit: 1b8f0c7d804fa96a3d77433f09f398cedafb3d0a -->
+<!-- last-commit: 7abd1906dae178331bb470212ff36f9ac725a09a -->
+
+## 0.4.0 — 2026-12-05
+
+### New
+- **Trim** in **Crop**: the button next to the reset button pulls the frame in to what lies on the sheet, leaving out the bare white, see-through or coloured sheet around it.
+- A line, arrow, stroke, rectangle or oval drawn partly beside the picture makes the sheet larger, so that it shows whole; one Undo takes back both.
+- The colour of the sheet (white, see-through or another) is chosen on the bar under the picture, next to **Crop**, instead of only while cropping. A see-through sheet is shown chequered, and every change of the colour is a step that Undo takes back.
+- **Another colour** opens the program's own colour picker: the colour as `#RRGGBB`, which can be typed or pasted, a **Copy** button next to it, and a larger square of shades and strip of hues.
+- Windows: the screen picker starts with the area taken last, for as long as Skrinchik runs in the tray, so the same area can be taken again and again.
+- Windows: dragging with the right mouse button in the screen picker draws a new area from where it is pressed, over the one there is and in any mode.
+
+### Fixed
+- Windows: the Start menu shortcut and the entry in installed apps showed a blank page instead of the program's icon.
+- Windows: a screenshot started with Print Screen showed the program's window for a moment when it was cancelled with Esc, and sometimes as it started.
+- The edge of the colour wheel of **Another colour** was jagged.
 
 ## 0.3.0 — 2026-12-05
 
