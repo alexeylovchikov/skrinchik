@@ -1,6 +1,26 @@
 # Changelog
 
-<!-- last-commit: 0cdb7decc9a6c33f41f47e45c7c96a42d064b592 -->
+<!-- last-commit: 1b8f0c7d804fa96a3d77433f09f398cedafb3d0a -->
+
+## 0.3.0 — 2026-12-05
+
+### New
+- **The interface in English, Russian and Kazakh.** At the first start the program takes the language of the system, and **Language** in **Preferences** changes it at once, with no restart. **Recognition Languages** lists the languages by their names in the chosen language and finds them by those names.
+- **Updates**: once a day the program looks on GitHub for a newer version, and **Check for Updates…** in the app menu looks at once; **Check for Updates** in **Preferences** turns the daily check off. When there is a newer version, a notice says so and the menu line becomes **Update to …**, whose window shows what is new in it.
+- Windows: when the program was installed from the MSI, **Install** in the update window downloads the new installer, checks it against the release's checksums and installs it; Skrinchik then starts again updated.
+- **Changelog** window in the app menu, next to **About**: what changed from version to version.
+- **Pictures as objects**: the screenshot lies on a sheet as an object, and more pictures can be laid over it from a file (**Insert Image…** in the app menu, the picture button under the tools or `I`) or from the clipboard (`Ctrl+V`); `Ctrl+Shift+V` pastes a picture in place of the open one. A picture can be moved, resized by its sides and corners (the corners keep the proportions unless Shift is held) and cropped: a double-click or **Crop Picture** in the right-click menu opens its crop frame, and the hidden part can be brought back later. The screenshot itself moves only once it is selected.
+- **Cut Out** (the scissors button under the tools, or `X`): drag a band across or down the picture and it is taken out and the rest joined. The two edges can be joined with no trace, or left straight, torn, cut in teeth, wavy or frayed with a gap between them, where the upper part throws a soft shadow and the sheet shows through. Annotations over the picture move with it.
+- **Crop** can now pull the frame past the picture, which makes the sheet larger; what is added is white, see-through or another colour, chosen next to **Confirm**. Hold Shift for a square frame and Alt to grow and shrink it about its middle, also for a picture laid on the sheet.
+- **Turning objects**: every annotation but a numbered marker, and every picture, can stand at any angle. The round handle above the selected object turns it, in steps of 15° with Shift held, and **Reset Rotation** in the right-click menu sets it upright again. A text's exact angle can be typed in its edit window.
+- **Text in a box**: a text has a frame whose sides and corners make it wider or higher, and the lines are broken to fit the width while the letters keep their size. **Fit Box to Text** in the right-click menu lets the box follow the text again.
+- The options under the tools now belong to the selected object: with the **Select** tool, a selected stroke, line, arrow, rectangle, oval, marker, censor block or text shows its own colour, fill, border, outline, background, font and size, and changing them changes that object alone. While a text is being written, its colour, background, outline and font can be changed without closing it.
+- The size slider sets how large the letters of a text are, and with **Censor** how strong the censor is (how large its squares are), also for the block just drawn.
+- `Ctrl+C` with an object selected copies that object alone, and `Ctrl+V` lays a copy of it on the sheet, ready to be edited further; with nothing selected `Ctrl+C` still copies the whole picture.
+- A picture opens at its real size, pixel for pixel, and is made smaller only when it does not fit into the window.
+
+### Fixed
+- With a drawing tool, the **Text** tool, **Crop** or **Cut Out** on, the pointer over the window's buttons and the bars under the picture showed that tool's cursor instead of the ordinary pointer.
 
 ## 0.2.0 — 2026-12-04
 
