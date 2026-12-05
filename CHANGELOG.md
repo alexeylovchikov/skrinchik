@@ -1,6 +1,11 @@
 # Changelog
 
-<!-- last-commit: 7abd1906dae178331bb470212ff36f9ac725a09a -->
+<!-- last-commit: 2ee2915bcd7a17391a986a0ffd6ee33826b09716 -->
+
+## 0.5.0 — 2026-12-05
+
+### New
+- **Healing Brush** (`J`, the button with the plasters in the third row of tools): paint over something to take it away, and what lies under the stroke is made again from the picture around it, with its grain: skin, hair, cloth or sky go on where a line, a wire, a pointer or the arm of a pair of glasses was. The size slider sets how wide the brush is; the stroke can be moved, undone and deleted like any other.
 
 ## 0.4.0 — 2026-12-05
 
