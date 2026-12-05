@@ -6,6 +6,7 @@ mod capture;
 mod catalog;
 mod changelog;
 mod cover;
+mod heal;
 mod i18n;
 mod i18n_text;
 mod json;

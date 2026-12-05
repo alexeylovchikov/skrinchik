@@ -243,8 +243,8 @@ pub struct App {
     file_dir: Option<PathBuf>,
 
     tool: Tool,
-    tool_color: [Color32; 10],
-    tool_size: [f32; 10],
+    tool_color: [Color32; 11],
+    tool_size: [f32; 11],
     shape_fill: Color32,
     num_fill: Color32,
     num_border: Color32,
@@ -334,14 +334,14 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext, screenshot: Option<PathBuf>, open_path: Option<PathBuf>, capture_only: bool) -> Self {
-        let mut tool_color = [PALETTE[0]; 10];
+        let mut tool_color = [PALETTE[0]; 11];
         tool_color[Tool::Pen as usize] = PALETTE[4];
         tool_color[Tool::Text as usize] = TEXT_PALETTE[4];
         tool_color[Tool::Line as usize] = PALETTE[2];
         tool_color[Tool::Arrow as usize] = PALETTE[0];
         tool_color[Tool::Highlighter as usize] = HL_PALETTE[3];
         tool_color[Tool::Number as usize] = TEXT_PALETTE[0];
-        let mut tool_size = [8.0f32; 10];
+        let mut tool_size = [8.0f32; 11];
         tool_size[Tool::Pen as usize] = 14.0;
         tool_size[Tool::Line as usize] = 5.0;
         tool_size[Tool::Arrow as usize] = 5.0;
@@ -350,6 +350,7 @@ impl App {
         tool_size[Tool::Highlighter as usize] = 16.0;
         tool_size[Tool::Number as usize] = 9.0;
         tool_size[Tool::Censor as usize] = CENSOR_SIZE;
+        tool_size[Tool::Heal as usize] = 10.0;
 
         let bg_presets: Vec<Arc<RgbaImage>> = (0..sample::BG_PRESET_NAMES.len()).map(|i| Arc::new(sample::bg_preset(i))).collect();
         let bg_preset_tex = bg_presets
@@ -647,7 +648,7 @@ impl App {
                     self.demo_ocr = Some(DemoOcr { langs, asked_for_models: false, started: false });
                 }
                 t => {
-                    if let Some(tool) = Tool::GRID.iter().find(|x| x.name().eq_ignore_ascii_case(t)) {
+                    if let Some(tool) = Tool::GRID.iter().chain([&Tool::Heal]).find(|x| x.name().eq_ignore_ascii_case(t)) {
                         self.tool = *tool;
                     }
                 }
@@ -1605,6 +1606,7 @@ impl App {
                                     Key::Num7 | Key::H => Some(Tool::Highlighter),
                                     Key::Num8 | Key::C => Some(Tool::Censor),
                                     Key::Num9 | Key::N => Some(Tool::Number),
+                                    Key::J => Some(Tool::Heal),
                                     _ => None,
                                 };
                                 if let Some(t) = t {
@@ -2268,6 +2270,12 @@ impl App {
             self.toggle_cut();
         }
         resp.on_hover_text(tr("Cut Out (X)"));
+        let c = pos2(grid.left() + 20.0 + 2.0 * step, grid.top() + 24.5 + 2.0 * 49.0);
+        let resp = round_icon_button(ui, Rect::from_center_size(c, vec2(40.0, 40.0)), Id::new("tool-heal"), ic::BANDAIDS, 19.0, self.tool == Tool::Heal && self.cut.is_none(), None, true);
+        if resp.clicked() {
+            self.set_tool(Tool::Heal);
+        }
+        resp.on_hover_text(format!("{} ({})", tr(Tool::Heal.name()), Tool::Heal.key_hint()));
         // options for the current tool
         let tool = self.tool;
         // a text that is being written, and any drawn object that is selected, has the options
@@ -2275,7 +2283,7 @@ impl App {
         let target = self.option_target();
         let own = target.and_then(|i| self.shapes.get(i));
         let opts = own.and_then(options_tool).unwrap_or(tool);
-        let dimmed = matches!(opts, Tool::Select | Tool::Censor);
+        let dimmed = matches!(opts, Tool::Select | Tool::Censor | Tool::Heal);
         let palette: Vec<Color32> = match opts {
             Tool::Text | Tool::Number => TEXT_PALETTE.to_vec(),
             Tool::Highlighter => HL_PALETTE.to_vec(),
@@ -2946,6 +2954,7 @@ impl App {
                     Tool::Rect => self.drag = Some(Drag::Draw(Shape::Rect { a: bp, b: bp, color, width: outline_width(size, px), fill: self.shape_fill, angle: 0.0 })),
                     Tool::Oval => self.drag = Some(Drag::Draw(Shape::Oval { a: bp, b: bp, color, width: outline_width(size, px), fill: self.shape_fill, angle: 0.0 })),
                     Tool::Censor => self.drag = Some(Drag::Draw(Shape::Censor { a: bp, b: bp, block: censor_block(size, px), angle: 0.0 })),
+                    Tool::Heal => self.drag = Some(Drag::Draw(Shape::Heal { pts: vec![bp], width: highlight_width(size, px) })),
                     Tool::Text => {
                         let caught = self.editing_text.filter(|_| resp.drag_started()).and_then(|i| Some((i, self.frame_handle_at(i, p)?)));
                         if let Some((idx, which)) = caught {
@@ -2995,7 +3004,7 @@ impl App {
             let mut push = false;
             match &mut self.drag {
                 Some(Drag::Draw(shape)) => match shape {
-                    Shape::Pen { pts, .. } => {
+                    Shape::Pen { pts, .. } | Shape::Heal { pts, .. } => {
                         if pts.last().map(|l| (l[0] - bp[0]).hypot(l[1] - bp[1]) > 0.8 * px).unwrap_or(true) {
                             pts.push(bp);
                         }
@@ -3106,7 +3115,7 @@ impl App {
                 let b = shape.bounds();
                 let big = (b[2] - b[0]) > 3.0 * px || (b[3] - b[1]) > 3.0 * px;
                 let keep = match &shape {
-                    Shape::Pen { .. } | Shape::Highlight { .. } => true,
+                    Shape::Pen { .. } | Shape::Highlight { .. } | Shape::Heal { .. } => true,
                     Shape::Line { a, b, .. } | Shape::Arrow { a, b, .. } => (a[0] - b[0]).hypot(a[1] - b[1]) > 3.0 * px,
                     Shape::Rect { a, b, .. } | Shape::Oval { a, b, .. } | Shape::Censor { a, b, .. } => (a[0] - b[0]).abs() > 2.0 * px && (a[1] - b[1]).abs() > 2.0 * px,
                     _ => big,
@@ -3161,6 +3170,18 @@ impl App {
                         for p in [line.first(), line.last()].into_iter().flatten() {
                             painter.circle_filled(*p, w / 2.0, *color);
                         }
+                    }
+                }
+                Shape::Heal { pts, width } => {
+                    // where it will heal, see-through, until it is let go
+                    let line: Vec<Pos2> = pts.iter().map(|p| self.to_screen(*p)).collect();
+                    let w = width * sc;
+                    let tint = Color32::from_rgba_unmultiplied(255, 255, 255, 110);
+                    if line.len() > 1 {
+                        painter.add(egui::Shape::line(line.clone(), Stroke::new(w, tint)));
+                    }
+                    for p in &line {
+                        painter.circle_filled(*p, w / 2.0, tint);
                     }
                 }
                 Shape::Line { a, b, color, width } => {
@@ -4727,7 +4748,7 @@ fn menu_item_icon_enabled(ui: &mut Ui, glyph: &str, label: &str, key: &str, enab
 fn shape_color(s: &Shape) -> Option<Color32> {
     match s {
         Shape::Pen { color, .. } | Shape::Highlight { color, .. } | Shape::Line { color, .. } | Shape::Arrow { color, .. } | Shape::Rect { color, .. } | Shape::Oval { color, .. } | Shape::Text { color, .. } | Shape::Number { color, .. } => Some(*color),
-        Shape::Censor { .. } | Shape::Image { .. } => None,
+        Shape::Censor { .. } | Shape::Heal { .. } | Shape::Image { .. } => None,
     }
 }
 
@@ -4823,6 +4844,7 @@ fn options_tool(s: &Shape) -> Option<Tool> {
         Shape::Oval { .. } => Some(Tool::Oval),
         Shape::Censor { .. } => Some(Tool::Censor),
         Shape::Number { .. } => Some(Tool::Number),
+        Shape::Heal { .. } => Some(Tool::Heal),
         Shape::Image { .. } => None,
     }
 }
@@ -4884,7 +4906,7 @@ fn marker_size(radius: f32, px: f32) -> f32 {
 fn slider_sets(s: &Shape) -> Option<f32> {
     match s {
         Shape::Censor { block, .. } => Some(*block),
-        Shape::Pen { width, .. } | Shape::Highlight { width, .. } | Shape::Line { width, .. } | Shape::Arrow { width, .. } | Shape::Rect { width, .. } | Shape::Oval { width, .. } => Some(*width),
+        Shape::Pen { width, .. } | Shape::Highlight { width, .. } | Shape::Heal { width, .. } | Shape::Line { width, .. } | Shape::Arrow { width, .. } | Shape::Rect { width, .. } | Shape::Oval { width, .. } => Some(*width),
         Shape::Number { radius, .. } => Some(*radius),
         Shape::Text { size, .. } => Some(*size),
         Shape::Image { .. } => None,
@@ -4894,7 +4916,7 @@ fn slider_sets(s: &Shape) -> Option<f32> {
 fn set_by_slider(s: &mut Shape, v: f32) {
     match s {
         Shape::Censor { block, .. } => *block = v,
-        Shape::Pen { width, .. } | Shape::Highlight { width, .. } | Shape::Line { width, .. } | Shape::Arrow { width, .. } | Shape::Rect { width, .. } | Shape::Oval { width, .. } => *width = v,
+        Shape::Pen { width, .. } | Shape::Highlight { width, .. } | Shape::Heal { width, .. } | Shape::Line { width, .. } | Shape::Arrow { width, .. } | Shape::Rect { width, .. } | Shape::Oval { width, .. } => *width = v,
         Shape::Number { radius, .. } => *radius = v,
         Shape::Text { size, .. } => *size = v,
         Shape::Image { .. } => {}
@@ -4909,7 +4931,7 @@ fn slider_size(s: &Shape, px: f32) -> Option<f32> {
         Shape::Censor { .. } => censor_size(v, px),
         Shape::Number { .. } => marker_size(v, px),
         Shape::Pen { .. } | Shape::Line { .. } | Shape::Arrow { .. } => stroke_size(v, px),
-        Shape::Highlight { .. } => highlight_size(v, px),
+        Shape::Highlight { .. } | Shape::Heal { .. } => highlight_size(v, px),
         Shape::Text { .. } => text_slider(v / px),
         _ => outline_size(v, px),
     })
@@ -4921,7 +4943,7 @@ fn sized_by_slider(s: &Shape, size: f32, px: f32) -> Option<f32> {
         Shape::Censor { .. } => censor_block(size, px),
         Shape::Number { .. } => marker_radius(size, px),
         Shape::Pen { .. } | Shape::Line { .. } | Shape::Arrow { .. } => stroke_width(size, px),
-        Shape::Highlight { .. } => highlight_width(size, px),
+        Shape::Highlight { .. } | Shape::Heal { .. } => highlight_width(size, px),
         Shape::Text { .. } => text_points(size) * px,
         _ => outline_width(size, px),
     })
@@ -4988,7 +5010,7 @@ fn set_shape_color(s: &mut Shape, c: Color32) {
     match s {
         Shape::Pen { color, .. } | Shape::Line { color, .. } | Shape::Arrow { color, .. } | Shape::Rect { color, .. } | Shape::Oval { color, .. } | Shape::Text { color, .. } | Shape::Number { color, .. } => *color = c,
         Shape::Highlight { color, .. } => *color = hl_color(c),
-        Shape::Censor { .. } | Shape::Image { .. } => {}
+        Shape::Censor { .. } | Shape::Heal { .. } | Shape::Image { .. } => {}
     }
 }
 

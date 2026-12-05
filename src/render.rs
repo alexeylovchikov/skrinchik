@@ -75,6 +75,7 @@ pub enum Tool {
     Highlighter,
     Censor,
     Number,
+    Heal,
 }
 
 impl Tool {
@@ -102,6 +103,7 @@ impl Tool {
             Tool::Highlighter => "Highlighter",
             Tool::Censor => "Censor",
             Tool::Number => "Number",
+            Tool::Heal => "Healing Brush",
         }
     }
     pub fn key_hint(self) -> &'static str {
@@ -116,6 +118,7 @@ impl Tool {
             Tool::Highlighter => "7 / H",
             Tool::Censor => "8 / C",
             Tool::Number => "9 / N",
+            Tool::Heal => "J",
         }
     }
 }
@@ -131,6 +134,8 @@ pub enum Shape {
     Rect { a: P, b: P, color: Color32, width: f32, fill: Color32, angle: f32 },
     Oval { a: P, b: P, color: Color32, width: f32, fill: Color32, angle: f32 },
     Censor { a: P, b: P, block: f32, angle: f32 },
+    /// A healing stroke: what lies under it is filled from what is around it.
+    Heal { pts: Vec<P>, width: f32 },
     /// `area` is the box the text is laid out in: lines wider than `area[0]` are broken, and
     /// the box is at least `area[1]` high. A zero leaves that side to the text itself.
     /// `angle` turns the text about the middle of its frame, in degrees, clockwise.
@@ -623,7 +628,7 @@ impl Shape {
             [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad]
         }
         let r = match self {
-            Shape::Pen { pts, width, .. } | Shape::Highlight { pts, width, .. } => pts_bounds(pts, width / 2.0),
+            Shape::Pen { pts, width, .. } | Shape::Highlight { pts, width, .. } | Shape::Heal { pts, width } => pts_bounds(pts, width / 2.0),
             Shape::Line { a, b, width, .. } | Shape::Arrow { a, b, width, .. } => pts_bounds(&[*a, *b], width * 2.0),
             Shape::Rect { a, b, width, .. } | Shape::Oval { a, b, width, .. } => pts_bounds(&[*a, *b], width / 2.0),
             Shape::Censor { a, b, .. } | Shape::Image { a, b, .. } => pts_bounds(&[*a, *b], 0.0),
@@ -677,7 +682,7 @@ impl Shape {
             p[1] += d[1];
         };
         match self {
-            Shape::Pen { pts, .. } | Shape::Highlight { pts, .. } => pts.iter_mut().for_each(mv),
+            Shape::Pen { pts, .. } | Shape::Highlight { pts, .. } | Shape::Heal { pts, .. } => pts.iter_mut().for_each(mv),
             Shape::Line { a, b, .. }
             | Shape::Arrow { a, b, .. }
             | Shape::Rect { a, b, .. }
@@ -714,7 +719,7 @@ impl Shape {
         }
         let ap = |p: &mut P| *p = f(*p);
         match self {
-            Shape::Pen { pts, .. } | Shape::Highlight { pts, .. } => pts.iter_mut().for_each(ap),
+            Shape::Pen { pts, .. } | Shape::Highlight { pts, .. } | Shape::Heal { pts, .. } => pts.iter_mut().for_each(ap),
             Shape::Line { a, b, .. }
             | Shape::Arrow { a, b, .. }
             | Shape::Rect { a, b, .. }
@@ -1227,7 +1232,7 @@ pub fn turn_shape(orig: &Shape, p: P, steps: bool) -> Option<(Shape, f32)> {
     let a = normal_angle(if steps { (a / 15.0).round() * 15.0 } else { a.round() });
     let mut shape = orig.clone();
     match &mut shape {
-        Shape::Pen { pts, .. } | Shape::Highlight { pts, .. } => pts.iter_mut().for_each(|q| *q = turned(*q, c, a)),
+        Shape::Pen { pts, .. } | Shape::Highlight { pts, .. } | Shape::Heal { pts, .. } => pts.iter_mut().for_each(|q| *q = turned(*q, c, a)),
         Shape::Line { a: from, b: to, .. } | Shape::Arrow { a: from, b: to, .. } => {
             *from = turned(*from, c, a);
             *to = turned(*to, c, a);
@@ -1344,6 +1349,53 @@ fn pixelate(pm: &mut sk::Pixmap, a: P, b: P, block: f32) {
             bx = ex;
         }
         by = ey;
+    }
+}
+
+/// How far around a healing stroke its pixels are taken from.
+const HEAL_REACH: f32 = 6.0;
+
+/// Fills what lies under the stroke along `pts`, `width` wide, from the pixels around it.
+fn heal_stroke(pm: &mut sk::Pixmap, pts: &[P], width: f32) {
+    let Some(path) = smooth_path(pts) else { return };
+    let pad = width / 2.0 + HEAL_REACH + 2.0;
+    let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+    for p in pts {
+        for k in 0..2 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    let (pw, ph) = (pm.width() as i32, pm.height() as i32);
+    let x0 = ((lo[0] - pad).floor() as i32).clamp(0, pw);
+    let y0 = ((lo[1] - pad).floor() as i32).clamp(0, ph);
+    let x1 = ((hi[0] + pad).ceil() as i32).clamp(0, pw);
+    let y1 = ((hi[1] + pad).ceil() as i32).clamp(0, ph);
+    let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+    let Some(mut mask) = sk::Pixmap::new(w.max(1) as u32, h.max(1) as u32) else { return };
+    if w == 0 || h == 0 {
+        return;
+    }
+    let st = sk::Stroke { width: width.max(1.0), line_cap: sk::LineCap::Round, line_join: sk::LineJoin::Round, ..Default::default() };
+    let mut paint = sk::Paint::default();
+    paint.set_color(sk::Color::BLACK);
+    mask.stroke_path(&path, &paint, &st, sk::Transform::from_translate(-x0 as f32, -y0 as f32), None);
+    let hole: Vec<bool> = mask.data().chunks_exact(4).map(|p| p[3] > 0).collect();
+    let stride = pw as usize * 4;
+    let data = pm.data_mut();
+    let mut part = Vec::with_capacity(w * h * 4);
+    for y in y0 as usize..y1 as usize {
+        part.extend_from_slice(&data[y * stride + x0 as usize * 4..y * stride + x1 as usize * 4]);
+    }
+    crate::heal::inpaint(&mut part, w, h, &hole, HEAL_REACH);
+    // premultiplied: no colour may be above its alpha
+    for p in part.chunks_exact_mut(4) {
+        for k in 0..3 {
+            p[k] = p[k].min(p[3]);
+        }
+    }
+    for (row, y) in (y0 as usize..y1 as usize).enumerate() {
+        data[y * stride + x0 as usize * 4..y * stride + x1 as usize * 4].copy_from_slice(&part[row * w * 4..(row + 1) * w * 4]);
     }
 }
 
@@ -1545,6 +1597,7 @@ pub fn draw_shape(pm: &mut sk::Pixmap, shape: &Shape, number: usize) {
         }
         Shape::Censor { a, b, block, angle } if *angle == 0.0 => pixelate(pm, *a, *b, *block),
         Shape::Censor { a, b, block, angle } => pixelate_turned(pm, *a, *b, *block, *angle),
+        Shape::Heal { pts, width } => heal_stroke(pm, pts, *width),
         Shape::Image { a, b, pic, src, angle } => draw_picture(pm, pic, *a, *b, *src, *angle),
         Shape::Text { pos, text, color, size, fill, outline, font, area, angle } => {
             let (lines, w, h) = lay_text(text, *size, *font, *area);
@@ -1650,7 +1703,7 @@ pub fn object_picture(shapes: &[Shape], i: usize, sheet: Color32) -> Option<Rgba
         return None;
     }
     let frame = [x0 as i32, y0 as i32, w as i32, h as i32];
-    if matches!(s, Shape::Censor { .. }) {
+    if matches!(s, Shape::Censor { .. } | Shape::Heal { .. }) {
         return Some(from_pixmap(annotate(&shapes[..=i], frame, sheet)));
     }
     let mut pm = sk::Pixmap::new(frame[2] as u32, frame[3] as u32)?;
@@ -2051,7 +2104,7 @@ pub fn cut_out(shapes: &[Shape], frame: Frame, cut: &Cut) -> Option<(Vec<Shape>,
             out.push(moved);
         } else if matches!(s, Shape::Image { .. }) {
             out.extend(cut_picture(s, cut.rows, lo, hi, gap, look));
-        } else if let Shape::Pen { pts, .. } | Shape::Highlight { pts, .. } = s {
+        } else if let Shape::Pen { pts, .. } | Shape::Highlight { pts, .. } | Shape::Heal { pts, .. } = s {
             // a stroke loses what it had inside the band and falls into the pieces left
             let mut piece: Vec<P> = Vec::new();
             let mut pieces: Vec<Vec<P>> = Vec::new();
@@ -2067,7 +2120,7 @@ pub fn cut_out(shapes: &[Shape], frame: Frame, cut: &Cut) -> Option<(Vec<Shape>,
             pieces.push(piece);
             for piece in pieces.into_iter().filter(|p| !p.is_empty()) {
                 let mut part = s.clone();
-                if let Shape::Pen { pts, .. } | Shape::Highlight { pts, .. } = &mut part {
+                if let Shape::Pen { pts, .. } | Shape::Highlight { pts, .. } | Shape::Heal { pts, .. } = &mut part {
                     *pts = piece;
                 }
                 out.push(part);
