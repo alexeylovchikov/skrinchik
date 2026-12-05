@@ -36,6 +36,20 @@ mod imp {
         }
     }
 
+    /// A window opened only for a screenshot is shown by the window library once it has drawn
+    /// its first frame, before it can be hidden; fully see-through, it is not seen meanwhile.
+    pub fn see_through(h: Handle, on: bool) {
+        unsafe {
+            let ex = GetWindowLongPtrW(h.0, GWL_EXSTYLE);
+            if on {
+                SetWindowLongPtrW(h.0, GWL_EXSTYLE, ex | WS_EX_LAYERED as isize);
+                SetLayeredWindowAttributes(h.0, 0, 0, LWA_ALPHA);
+            } else if ex & WS_EX_LAYERED as isize != 0 {
+                SetWindowLongPtrW(h.0, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+            }
+        }
+    }
+
     /// Where the window was before it covered the desktop.
     pub struct Saved {
         hwnd: HWND,
@@ -89,6 +103,14 @@ mod imp {
         }
     }
 
+    /// Hides the window that covered the desktop without putting it back first: for a window
+    /// that is about to close, which would otherwise show itself at its own size for a moment.
+    pub fn hide(saved: Saved) {
+        unsafe {
+            ShowWindow(saved.hwnd, SW_HIDE);
+        }
+    }
+
     unsafe fn place(hwnd: HWND, (x, y, w, h): (i32, i32, i32, i32)) {
         unsafe {
             SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
@@ -116,6 +138,8 @@ mod imp {
     pub fn keep(_saved: &Saved, _rect: (i32, i32, i32, i32)) {}
 
     pub fn restore(_saved: Saved) {}
+    pub fn hide(_saved: Saved) {}
+    pub fn see_through(_h: Handle, _on: bool) {}
 }
 
 pub use imp::*;

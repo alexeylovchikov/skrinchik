@@ -458,6 +458,9 @@ impl App {
             app.open_path(&p);
         }
         if capture_only {
+            if let Some(h) = app.win {
+                cover::see_through(h, true);
+            }
             app.start_capture(&cc.egui_ctx);
         }
         if let Some(path) = screenshot {
@@ -1855,6 +1858,9 @@ impl eframe::App for App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     self.capture_hidden = false;
                 }
+                if let Some(h) = self.win {
+                    cover::see_through(h, false);
+                }
                 match r {
                     Some(Ok(cap)) => {
                         let name = trf("Screenshot {}", &[&clock_now()]);
@@ -1877,6 +1883,9 @@ impl eframe::App for App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     self.capture_hidden = false;
+                }
+                if let Some(h) = self.win {
+                    cover::see_through(h, false);
                 }
             }
         }
@@ -1902,8 +1911,13 @@ impl eframe::App for App {
             if let Some(outcome) = p.ui(ui) {
                 self.show_pointer = p.show_pointer;
                 self.picker = None;
+                // nothing was taken, and this window was opened only to take it: it closes
+                // without first showing itself as the program's window
+                let closing = matches!(outcome, picker::Outcome::Cancel) && self.capture_only && self.base.is_none();
                 match self.covered.take() {
+                    Some(saved) if closing => cover::hide(saved),
                     Some(saved) => cover::restore(saved),
+                    None if closing => ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false)),
                     None => {
                         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -1914,8 +1928,7 @@ impl eframe::App for App {
                         let name = trf("Screenshot {}", &[&clock_now()]);
                         self.set_image(img, name, tr("Screenshot").into(), None);
                     }
-                    // nothing was taken, and this window was opened only to take it
-                    picker::Outcome::Cancel if self.capture_only && self.base.is_none() => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    picker::Outcome::Cancel if closing => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                     picker::Outcome::Cancel => {}
                 }
                 self.capture_only = false;
