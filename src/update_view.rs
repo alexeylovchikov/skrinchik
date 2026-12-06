@@ -1,6 +1,7 @@
 //! Menu → Check for Updates: the look at GitHub once a day when the program starts, the notice
 //! about a newer version and the window with what is new in it — and, where the program was
-//! installed from the MSI, the button that downloads the new one, checks it and installs it.
+//! installed from the MSI or from the RPM of RHEL, the button that downloads the new one,
+//! checks it and installs it; on RHEL then the one that starts the new version.
 
 use crate::i18n::{tr, trf};
 use crate::models::{human_size, read_setting, write_setting};
@@ -45,6 +46,8 @@ pub enum Event {
     Toast(String),
     /// The installer goes on once the program has closed.
     Quit,
+    /// The new version is installed: start it and close this one.
+    Restart,
 }
 
 fn now() -> i64 {
@@ -158,6 +161,15 @@ impl State {
                 (self.latest, self.shown_as, self.install) = (Some(release), Some(Pack::Msi), Some((rx, Step::Downloading(4_200_000))));
             }
             "msi" => (self.latest, self.shown_as) = (Some(release), Some(Pack::Msi)),
+            "rpm" | "rpm-done" => {
+                let mut release = release;
+                release.assets.push(("skrinchik-9.9.0-1.el10.x86_64.rpm".to_string(), format!("https://github.com/{}/releases/download/v9.9.0/skrinchik-9.9.0-1.el10.x86_64.rpm", update::REPO)));
+                (self.latest, self.shown_as) = (Some(release), Some(Pack::Rpm(10)));
+                if what == "rpm-done" {
+                    let (_, rx) = std::sync::mpsc::channel();
+                    self.install = Some((rx, Step::Done));
+                }
+            }
             _ => self.latest = Some(release),
         }
     }
@@ -195,8 +207,9 @@ impl State {
         let found = self.found().cloned();
         let latest = self.latest.as_ref().map(|r| r.version.clone());
         let asset = found.as_ref().and_then(|r| r.asset_for(pack).cloned());
-        let installable = (update::can_install(pack) || self.shown_as == Some(Pack::Msi)) && asset.is_some() && found.as_ref().is_some_and(|r| r.assets.iter().any(|(n, _)| n == update::SUMS));
-        let (mut close, mut skip, mut again, mut install) = (false, false, false, false);
+        let installable = (update::can_install(pack) || matches!(self.shown_as, Some(Pack::Msi | Pack::Rpm(_)))) && asset.is_some() && found.as_ref().is_some_and(|r| r.assets.iter().any(|(n, _)| n == update::SUMS));
+        let done = step == Some(Step::Done);
+        let (mut close, mut skip, mut again, mut install, mut restart) = (false, false, false, false, false);
         let mut open_url: Option<String> = None;
 
         shade(&ctx, "update-shade", full);
@@ -236,6 +249,7 @@ impl State {
                     say(ui, &trf("You have {}.", &[&VERSION]), 13.5, DIM);
                     ui.add_space(2.0);
                     let how = match &asset {
+                        Some(_) if installable && matches!(pack, Pack::Rpm(_)) => tr("Install downloads the package, checks it against the release's checksums and installs it with dnf without questions; the system asks for your password. Then restart Skrinchik. Save or copy your picture first: what is open is not kept."),
                         Some(_) if installable => tr("Install downloads the installer and checks it against the release's checksums. Windows asks to allow it; then Skrinchik closes, the update is installed without questions and Skrinchik starts again. Save or copy your picture first: what is open is not kept."),
                         Some(_) => tr("The file is downloaded by your browser. Close Skrinchik, then install it the way you installed this version."),
                         None => tr("The release page lists the files for every system."),
@@ -248,8 +262,10 @@ impl State {
                             Step::Downloading(n) if *n > 0 => (trf("Downloading the installer… {}", &[&human_size(*n)]), TEXT),
                             Step::Downloading(_) => (tr("Downloading the installer…").to_string(), TEXT),
                             Step::Checking => (tr("Checking the installer…").to_string(), TEXT),
+                            Step::Installing if matches!(pack, Pack::Rpm(_)) => (tr("Installing — enter your password in the window of the system…").to_string(), TEXT),
                             Step::Installing => (tr("Installing — allow it in the window of Windows…").to_string(), TEXT),
                             Step::HandedOver => (tr("Skrinchik closes now; the update is installed and Skrinchik starts again.").to_string(), TEXT),
+                            Step::Done => (trf("Skrinchik {} is installed. Restart the program to use it.", &[&r.version]), GREEN),
                             Step::Failed(e) => (trf("Could not install: {}", &[&e]), RED),
                         };
                         ui.horizontal_wrapped(|ui| {
@@ -266,6 +282,10 @@ impl State {
                     crate::changelog::notes(ui, r.notes(), (full.height() - 380.0).clamp(90.0, 300.0));
                     ui.add_space(10.0);
                     ui.horizontal_wrapped(|ui| {
+                        if done {
+                            restart = button(ui, tr("Restart Skrinchik"), true, true);
+                            return;
+                        }
                         match &asset {
                             Some((_, url)) if installable => {
                                 install = button(ui, &trf("Install {}", &[&r.version]), true, !busy);
@@ -330,6 +350,9 @@ impl State {
             if !busy {
                 self.install = None;
             }
+        }
+        if restart && self.shown_as.is_none() {
+            return Some(Event::Restart);
         }
         if quit { Some(Event::Quit) } else { event }
     }

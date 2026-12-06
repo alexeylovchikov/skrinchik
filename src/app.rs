@@ -516,6 +516,9 @@ impl App {
                 // program can install by itself, while it installs, with none and with no answer
                 "update" => self.update.show_as("found"),
                 "update-msi" => self.update.show_as("msi"),
+                // on RHEL: before the package is installed with dnf, and once it is
+                "update-rpm" => self.update.show_as("rpm"),
+                "update-rpm-done" => self.update.show_as("rpm-done"),
                 "update-install" => self.update.show_as("install"),
                 "update-none" => self.update.show_as("none"),
                 "update-error" => self.update.show_as("error"),
@@ -2037,6 +2040,12 @@ impl eframe::App for App {
         match self.update.ui(ui, full) {
             Some(crate::update_view::Event::Toast(t)) => self.show_toast(t),
             Some(crate::update_view::Event::Quit) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+            // the new version is installed: it is started, and this one closes
+            Some(crate::update_view::Event::Restart) => match crate::update::own_file().map(|exe| std::process::Command::new(exe).spawn()) {
+                Some(Ok(_)) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                Some(Err(e)) => self.show_toast(trf("Could not start Skrinchik again: {}", &[&e])),
+                None => self.show_toast(tr("Could not start Skrinchik again: its file is not found").to_string()),
+            },
             None => {}
         }
         if let Some(t) = preferences::ui(&mut self.prefs_win, ui, full, &mut self.prefs, &mut self.bg_prefs) {

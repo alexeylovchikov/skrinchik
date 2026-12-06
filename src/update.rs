@@ -3,8 +3,10 @@
 //! that suits this computer. On Windows, when the program was installed from the MSI, the new
 //! MSI is downloaded and checked against the release's SHA256SUMS.txt, and a PowerShell script
 //! that Windows lets run as administrator (the UAC window) waits for Skrinchik to close,
-//! installs the MSI without questions and starts Skrinchik again. Elsewhere the release page
-//! is opened in the browser.
+//! installs the MSI without questions and starts Skrinchik again. On RHEL and the like, when
+//! the program was installed from the RPM, the new RPM is downloaded and checked the same way
+//! and installed with dnf through pkexec (the system asks for the password); then the program
+//! is restarted. Elsewhere the release page is opened in the browser.
 
 use crate::i18n::{tr, trf};
 use crate::json::Json;
@@ -113,8 +115,31 @@ pub fn fetch(api: &str) -> Result<Release, String> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pack {
     Msi,
+    /// An RPM of this major version of RHEL and the like.
+    Rpm(u32),
     /// Built from the sources, unpacked from the zip, another system: the release page is shown.
     Unknown,
+}
+
+/// The RPM this system takes, from its `/etc/os-release`: RHEL 9 or 10 and the systems built
+/// like them; any other system has none.
+pub fn linux_pack(os_release: &str) -> Pack {
+    let field = |key: &str| {
+        os_release
+            .lines()
+            .find_map(|l| l.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
+            .map(|v| v.trim().trim_matches('"').to_lowercase())
+            .unwrap_or_default()
+    };
+    let (id, like, version) = (field("ID"), field("ID_LIKE"), field("VERSION_ID"));
+    let family: Vec<&str> = std::iter::once(id.as_str()).chain(like.split_whitespace()).collect();
+    // Fedora names "rhel" nowhere and has other version numbers; openSUSE has RPMs of its own
+    if family.iter().any(|f| matches!(*f, "rhel" | "centos")) {
+        if let Some(major @ (9 | 10)) = version.split('.').next().and_then(|m| m.parse().ok()) {
+            return Pack::Rpm(major);
+        }
+    }
+    Pack::Unknown
 }
 
 /// The installer puts the program under Program Files; the zip is unpacked anywhere.
@@ -125,17 +150,61 @@ pub fn installed_by_msi(exe: &str, program_dirs: &[String]) -> bool {
 
 /// How this program was installed.
 pub fn pack() -> Pack {
-    if !cfg!(all(windows, target_arch = "x86_64")) {
+    let exe = std::env::current_exe().unwrap_or_default();
+    if cfg!(all(windows, target_arch = "x86_64")) {
+        let dirs: Vec<String> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"].iter().filter_map(|v| std::env::var(v).ok()).collect();
+        return if installed_by_msi(&exe.to_string_lossy(), &dirs) { Pack::Msi } else { Pack::Unknown };
+    }
+    // a package installs into /usr; an AppImage or a build of one's own is anywhere else
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || std::env::var_os("APPIMAGE").is_some() || !exe.starts_with("/usr/bin") {
         return Pack::Unknown;
     }
-    let exe = std::env::current_exe().unwrap_or_default();
-    let dirs: Vec<String> = ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"].iter().filter_map(|v| std::env::var(v).ok()).collect();
-    if installed_by_msi(&exe.to_string_lossy(), &dirs) { Pack::Msi } else { Pack::Unknown }
+    linux_pack(&std::fs::read_to_string("/etc/os-release").unwrap_or_default())
+}
+
+/// A program on PATH.
+fn on_path(name: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
 }
 
 /// Whether the program can install an update by itself here.
 pub fn can_install(pack: Pack) -> bool {
-    pack == Pack::Msi && cfg!(windows)
+    match pack {
+        Pack::Msi => cfg!(windows),
+        Pack::Rpm(_) => cfg!(target_os = "linux") && on_path("pkexec") && on_path("dnf"),
+        Pack::Unknown => false,
+    }
+}
+
+/// The command that installs the downloaded RPM with the system's own tool, without questions;
+/// the password is asked by the system (pkexec). The MSI goes another way, see `hand_over`.
+pub fn install_command(pack: Pack, file: &Path) -> Option<Vec<String>> {
+    match pack {
+        Pack::Rpm(_) => Some(vec!["pkexec".into(), "dnf".into(), "install".into(), "-y".into(), file.display().to_string()]),
+        _ => None,
+    }
+}
+
+/// What pkexec's and dnf's way of ending means.
+pub fn install_error(code: Option<i32>, stderr: &str) -> String {
+    match code {
+        // pkexec: the password window was closed, or the user may not do this
+        Some(126) => tr("the installation was cancelled").into(),
+        Some(127) => tr("the system did not allow the installation").into(),
+        _ => {
+            let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+            let tail = lines[lines.len().saturating_sub(3)..].join(" ");
+            if tail.is_empty() { trf("dnf ended with code {}", &[&code.unwrap_or(-1)]) } else { tail }
+        }
+    }
+}
+
+/// The program's own file, to start it again after an update: Linux names a running file that
+/// was replaced "… (deleted)".
+pub fn own_file() -> Option<PathBuf> {
+    let p = std::env::current_exe().ok()?;
+    let t = p.to_string_lossy();
+    Some(t.strip_suffix(" (deleted)").map(PathBuf::from).unwrap_or_else(|| p.clone()))
 }
 
 /// The list of checksums published with every release.
@@ -156,8 +225,11 @@ pub enum Step {
     /// How many bytes have come.
     Downloading(u64),
     Checking,
-    /// The UAC window of Windows is waiting for an answer.
+    /// The UAC window of Windows is waiting for an answer; on RHEL, pkexec waits for the
+    /// password, then dnf works.
     Installing,
+    /// RHEL: the new version is installed; the program is to be started again.
+    Done,
     /// The script runs as administrator and waits for Skrinchik to close; it installs the MSI
     /// and starts Skrinchik again.
     HandedOver,
@@ -437,9 +509,22 @@ pub fn install(r: &Release, pack: Pack, step: &dyn Fn(Step)) {
     if !can_install(pack) {
         return step(Step::Failed(tr("this system has no installer for it").into()));
     }
-    match prepare(r, pack, step) {
-        Ok(file) => hand_over(&file, step),
-        Err(e) => step(Step::Failed(e)),
+    let file = match prepare(r, pack, step) {
+        Ok(file) => file,
+        Err(e) => return step(Step::Failed(e)),
+    };
+    if pack == Pack::Msi {
+        return hand_over(&file, step);
+    }
+    let Some(cmd) = install_command(pack, &file) else { return step(Step::Failed(tr("this system has no installer for it").into())) };
+    step(Step::Installing);
+    match std::process::Command::new(&cmd[0]).args(&cmd[1..]).output() {
+        Ok(out) if out.status.success() => {
+            let _ = std::fs::remove_file(&file);
+            step(Step::Done)
+        }
+        Ok(out) => step(Step::Failed(install_error(out.status.code(), &String::from_utf8_lossy(&out.stderr)))),
+        Err(e) => step(Step::Failed(trf("could not run pkexec: {}", &[&e]))),
     }
 }
 
@@ -447,10 +532,11 @@ impl Release {
     /// The file of the release for a way of installing: found by how its name ends.
     pub fn asset_for(&self, pack: Pack) -> Option<&(String, String)> {
         let ending = match pack {
-            Pack::Msi => "-windows-x64.msi",
+            Pack::Msi => "-windows-x64.msi".to_string(),
+            Pack::Rpm(el) => format!(".el{el}.x86_64.rpm"),
             Pack::Unknown => return None,
         };
-        self.assets.iter().find(|(name, _)| name.ends_with(ending))
+        self.assets.iter().find(|(name, _)| name.ends_with(&ending))
     }
 
     /// What is new, out of the description: the part after its "What's new" heading (the table
@@ -550,6 +636,28 @@ mod tests {
     }
 
     #[test]
+    fn installs_the_rpm_with_dnf_on_rhel() {
+        // RHEL and the systems built like it, by their os-release; others have no RPM of ours
+        assert_eq!(linux_pack("NAME=\"AlmaLinux\"\nVERSION_ID=\"10.1\"\nID=\"almalinux\"\nID_LIKE=\"rhel centos fedora\"\n"), Pack::Rpm(10));
+        assert_eq!(linux_pack("ID=\"rocky\"\nID_LIKE=\"rhel centos fedora\"\nVERSION_ID=\"9.5\"\n"), Pack::Rpm(9));
+        assert_eq!(linux_pack("ID=\"rhel\"\nVERSION_ID=\"10.0\"\n"), Pack::Rpm(10));
+        assert_eq!(linux_pack("ID=rhel\nVERSION_ID=8.10\n"), Pack::Unknown);
+        assert_eq!(linux_pack("ID=fedora\nVERSION_ID=43\n"), Pack::Unknown);
+        assert_eq!(linux_pack("ID=ubuntu\nID_LIKE=debian\nVERSION_ID=\"24.04\"\n"), Pack::Unknown);
+        assert_eq!(linux_pack(""), Pack::Unknown);
+        // without questions, the password asked by the system
+        let f = Path::new("/home/u/.cache/skrinchik/update/skrinchik-0.7.0-1.el10.x86_64.rpm");
+        assert_eq!(install_command(Pack::Rpm(10), f).unwrap(), ["pkexec", "dnf", "install", "-y", "/home/u/.cache/skrinchik/update/skrinchik-0.7.0-1.el10.x86_64.rpm"]);
+        assert_eq!(install_command(Pack::Msi, f), None);
+        assert_eq!(install_command(Pack::Unknown, f), None);
+        // what pkexec and dnf ended with
+        assert_eq!(install_error(Some(126), ""), "the installation was cancelled");
+        assert_eq!(install_error(Some(127), ""), "the system did not allow the installation");
+        assert_eq!(install_error(Some(1), "\nError: one\n  two \nthree\nfour\n"), "two three four");
+        assert_eq!(install_error(Some(1), ""), "dnf ended with code 1");
+    }
+
+    #[test]
     fn compares_versions_as_numbers() {
         assert_eq!(version_of("v0.4.10"), Some([0, 4, 10]));
         assert_eq!(version_of(" 1.2.3\n"), Some([1, 2, 3]));
@@ -570,14 +678,19 @@ mod tests {
           {"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/alexeylovchikov/skrinchik/releases/download/v0.3.0/SHA256SUMS.txt"},
           {"name":"skrinchik-0.3.0-windows-x64.msi","browser_download_url":"https://github.com/alexeylovchikov/skrinchik/releases/download/v0.3.0/skrinchik-0.3.0-windows-x64.msi"},
           {"name":"skrinchik-0.3.0-windows-x64.zip","browser_download_url":"https://github.com/alexeylovchikov/skrinchik/releases/download/v0.3.0/skrinchik-0.3.0-windows-x64.zip"},
+          {"name":"skrinchik-0.3.0-1.el10.x86_64.rpm","browser_download_url":"https://github.com/alexeylovchikov/skrinchik/releases/download/v0.3.0/skrinchik-0.3.0-1.el10.x86_64.rpm"},
+          {"name":"skrinchik-0.3.0-1.el9.x86_64.rpm","browser_download_url":"https://github.com/alexeylovchikov/skrinchik/releases/download/v0.3.0/skrinchik-0.3.0-1.el9.x86_64.rpm"},
           {"name":"elsewhere.msi","browser_download_url":"https://example.com/elsewhere-windows-x64.msi"}],
         "body":"## Downloads\n\n| File | For |\n|---|---|\n| `a.msi` | Windows |\n\n## What's new\n\n### New\n- **Updates**: found and installed.\n\n### Fixed\n- A thing.\n"}"###;
 
     #[test]
     fn reads_a_release_and_picks_the_file() {
         let r = release_from(&crate::json::parse(ANSWER).unwrap()).unwrap();
-        assert_eq!((r.version.as_str(), r.url.as_str(), r.assets.len()), ("0.3.0", "https://github.com/alexeylovchikov/skrinchik/releases/tag/v0.3.0", 3));
+        assert_eq!((r.version.as_str(), r.url.as_str(), r.assets.len()), ("0.3.0", "https://github.com/alexeylovchikov/skrinchik/releases/tag/v0.3.0", 5));
         assert_eq!(r.asset_for(Pack::Msi).map(|a| a.0.as_str()), Some("skrinchik-0.3.0-windows-x64.msi"));
+        assert_eq!(r.asset_for(Pack::Rpm(10)).map(|a| a.0.as_str()), Some("skrinchik-0.3.0-1.el10.x86_64.rpm"));
+        assert_eq!(r.asset_for(Pack::Rpm(9)).map(|a| a.0.as_str()), Some("skrinchik-0.3.0-1.el9.x86_64.rpm"));
+        assert_eq!(r.asset_for(Pack::Rpm(8)), None);
         assert_eq!(r.asset_for(Pack::Unknown), None);
         assert!(r.asset_for(Pack::Msi).unwrap().1.starts_with("https://github.com/alexeylovchikov/skrinchik/releases/download/"));
         assert_eq!(r.notes(), "\n### New\n- **Updates**: found and installed.\n\n### Fixed\n- A thing.\n");

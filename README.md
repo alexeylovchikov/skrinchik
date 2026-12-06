@@ -311,8 +311,11 @@ that off. When there is one, a notice says so and the line **Check for Updatesâ€
 becomes **Update to â€¦**: its window shows what is new. On Windows, when the program was
 installed from the MSI, **Install** downloads the new installer, checks it against the
 release's `SHA256SUMS.txt` and installs it: Windows asks to allow it, Skrinchik closes, and
-starts again updated. Save or copy the open picture first. Everywhere else the window leads
-to the release page.
+starts again updated. On RHEL 9 and 10 and the systems built like them, when the program was
+installed from the RPM, **Install** downloads the new RPM, checks it the same way and
+installs it with `dnf` without questions; the system asks for your password, and
+**Restart Skrinchik** starts the new version. Save or copy the open picture first.
+Everywhere else the window leads to the release page.
 
 ## Interface language
 
