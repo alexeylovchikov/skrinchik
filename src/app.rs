@@ -275,6 +275,9 @@ pub struct App {
     fresh_censor: Option<usize>,
     /// The slider is being pulled and what it changes is already remembered for undo.
     size_pull: bool,
+    /// A stroke of the pen or the healing brush whose size was changed while it is drawn is
+    /// made of pieces, one for each size: those already finished, until it is let go.
+    stroke_done: Vec<Shape>,
     text_buf: String,
     pop: Option<(Pop, Pos2)>,
     pop_opened_frame: u64,
@@ -409,6 +412,7 @@ impl App {
             editing_text: None,
             fresh_censor: None,
             size_pull: false,
+            stroke_done: Vec::new(),
             text_buf: String::new(),
             pop: None,
             pop_opened_frame: 0,
@@ -1602,6 +1606,7 @@ impl App {
                                 let step = if key == Key::CloseBracket { 1.0 } else { -1.0 };
                                 let s = &mut self.tool_size[self.tool as usize];
                                 *s = (s.round() + step).clamp(SIZE_MIN, SIZE_MAX);
+                                self.restroke();
                             }
                             Key::I if self.base.is_some() && !self.snippet.open && self.dialog.is_none() && !self.models_win.open && !self.prefs_win.open && !self.update.open => self.insert_image_dialog(),
                             Key::X if self.base.is_some() && !self.snippet.open && self.dialog.is_none() && !self.models_win.open && !self.prefs_win.open && !self.update.open => self.toggle_cut(),
@@ -2928,6 +2933,7 @@ impl App {
             // went down, and that is the place that says what was caught
             let p = if resp.drag_started() { ctx.input(|i| i.pointer.press_origin()).unwrap_or(p) } else { p };
             let bp = self.to_base(p);
+            self.stroke_done.clear();
             if middle {
                 self.drag = Some(Drag::Pan);
             } else {
@@ -3131,6 +3137,26 @@ impl App {
         }
         let released = resp.drag_stopped() || resp.clicked();
         if released {
+            let mut pieces = std::mem::take(&mut self.stroke_done);
+            if !pieces.is_empty() && matches!(self.drag, Some(Drag::Draw(_))) {
+                // a stroke drawn in pieces of different sizes: the last joins them if anything
+                // was drawn with it, and all of them are one step back
+                let Some(Drag::Draw(shape)) = self.drag.take() else { return };
+                if matches!(&shape, Shape::Pen { pts, .. } | Shape::Heal { pts, .. } if pts.len() > 1) {
+                    pieces.push(shape);
+                }
+                self.push_undo();
+                if matches!(pieces[0], Shape::Pen { .. }) {
+                    let b = pieces.iter().map(|s| s.bounds()).reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]).unwrap();
+                    let grown = grown_frame(self.frame(), b);
+                    if grown != self.frame() {
+                        self.dialog = Some(Dialog::GrowSheet(grown));
+                    }
+                }
+                self.shapes.extend(pieces);
+                self.dirty = true;
+                return;
+            }
             if let Some(Drag::Draw(shape)) = self.drag.take() {
                 let b = shape.bounds();
                 let big = (b[2] - b[0]) > 3.0 * px || (b[3] - b[1]) > 3.0 * px;
@@ -3161,6 +3187,33 @@ impl App {
         }
     }
 
+    /// The size of the tool changed with a stroke of the pen or the healing brush being drawn:
+    /// what is drawn so far is kept as it is, and the stroke goes on from its last point with
+    /// the new size, as in Photoshop.
+    fn restroke(&mut self) {
+        let px = 1.0 / self.disp_scale;
+        let size = self.tool_size[self.tool as usize];
+        let Some(Drag::Draw(shape)) = &mut self.drag else { return };
+        let (pts, width, new) = match shape {
+            Shape::Pen { pts, width, .. } => (pts, width, stroke_width(size, px)),
+            Shape::Heal { pts, width } => (pts, width, highlight_width(size, px)),
+            _ => return,
+        };
+        if pts.len() < 2 {
+            // nothing drawn yet: the stroke simply starts with the new size
+            *width = new;
+            return;
+        }
+        let last = *pts.last().unwrap();
+        let mut next = shape.clone();
+        if let Shape::Pen { pts, width, .. } | Shape::Heal { pts, width } = &mut next {
+            *pts = vec![last];
+            *width = new;
+        }
+        let done = std::mem::replace(shape, next);
+        self.stroke_done.push(done);
+    }
+
     fn begin_text_edit(&mut self, i: usize) {
         if let Some(Shape::Text { text, .. }) = self.shapes.get(i) {
             let t = text.clone();
@@ -3181,22 +3234,35 @@ impl App {
         if let Some(Drag::Draw(shape)) = &self.drag {
             let sc = self.disp_scale;
             match shape {
-                Shape::Pen { pts, color, width } | Shape::Highlight { pts, color, width } => {
-                    let line: Vec<Pos2> = pts.iter().map(|p| self.to_screen(*p)).collect();
-                    let w = width * sc;
-                    if line.len() > 1 {
-                        painter.add(egui::Shape::line(line.clone(), Stroke::new(w, *color)));
-                    }
-                    if matches!(shape, Shape::Pen { .. }) {
-                        for p in [line.first(), line.last()].into_iter().flatten() {
-                            painter.circle_filled(*p, w / 2.0, *color);
+                Shape::Pen { .. } | Shape::Highlight { .. } => {
+                    // the pieces of other sizes the stroke has so far, then the one being drawn
+                    for piece in self.stroke_done.iter().chain([shape]) {
+                        let (Shape::Pen { pts, color, width } | Shape::Highlight { pts, color, width }) = piece else { continue };
+                        let line: Vec<Pos2> = pts.iter().map(|p| self.to_screen(*p)).collect();
+                        let w = width * sc;
+                        if line.len() > 1 {
+                            painter.add(egui::Shape::line(line.clone(), Stroke::new(w, *color)));
+                        }
+                        if matches!(piece, Shape::Pen { .. }) {
+                            for p in [line.first(), line.last()].into_iter().flatten() {
+                                painter.circle_filled(*p, w / 2.0, *color);
+                            }
                         }
                     }
                 }
-                Shape::Heal { pts, width } => {
-                    // where it will heal, as a round brush, until it is let go
-                    let line: Vec<Pos2> = pts.iter().map(|p| self.to_screen(*p)).collect();
-                    if let Some((img, r)) = heal_preview(&line, width * sc, ui.ctx().pixels_per_point()) {
+                Shape::Heal { .. } => {
+                    // where it will heal, as a round brush, until it is let go: every piece of
+                    // the stroke, each as wide as it was drawn
+                    let lines: Vec<(Vec<Pos2>, f32)> = self
+                        .stroke_done
+                        .iter()
+                        .chain([shape])
+                        .filter_map(|s| match s {
+                            Shape::Heal { pts, width } => Some((pts.iter().map(|p| self.to_screen(*p)).collect(), width * sc)),
+                            _ => None,
+                        })
+                        .collect();
+                    if let Some((img, r)) = heal_preview(&lines, ui.ctx().pixels_per_point()) {
                         let tex = ui.ctx().load_texture("heal-preview", img, egui::TextureOptions::LINEAR);
                         painter.image(tex.id(), r, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
                         heal_tex = Some(tex);
@@ -5345,34 +5411,45 @@ mod tests {
 /// The picture of a healing stroke along `line` on the screen, `width` points wide: one round
 /// brush, see-through and with a darker rim, whose overlaps do not add up. Made at `ppp`
 /// pixels for a point, with the place on the screen it goes to.
-fn heal_preview(line: &[Pos2], width: f32, ppp: f32) -> Option<(egui::ColorImage, Rect)> {
+fn heal_preview(lines: &[(Vec<Pos2>, f32)], ppp: f32) -> Option<(egui::ColorImage, Rect)> {
     use tiny_skia as sk;
-    let width = width.max(1.0);
-    let r = Rect::from_points(line).expand(width / 2.0 + 2.0);
+    let lines: Vec<(&[Pos2], f32)> = lines.iter().filter(|(l, _)| !l.is_empty()).map(|(l, w)| (l.as_slice(), w.max(1.0))).collect();
+    let r = lines.iter().map(|(l, w)| Rect::from_points(l).expand(w / 2.0 + 2.0)).reduce(|a, b| a.union(b))?;
     let (pw, ph) = ((r.width() * ppp).ceil() as u32, (r.height() * ppp).ceil() as u32);
     if pw == 0 || ph == 0 || pw > 8192 || ph > 8192 {
         return None;
     }
     let mut pm = sk::Pixmap::new(pw, ph)?;
-    let mut pb = sk::PathBuilder::new();
-    let first = line.first()?;
-    pb.move_to(first.x, first.y);
-    if line.len() == 1 {
-        pb.line_to(first.x + 0.01, first.y);
-    }
-    for p in &line[1..] {
-        pb.line_to(p.x, p.y);
-    }
-    let path = pb.finish()?;
+    let path = |line: &[Pos2]| {
+        let mut pb = sk::PathBuilder::new();
+        let first = line.first()?;
+        pb.move_to(first.x, first.y);
+        if line.len() == 1 {
+            pb.line_to(first.x + 0.01, first.y);
+        }
+        for p in &line[1..] {
+            pb.line_to(p.x, p.y);
+        }
+        pb.finish()
+    };
     let t = sk::Transform::from_row(ppp, 0.0, 0.0, ppp, -r.min.x * ppp, -r.min.y * ppp);
     let stroke = |w: f32| sk::Stroke { width: w, line_cap: sk::LineCap::Round, line_join: sk::LineJoin::Round, ..Default::default() };
     let mut paint = sk::Paint::default();
-    // the rim, then the inside laid in place of it, not over it
+    // the rims of all the pieces, then the insides laid in place of them, not over them, so
+    // that the pieces show as one stroke
     paint.set_color_rgba8(40, 40, 40, 150);
-    pm.stroke_path(&path, &paint, &stroke(width), t, None);
-    paint.set_color_rgba8(255, 255, 255, 100);
     paint.blend_mode = sk::BlendMode::Source;
-    pm.stroke_path(&path, &paint, &stroke((width - 3.0).max(0.5)), t, None);
+    for (line, width) in &lines {
+        if let Some(p) = path(line) {
+            pm.stroke_path(&p, &paint, &stroke(*width), t, None);
+        }
+    }
+    paint.set_color_rgba8(255, 255, 255, 100);
+    for (line, width) in &lines {
+        if let Some(p) = path(line) {
+            pm.stroke_path(&p, &paint, &stroke((width - 3.0).max(0.5)), t, None);
+        }
+    }
     let img = egui::ColorImage::from_rgba_premultiplied([pw as usize, ph as usize], pm.data());
     Some((img, Rect::from_min_size(r.min, vec2(pw as f32 / ppp, ph as f32 / ppp))))
 }
