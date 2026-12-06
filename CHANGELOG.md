@@ -1,6 +1,20 @@
 # Changelog
 
-<!-- last-commit: e9055fe24b8ef0d6280b603fc85b1e420fdb038b -->
+<!-- last-commit: 1cc198fe32b55cb0d316b79916a568c6382c139d -->
+
+## 0.7.0 — 2026-12-06
+
+### New
+- A shape drawn past the edge of the picture no longer makes the canvas larger by itself: Skrinchik asks first, and **Enlarge** (or `Enter`) grows it. Only the pen, line, arrow, rectangle and oval can grow the canvas; the highlighter and the **Healing Brush** stay within it.
+- `[` and `]` make the tool smaller and larger, as in Photoshop, also in the middle of a stroke of the pen or the **Healing Brush**: what is drawn keeps its size and the stroke goes on with the new one. Undo takes back the whole stroke.
+- The pen and the **Healing Brush** show a see-through circle as large as what they paint in place of the mouse pointer.
+- **Eyedropper** in the colour picker: click the button next to the colour, then anywhere on the picture to take the colour under the pointer; `Esc` puts it away.
+- The colour of the canvas (white, see-through or another) moved from the bar under the picture to **Image Options**, as the row **Canvas Colour**.
+- Linux: on RHEL 9 and 10, Skrinchik installed from the RPM installs its updates itself: **Install** downloads the package, checks it and installs it, the system asking only for your password, and **Restart Skrinchik** starts the new version.
+
+### Fixed
+- A stroke of the pen or the highlighter showed sharp spikes at its turns while it was drawn, and looked smooth only once let go.
+- Windows: a screenshot started from the program's window flashed a blank white window over the screen for a moment as the screen picker appeared.
 
 ## 0.6.0 — 2026-12-05
 
