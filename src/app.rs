@@ -2717,7 +2717,7 @@ impl App {
     fn image_options_section(&mut self, ui: &mut Ui) {
         section_title(ui, tr("Image Options"));
         let none = self.settings.mode == BgMode::None;
-        let heights: Vec<f32> = if none { vec![55.0; 3] } else { vec![55.0; 6] };
+        let heights: Vec<f32> = if none { vec![55.0; 4] } else { vec![55.0; 7] };
         let rows = card_rows(ui, &heights);
         let mut i = 0;
         let p = stepper_row(ui, rows[i], "pad", tr("Padding"), self.settings.padding, 0, 75, 5, !none);
@@ -2779,6 +2779,10 @@ impl App {
         if small_round(ui, pos2(row.right() - 30.0, row.center().y), Id::new("rot-r"), ic::ARROW_CLOCKWISE, true).on_hover_text(tr("Rotate right")).clicked() {
             self.rotate(true);
         }
+        i += 1;
+        let row = rows[i];
+        row_label(ui, row, tr("Canvas Colour"), true);
+        self.sheet_buttons(ui, row.right() - 14.0, row.center().y);
         ui.add_space(6.0);
     }
 
@@ -3738,9 +3742,6 @@ impl App {
                 self.begin_obj_crop(i);
             }
         }
-        // the colour of the sheet, seen where it is larger than the picture or the picture is clear
-        let gs = group(ui, gl.right() + 13.0, 3);
-        self.sheet_buttons(ui, gs, y);
         let gh = group(ui, area.right() - 12.0 - 116.0, 3);
         let can_undo = !self.undo.is_empty();
         let can_redo = !self.redo.is_empty();
@@ -3781,9 +3782,10 @@ impl App {
         }
     }
 
-    /// White, see-through or another colour for the sheet under the picture, in `group`.
-    fn sheet_buttons(&mut self, ui: &mut Ui, group: Rect, cy: f32) {
-        let dot = |k: f32| pos2(group.left() + 24.0 + k * 34.0, cy);
+    /// White, see-through or another colour for the sheet under the picture, seen where it is
+    /// larger than the picture or the picture is clear: three dots ending at `right`.
+    fn sheet_buttons(&mut self, ui: &mut Ui, right: f32, cy: f32) {
+        let dot = |k: f32| pos2(right - 11.0 - (2.0 - k) * 34.0, cy);
         let sheet = self.sheet;
         let mut set = |app: &mut Self, c: Color32| {
             if app.sheet != c {
