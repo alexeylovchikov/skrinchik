@@ -1597,6 +1597,12 @@ impl App {
                             Key::Delete | Key::Backspace if !self.models_win.open => self.delete_selected(),
                             Key::Enter if self.obj_crop.is_some() => self.apply_obj_crop(),
                             Key::Enter if self.crop_mode.is_some() => self.apply_crop(),
+                            // smaller and larger, as in Photoshop; held down, the key repeats
+                            Key::OpenBracket | Key::CloseBracket if !matches!(self.tool, Tool::Select | Tool::Text) => {
+                                let step = if key == Key::CloseBracket { 1.0 } else { -1.0 };
+                                let s = &mut self.tool_size[self.tool as usize];
+                                *s = (s.round() + step).clamp(SIZE_MIN, SIZE_MAX);
+                            }
                             Key::I if self.base.is_some() && !self.snippet.open && self.dialog.is_none() && !self.models_win.open && !self.prefs_win.open && !self.update.open => self.insert_image_dialog(),
                             Key::X if self.base.is_some() && !self.snippet.open && self.dialog.is_none() && !self.models_win.open && !self.prefs_win.open && !self.update.open => self.toggle_cut(),
                             _ => {
@@ -2867,8 +2873,17 @@ impl App {
             let mut c = match self.tool {
                 Tool::Select => egui::CursorIcon::Default,
                 Tool::Text => egui::CursorIcon::Text,
+                // the pen and the healing brush show the brush itself in place of the pointer
+                Tool::Pen | Tool::Heal => egui::CursorIcon::None,
                 _ => egui::CursorIcon::Crosshair,
             };
+            if let (Tool::Pen | Tool::Heal, Some(p)) = (self.tool, resp.hover_pos()) {
+                let size = self.tool_size[self.tool as usize];
+                let px = 1.0 / self.disp_scale;
+                let width = if self.tool == Tool::Pen { stroke_width(size, px) } else { highlight_width(size, px) };
+                let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("brush-cursor"))).with_clip_rect(resp.rect);
+                brush_cursor(&painter, p, width * self.disp_scale / 2.0);
+            }
             if matches!(self.tool, Tool::Select | Tool::Text) {
                 // over a handle of the selected shape: say which way it pulls
                 let framed = self.editing_text.or(self.selected.filter(|_| self.tool == Tool::Select));
@@ -4254,6 +4269,7 @@ impl App {
                     (tr("Zoom in / out / reset"), "Ctrl++ / Ctrl+− / Ctrl+0"),
                     (tr("Tools"), tr("0–9 or S P T L A R O H C N")),
                     (tr("Straight lines, squares"), tr("hold Shift")),
+                    (tr("Tool size: smaller / larger"), "[ / ]"),
                     (tr("Quit"), "Ctrl+Q"),
                 ]
                 .iter()
@@ -4807,6 +4823,15 @@ fn shape_color(s: &Shape) -> Option<Color32> {
 /// Whether the pointer is over the widget of `resp` with no button or other control lying on
 /// it there. A control that takes clicks only leaves the drags to the widget under it, so
 /// egui counts that one as hovered too, and its cursor would show over the button.
+/// The pointer of a brush: a circle as large as what it paints, see-through, with a light rim
+/// in a dark one so that it shows on any picture.
+fn brush_cursor(painter: &egui::Painter, at: Pos2, r: f32) {
+    let r = r.max(1.5);
+    painter.circle_filled(at, r, Color32::from_white_alpha(28));
+    painter.circle_stroke(at, r + 0.5, Stroke::new(1.0, Color32::from_black_alpha(140)));
+    painter.circle_stroke(at, r - 0.5, Stroke::new(1.0, Color32::from_white_alpha(170)));
+}
+
 fn hovered_alone(ctx: &egui::Context, resp: &egui::Response) -> bool {
     if !resp.hovered() {
         return false;
