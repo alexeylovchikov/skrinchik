@@ -59,6 +59,18 @@ fn hl_color(c: Color32) -> Color32 {
 }
 
 #[derive(Clone)]
+/// A window cloaked while it changes size for the picker or back, see `App::uncloak`.
+struct Uncloak {
+    /// The size, in physical pixels, at which the window covers the desktop.
+    cover: (i32, i32),
+    /// Whether the window is going to that size, or back from it to its own.
+    to_cover: bool,
+    /// The frame on which, and the time at which, the window was first seen at its new size.
+    since: Option<(u64, std::time::Instant)>,
+    /// Uncloaked by then whatever happens, so the window is never left unseen.
+    until: std::time::Instant,
+}
+
 struct Snapshot {
     base: [u32; 2],
     shapes: Vec<Shape>,
@@ -316,6 +328,10 @@ pub struct App {
     covered: Option<cover::Saved>,
     /// The window, to keep it out of the screenshot while one is taken.
     win: Option<cover::Handle>,
+    /// The window is cloaked while it changes from its own size to the picker over the
+    /// desktop and back, and is uncloaked once it has drawn what it now shows: until then it
+    /// would show a blank window, or its last picture stretched or squeezed.
+    uncloak: Option<Uncloak>,
     /// Whether the picker draws the mouse pointer into the screenshot; kept until the program closes.
     show_pointer: bool,
     /// Started with `--capture` for one screenshot: closes if the user cancels it.
@@ -439,6 +455,7 @@ impl App {
             picker: None,
             covered: None,
             win: cover::handle(cc),
+            uncloak: None,
             show_pointer: false,
             capture_only,
             bg_prefs: background::supported().then(background::Prefs::load),
@@ -1233,6 +1250,43 @@ impl App {
         self.extract_text(ctx);
     }
 
+    /// Cloaks the window while it changes size for the picker or back, to be uncloaked once it
+    /// has drawn itself at the new size: the frame after next, as the next may still be the
+    /// old picture.
+    fn cloak_for_change(&mut self, cover: (i32, i32), to_cover: bool) {
+        if let Some(h) = self.win {
+            cover::cloak(h, true);
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(700);
+            self.uncloak = Some(Uncloak { cover, to_cover, since: None, until });
+        }
+    }
+
+    /// Uncloaks the window two whole frames, and no less than a few hundredths of a second,
+    /// after it was first seen at its new size: the frame on which the size arrives may still
+    /// be drawn at the old one, and what is drawn reaches the screen a frame or two later.
+    fn uncloak_when_drawn(&mut self, ctx: &egui::Context) {
+        let Some(u) = &mut self.uncloak else { return };
+        let frame = ctx.cumulative_frame_nr();
+        let size = ctx.input(|i| {
+            let v = i.viewport();
+            let ppp = v.native_pixels_per_point.unwrap_or(1.0);
+            v.outer_rect.map(|r| ((r.width() * ppp).round() as i32, (r.height() * ppp).round() as i32))
+        });
+        let at_cover = size.is_some_and(|(w, h)| (w - u.cover.0).abs() <= 16 && (h - u.cover.1).abs() <= 16);
+        if u.since.is_none() && size.is_some() && at_cover == u.to_cover {
+            u.since = Some((frame, std::time::Instant::now()));
+        }
+        let drawn = u.since.is_some_and(|(f, t)| frame >= f + 2 && t.elapsed() >= std::time::Duration::from_millis(40));
+        if drawn || std::time::Instant::now() >= u.until {
+            self.uncloak = None;
+            if let Some(h) = self.win {
+                cover::cloak(h, false);
+            }
+        } else {
+            ctx.request_repaint();
+        }
+    }
+
     fn start_capture(&mut self, ctx: &egui::Context) {
         if self.capture_rx.is_some() || self.picker.is_some() {
             return;
@@ -1907,7 +1961,11 @@ impl eframe::App for App {
                 let r = match r {
                     Ok(cap) if cap.windows.is_some() => {
                         let p = picker::Picker::new(cap, self.show_pointer);
-                        self.covered = cover::cover(frame, p.desktop());
+                        // cloaked until the picker is drawn over the desktop: shown at once,
+                        // the window would first show its last picture stretched to that size
+                        let d = p.desktop();
+                        self.cloak_for_change((d.2, d.3), true);
+                        self.covered = cover::cover(frame, d);
                         if self.covered.is_none() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
@@ -1923,8 +1981,11 @@ impl eframe::App for App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     self.capture_hidden = false;
                 }
-                if let Some(h) = self.win {
-                    cover::cloak(h, false);
+                // with nothing to choose from the window comes back as it was, at once
+                if self.uncloak.is_none() {
+                    if let Some(h) = self.win {
+                        cover::cloak(h, false);
+                    }
                 }
                 match r {
                     Some(Ok(cap)) => {
@@ -1966,6 +2027,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.frame_no += 1;
+        self.uncloak_when_drawn(&ctx);
         if ctx.input(|i| !i.pointer.any_down() && !i.pointer.any_released()) {
             self.pop_just_closed = None;
         }
@@ -1975,13 +2037,19 @@ impl eframe::App for App {
             }
             if let Some(outcome) = p.ui(ui) {
                 self.show_pointer = p.show_pointer;
+                let d = p.desktop();
                 self.picker = None;
                 // nothing was taken, and this window was opened only to take it: it closes
                 // without first showing itself as the program's window
                 let closing = matches!(outcome, picker::Outcome::Cancel) && self.capture_only && self.base.is_none();
                 match self.covered.take() {
                     Some(saved) if closing => cover::hide(saved),
-                    Some(saved) => cover::restore(saved),
+                    Some(saved) => {
+                        // cloaked until it has drawn itself at its own size again, or it
+                        // would first show the picker squeezed into it
+                        self.cloak_for_change((d.2, d.3), false);
+                        cover::restore(saved);
+                    }
                     None if closing => ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false)),
                     None => {
                         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
