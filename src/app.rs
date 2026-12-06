@@ -1875,12 +1875,25 @@ pub fn is_wayland() -> bool {
     cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
+/// Opens a file or a folder with what the system opens it with. On Windows the path goes
+/// straight to the shell and never through the command interpreter, which reads `%NAME%` and
+/// `&` in a path as its own: a folder named for it could run a command.
+#[cfg(target_os = "windows")]
 pub fn open_with_system(p: &std::path::Path) -> bool {
-    #[cfg(target_os = "windows")]
-    let r = std::process::Command::new("cmd").args(["/C", "start", ""]).arg(p).spawn();
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (verb, file) = (wide("open".as_ref()), wide(p.as_os_str()));
+    // an answer above 32 says it was opened
+    unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) as usize > 32 }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn open_with_system(p: &std::path::Path) -> bool {
     #[cfg(target_os = "macos")]
     let r = std::process::Command::new("open").arg(p).spawn();
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     let r = std::process::Command::new("xdg-open").arg(p).spawn();
     r.is_ok()
 }
@@ -5376,6 +5389,22 @@ fn grown_frame(frame: Frame, b: [f32; 4]) -> Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The command interpreter of Windows reads `%NAME%` and `&` in what it is given as its
+    /// own, so a path handed to it can run a command: nothing in the program starts it.
+    #[test]
+    fn nothing_is_handed_to_the_command_interpreter() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // put together here, so that this test does not find itself
+        let started = format!("Command::new({}", "\"cmd");
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                assert!(!text.contains(&started), "{} starts cmd.exe", path.display());
+            }
+        }
+    }
 
     #[test]
     fn a_colour_is_read_from_its_hex_text() {
