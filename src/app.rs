@@ -111,6 +111,8 @@ enum Dialog {
     Changelog,
     About,
     Ocr { view: OcrView, langs: String },
+    /// A shape just drawn goes past the sheet: should the sheet grow to this frame?
+    GrowSheet(Frame),
 }
 
 /// What the text extraction dialog shows.
@@ -3127,12 +3129,12 @@ impl App {
                     self.push_undo();
                     // the strength of a censor block can still be set once it is seen
                     self.fresh_censor = matches!(shape, Shape::Censor { .. }).then_some(self.shapes.len());
-                    // a shape begun or ended beside the picture: the sheet grows to show it whole
-                    if !matches!(shape, Shape::Censor { .. }) {
+                    // a stroke or a figure that goes past the sheet: the user is asked whether
+                    // the sheet should grow to show it whole
+                    if matches!(shape, Shape::Pen { .. } | Shape::Line { .. } | Shape::Arrow { .. } | Shape::Rect { .. } | Shape::Oval { .. }) {
                         let grown = grown_frame(self.frame(), shape.bounds());
                         if grown != self.frame() {
-                            let [bw, bh] = self.base.unwrap_or([1, 1]);
-                            self.crop = (grown != [0, 0, bw as i32, bh as i32]).then_some(grown);
+                            self.dialog = Some(Dialog::GrowSheet(grown));
                         }
                     }
                     self.shapes.push(shape);
@@ -4219,6 +4221,10 @@ impl App {
 
     fn dialogs(&mut self, ui: &mut Ui, full: Rect) {
         let Some(d) = &self.dialog else { return };
+        if let Dialog::GrowSheet(grown) = *d {
+            self.grow_sheet_dialog(ui, full, grown);
+            return;
+        }
         let ctx = ui.ctx().clone();
         let shortcuts = matches!(d, Dialog::Shortcuts);
         let changelog = matches!(d, Dialog::Changelog);
@@ -4266,6 +4272,7 @@ impl App {
                 OcrView::Nothing => (tr("Text Extraction"), tr("No text was found in this picture. If it is written in a language that isn't ticked, tick that language and try again.").into()),
                 OcrView::Failed(e) => (tr("Text Extraction"), e.clone()),
             },
+            Dialog::GrowSheet(_) => unreachable!("shown by grow_sheet_dialog"),
         };
         let ocr_langs: Option<String> = if let Dialog::Ocr { langs, .. } = d { Some(langs.clone()) } else { None };
         let ocr_running = matches!(d, Dialog::Ocr { view: OcrView::Running, .. });
@@ -4343,6 +4350,49 @@ impl App {
             self.open_models(None);
         } else if close {
             self.close_dialog();
+        }
+    }
+
+    /// Asks whether the sheet should grow to `grown`, to take in a shape drawn past it.
+    fn grow_sheet_dialog(&mut self, ui: &mut Ui, full: Rect, grown: Frame) {
+        let ctx = ui.ctx().clone();
+        modal_shade(&ctx, "dialog-shade", full, 120);
+        let (mut grow, mut close) = (false, false);
+        egui::Area::new(Id::new("grow-sheet")).order(egui::Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(&ctx, |ui| {
+            egui::Frame::new()
+                .fill(SIDEBAR)
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(egui::Margin::same(20))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(0x4a, 0x4a, 0x4e)))
+                .show(ui, |ui| {
+                    ui.set_width(400.0);
+                    ui.label(egui::RichText::new(tr("Enlarge the Canvas?")).font(bold(16.0)).color(TEXT));
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new(tr("The drawing goes beyond the edge of the canvas. Enlarge the canvas to fit it?")).font(regular(14.0)).color(TEXT));
+                    ui.add_space(16.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ui.add(egui::Button::new(egui::RichText::new(tr("Enlarge")).font(bold(14.0))).fill(ACCENT).corner_radius(CornerRadius::same(16)).min_size(vec2(120.0, 34.0))).clicked() {
+                            grow = true;
+                        }
+                        if ui.add(egui::Button::new(egui::RichText::new(tr("Keep Size")).font(bold(14.0))).fill(BTN).corner_radius(CornerRadius::same(16)).min_size(vec2(120.0, 34.0))).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+        });
+        if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+            grow = true;
+        }
+        if grow {
+            // a step of its own: undo takes the sheet back first, then the shape
+            self.push_undo();
+            let [bw, bh] = self.base.unwrap_or([1, 1]);
+            self.crop = (grown != [0, 0, bw as i32, bh as i32]).then_some(grown);
+            self.dirty = true;
+            self.dialog = None;
+        } else if close {
+            self.dialog = None;
         }
     }
 
