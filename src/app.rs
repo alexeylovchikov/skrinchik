@@ -261,6 +261,12 @@ pub struct App {
     zoom_max: f32,
     pan: Vec2,
     texture: Option<TextureHandle>,
+    /// The picture as it is shown, for the eyedropper to take colours from.
+    shown: Option<RgbaImage>,
+    /// The eyedropper of the colour picker is on: a click on the picture takes its colour.
+    dropper: bool,
+    /// The colour the eyedropper took, for the open colour picker to use.
+    dropped: Option<Color32>,
     /// The picture of a healing stroke being drawn, kept until it is drawn on the screen.
     heal_preview: Option<TextureHandle>,
     layout: Layout,
@@ -398,6 +404,9 @@ impl App {
             zoom_max: 5.0,
             pan: Vec2::ZERO,
             texture: None,
+            shown: None,
+            dropper: false,
+            dropped: None,
             heal_preview: None,
             layout: Layout::default(),
             dirty: true,
@@ -1504,6 +1513,7 @@ impl App {
         self.dirty = false;
         if self.base.is_none() {
             self.texture = None;
+            self.shown = None;
             return;
         }
         let (img, layout) = if let Some(world) = self.crop_mode.as_ref().map(|c| c.world) {
@@ -1523,6 +1533,38 @@ impl App {
         match &mut self.texture {
             Some(t) => t.set(ci, egui::TextureOptions::LINEAR),
             None => self.texture = Some(ctx.load_texture("preview", ci, egui::TextureOptions::LINEAR)),
+        }
+        self.shown = Some(img);
+    }
+
+    /// The colour of the picture under `p` on the screen, without see-through.
+    fn colour_at(&self, p: Pos2) -> Option<Color32> {
+        let img = self.shown.as_ref()?;
+        let r = self.img_rect;
+        if !r.contains(p) {
+            return None;
+        }
+        let x = (((p.x - r.left()) / r.width()) * img.width() as f32) as u32;
+        let y = (((p.y - r.top()) / r.height()) * img.height() as f32) as u32;
+        let px = img.get_pixel(x.min(img.width() - 1), y.min(img.height() - 1));
+        Some(Color32::from_rgb(px[0], px[1], px[2]))
+    }
+
+    /// The eyedropper over the picture: the pointer is a cross with the colour under it beside
+    /// it, and a click hands that colour to the colour picker.
+    fn dropper_ui(&mut self, ui: &mut Ui, resp: &egui::Response) {
+        let ctx = ui.ctx().clone();
+        let Some(p) = resp.hover_pos().or(resp.interact_pointer_pos()) else { return };
+        let Some(c) = self.colour_at(p) else { return };
+        ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("dropper")));
+        let at = p + vec2(22.0, 22.0);
+        painter.circle_filled(at, 14.0, c);
+        painter.circle_stroke(at, 15.0, Stroke::new(2.0, Color32::WHITE));
+        painter.circle_stroke(at, 16.5, Stroke::new(1.0, Color32::from_black_alpha(160)));
+        if resp.clicked() || resp.drag_started() {
+            self.dropped = Some(c);
+            self.dropper = false;
         }
     }
 
@@ -1580,7 +1622,9 @@ impl App {
                     } else if !typing {
                         match key {
                             Key::Escape => {
-                                if self.pop.is_some() {
+                                if self.dropper {
+                                    self.dropper = false;
+                                } else if self.pop.is_some() {
                                     self.pop = None;
                                 } else if self.obj_crop.is_some() {
                                     self.leave_obj_crop();
@@ -2866,6 +2910,10 @@ impl App {
             self.obj_crop_ui(ui, area, &cresp);
         } else if self.cut.is_some() {
             self.cut_ui(ui, area, &cresp);
+        } else if self.dropper {
+            // the picture is not drawn on while a colour is taken from it
+            self.dropper_ui(ui, &cresp);
+            self.annotation_overlay(ui, area);
         } else {
             self.annotate_input(ui, &cresp);
             self.annotation_overlay(ui, area);
@@ -3811,6 +3859,13 @@ impl App {
 
     fn popovers(&mut self, ui: &mut Ui) {
         self.pop_rect = None;
+        // the eyedropper belongs to an open colour picker and goes with it
+        if !matches!(self.pop, Some((Pop::Custom(_), _))) {
+            self.dropper = false;
+            self.dropped = None;
+        }
+        // a click on the picture that takes a colour does not close the picker
+        let dropping = self.dropper || self.dropped.is_some();
         let Some((pop, at)) = self.pop else { return };
         // with Select the options are there for the selected object only: they go when it is
         // no longer selected, as after a step back
@@ -4151,7 +4206,12 @@ impl App {
                             ColorTarget::GradB => self.settings.grad.b,
                         };
                         let before = c;
-                        if color_picker(ui, &mut c) && c != before {
+                        let mut changed = color_picker(ui, &mut c, &mut self.dropper);
+                        if let Some(d) = self.dropped.take() {
+                            c = d;
+                            changed = true;
+                        }
+                        if changed && c != before {
                             match target {
                                 ColorTarget::Sheet => {
                                     // one opening of the picker is one step back
@@ -4193,7 +4253,7 @@ impl App {
         });
         self.pop_rect = Some(resp.response.rect);
         let clicked_outside = ctx.input(|i| i.pointer.any_pressed())
-            && ctx.input(|i| i.pointer.interact_pos()).map(|p| !resp.response.rect.contains(p)).unwrap_or(false)
+            && ctx.input(|i| i.pointer.interact_pos()).map(|p| !resp.response.rect.contains(p) && !(dropping && self.img_rect.contains(p))).unwrap_or(false)
             && self.frame_no > self.pop_opened_frame;
         if clicked_outside {
             self.pop_just_closed = Some(pop);

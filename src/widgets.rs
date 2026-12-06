@@ -301,9 +301,10 @@ pub fn outline_rect(ui: &Ui, rect: Rect, r: u8, color: Color32, w: f32) {
     ui.painter().rect_stroke(rect, CornerRadius::same(r), Stroke::new(w, color), StrokeKind::Inside);
 }
 
-/// A colour picker without see-through: the colour as `#RRGGBB` with a button that copies it,
-/// a square of saturation and brightness and a strip of hues. Returns `true` on a change.
-pub fn color_picker(ui: &mut Ui, color: &mut Color32) -> bool {
+/// A colour picker without see-through: the colour as `#RRGGBB` with a button that copies it
+/// and one that turns the eyedropper on and off (`picking`), a square of saturation and
+/// brightness and a strip of hues. Returns `true` on a change.
+pub fn color_picker(ui: &mut Ui, color: &mut Color32, picking: &mut bool) -> bool {
     use egui::ecolor::HsvaGamma;
     let id = ui.id().with("color-picker");
     // wide enough for #RRGGBB in full next to the copy button
@@ -318,7 +319,7 @@ pub fn color_picker(ui: &mut Ui, color: &mut Color32) -> bool {
         let hex = format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b());
         let text_id = id.with("hex");
         let mut text = ui.data(|d| d.get_temp::<String>(text_id)).unwrap_or_else(|| hex.clone());
-        let field = ui.add(egui::TextEdit::singleline(&mut text).font(egui::TextStyle::Monospace).desired_width(side - 40.0).char_limit(7));
+        let field = ui.add(egui::TextEdit::singleline(&mut text).font(egui::TextStyle::Monospace).desired_width(side - 72.0).char_limit(7));
         if field.changed() {
             if let Some(c) = parse_hex_color(&text) {
                 hsv = HsvaGamma::from(c);
@@ -341,6 +342,10 @@ pub fn color_picker(ui: &mut Ui, color: &mut Color32) -> bool {
         }
         if copied {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        let drop = ui.add(egui::Button::new(egui::RichText::new(egui_phosphor::regular::EYEDROPPER).font(icon_font(15.0))).min_size(vec2(28.0, 24.0)).selected(*picking));
+        if drop.on_hover_text(crate::i18n::tr("Pick a colour from the picture (Esc to stop)")).clicked() {
+            *picking = !*picking;
         }
     });
 

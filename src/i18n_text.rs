@@ -108,6 +108,7 @@ pub const TEXTS: &[[&str; 3]] = &[
     ["Even out the plain margins around the screenshot", "Выровнять пустые поля вокруг снимка", "Скриншот айналасындағы бос жиектерді теңестіру"],
     ["Rotation", "Поворот", "Бұру"],
     ["Canvas Colour", "Цвет холста", "Кенеп түсі"],
+    ["Pick a colour from the picture (Esc to stop)", "Взять цвет с картинки (Esc — отмена)", "Суреттен түс алу (Esc — бас тарту)"],
     ["Rotate left", "Повернуть влево", "Солға бұру"],
     ["Rotate right", "Повернуть вправо", "Оңға бұру"],
     ["Current File", "Текущий файл", "Ағымдағы файл"],
