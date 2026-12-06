@@ -857,7 +857,7 @@ fn sk_color(c: Color32) -> sk::Color {
     sk::Color::from_rgba8(r, g, b, a)
 }
 
-fn paint_of(c: Color32) -> sk::Paint<'static> {
+pub(crate) fn paint_of(c: Color32) -> sk::Paint<'static> {
     let mut p = sk::Paint::default();
     p.set_color(sk_color(c));
     p.anti_alias = true;
@@ -902,7 +902,7 @@ pub fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<sk::P
     pb.finish()
 }
 
-fn smooth_path(pts: &[P]) -> Option<sk::Path> {
+pub(crate) fn smooth_path(pts: &[P]) -> Option<sk::Path> {
     let mut pb = sk::PathBuilder::new();
     if pts.is_empty() {
         return None;

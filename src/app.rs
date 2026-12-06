@@ -3235,19 +3235,22 @@ impl App {
             let sc = self.disp_scale;
             match shape {
                 Shape::Pen { .. } | Shape::Highlight { .. } => {
-                    // the pieces of other sizes the stroke has so far, then the one being drawn
-                    for piece in self.stroke_done.iter().chain([shape]) {
-                        let (Shape::Pen { pts, color, width } | Shape::Highlight { pts, color, width }) = piece else { continue };
-                        let line: Vec<Pos2> = pts.iter().map(|p| self.to_screen(*p)).collect();
-                        let w = width * sc;
-                        if line.len() > 1 {
-                            painter.add(egui::Shape::line(line.clone(), Stroke::new(w, *color)));
-                        }
-                        if matches!(piece, Shape::Pen { .. }) {
-                            for p in [line.first(), line.last()].into_iter().flatten() {
-                                painter.circle_filled(*p, w / 2.0, *color);
-                            }
-                        }
+                    // drawn the way it will be when let go, smoothed and with round joins: the
+                    // pieces of other sizes the stroke has so far, then the one being drawn
+                    let pieces: Vec<StrokePiece> = self
+                        .stroke_done
+                        .iter()
+                        .chain([shape])
+                        .filter_map(|s| match s {
+                            Shape::Pen { pts, color, width } => Some((pts.iter().map(|p| self.to_screen(*p)).collect(), width * sc, *color, false)),
+                            Shape::Highlight { pts, color, width } => Some((pts.iter().map(|p| self.to_screen(*p)).collect(), width * sc, *color, true)),
+                            _ => None,
+                        })
+                        .collect();
+                    if let Some((img, r)) = stroke_preview(&pieces, ui.ctx().pixels_per_point()) {
+                        let tex = ui.ctx().load_texture("stroke-preview", img, egui::TextureOptions::LINEAR);
+                        painter.image(tex.id(), r, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+                        heal_tex = Some(tex);
                     }
                 }
                 Shape::Heal { .. } => {
@@ -5411,6 +5414,34 @@ mod tests {
 /// The picture of a healing stroke along `line` on the screen, `width` points wide: one round
 /// brush, see-through and with a darker rim, whose overlaps do not add up. Made at `ppp`
 /// pixels for a point, with the place on the screen it goes to.
+/// A piece of a stroke of the pen or the highlighter, on the screen: its points, how wide it
+/// is, its colour, and whether its ends are square (the highlighter's) rather than round.
+type StrokePiece = (Vec<Pos2>, f32, Color32, bool);
+
+/// A stroke of the pen or the highlighter while it is drawn, made as the picture will have it
+/// once it is let go: the same smoothed path, the same joins and ends.
+fn stroke_preview(pieces: &[StrokePiece], ppp: f32) -> Option<(egui::ColorImage, Rect)> {
+    use tiny_skia as sk;
+    let pieces: Vec<&StrokePiece> = pieces.iter().filter(|p| !p.0.is_empty()).collect();
+    // a square end reaches out half the width, and further at a slant
+    let r = pieces.iter().map(|(l, w, _, square)| Rect::from_points(l).expand(w * if *square { 0.75 } else { 0.5 } + 2.0)).reduce(|a, b| a.union(b))?;
+    let (pw, ph) = ((r.width() * ppp).ceil() as u32, (r.height() * ppp).ceil() as u32);
+    if pw == 0 || ph == 0 || pw > 8192 || ph > 8192 {
+        return None;
+    }
+    let mut pm = sk::Pixmap::new(pw, ph)?;
+    let t = sk::Transform::from_row(ppp, 0.0, 0.0, ppp, -r.min.x * ppp, -r.min.y * ppp);
+    for (line, width, color, square) in pieces {
+        let pts: Vec<[f32; 2]> = line.iter().map(|p| [p.x, p.y]).collect();
+        let Some(path) = crate::render::smooth_path(&pts) else { continue };
+        let cap = if *square { sk::LineCap::Square } else { sk::LineCap::Round };
+        let st = sk::Stroke { width: width.max(0.5), line_cap: cap, line_join: sk::LineJoin::Round, ..Default::default() };
+        pm.stroke_path(&path, &crate::render::paint_of(*color), &st, t, None);
+    }
+    let img = egui::ColorImage::from_rgba_premultiplied([pw as usize, ph as usize], pm.data());
+    Some((img, Rect::from_min_size(r.min, vec2(pw as f32 / ppp, ph as f32 / ppp))))
+}
+
 fn heal_preview(lines: &[(Vec<Pos2>, f32)], ppp: f32) -> Option<(egui::ColorImage, Rect)> {
     use tiny_skia as sk;
     let lines: Vec<(&[Pos2], f32)> = lines.iter().filter(|(l, _)| !l.is_empty()).map(|(l, w)| (l.as_slice(), w.max(1.0))).collect();
