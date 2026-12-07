@@ -123,7 +123,7 @@ impl Tool {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Shape {
     Pen { pts: Vec<P>, color: Color32, width: f32 },
     Highlight { pts: Vec<P>, color: Color32, width: f32 },
@@ -307,6 +307,13 @@ impl Picture {
             level += 1;
         }
         (self.level(level), 0.5f32.powi(level as i32))
+    }
+}
+
+/// Two pictures are the same when they are one: a copy of an object shares its picture.
+impl PartialEq for Picture {
+    fn eq(&self, other: &Picture) -> bool {
+        std::ptr::eq(self, other)
     }
 }
 

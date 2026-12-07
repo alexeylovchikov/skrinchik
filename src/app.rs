@@ -1803,12 +1803,14 @@ impl App {
         // the steps back are the recording's: it has parts to go back on as well
         let steps: Vec<Vec<Shape>> = self.undo.drain(..).map(|s| s.shapes).collect();
         self.redo.clear();
-        let (given, event) = self.video.exchange(steps, &mut self.shapes, self.dirty);
+        let given = self.video.exchange(steps, &mut self.shapes, &mut self.selected, self.dirty);
         if given {
+            // the shape that was chosen stays so where it is still on the screen
+            let chosen = self.selected;
             self.let_go();
+            self.selected = chosen;
             self.dirty = true;
         }
-        self.video_event(event);
     }
 
     /// The keys of the tools while a recording is on the screen. They are looked at before

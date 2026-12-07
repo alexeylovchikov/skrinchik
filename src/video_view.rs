@@ -13,7 +13,7 @@ use crate::codec;
 use crate::cuts::{Part, Parts, Steps};
 use crate::i18n::{tr, trf};
 use crate::movie::Unreadable;
-use crate::notes::{Note, Notes};
+use crate::notes::{Held, Notes};
 use crate::overlay::Layer;
 use crate::player::{Player, Unopened};
 use crate::record_view::free_path;
@@ -44,18 +44,17 @@ struct Edit {
 }
 
 impl Edit {
-    /// The same parts and the same notes at the same times; what the notes show is not
-    /// looked at.
-    fn same_times(&self, other: &Edit) -> bool {
-        self.parts == other.parts && self.notes.spans() == other.notes.spans()
+    /// The same parts, and the same notes at the same times in the same rows.
+    fn same(&self, other: &Edit) -> bool {
+        self.parts == other.parts && self.notes == other.notes
     }
 }
 
-/// A lane of the time line.
+/// What is chosen on the time line: a note by its number, or a part by its place.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Lane {
-    Notes,
-    Parts,
+enum Pick {
+    Note(u64),
+    Part(usize),
 }
 
 struct Showing {
@@ -83,15 +82,22 @@ struct Showing {
     edit: Edit,
     steps: Steps<Edit>,
     /// The part or the note that was clicked on: the one that Delete takes out.
-    picked: Option<(Lane, usize)>,
-    /// The note whose shapes the editor of the picture holds now.
-    out: Option<usize>,
+    picked: Option<Pick>,
+    /// What the editor of the picture holds now: for each of its shapes what it stands for,
+    /// and the shape as it was when it was last looked at.
+    out: Vec<(Held, Shape)>,
     /// The editor holds shapes of a state that is no more (after a step back, or when a note
-    /// was taken out): they are not to be put into a note, and it is given the right ones.
+    /// was taken out): they are not to be put into the notes, and it is given the right ones.
     stale: bool,
-    /// What there was before something was begun where no note is shown, until it is seen
-    /// whether a note comes of it.
+    /// What there was when the editor last remembered a step, until something comes of it:
+    /// that is what the step goes back to.
     begun: Option<Edit>,
+    /// The note whose shape was chosen on the picture when it was last looked at.
+    chosen: Option<u64>,
+    /// The time line chose something a moment ago: the picture is to choose the same, as
+    /// soon as it is on the screen. Counted down, so that a choice that never comes there is
+    /// forgotten.
+    follow: u8,
     saving: Option<Saving>,
 }
 
@@ -100,9 +106,9 @@ enum Hold {
     Place { playing: bool },
     /// The start of a part or of a note (or its end) follows the pointer; all as it was
     /// before.
-    Edge { lane: Lane, i: usize, end: bool, before: Edit },
+    Edge { what: Pick, end: bool, before: Edit },
     /// A whole note follows the pointer, which took it this far after its start.
-    Whole { i: usize, grip: i64, before: Edit },
+    Whole { id: u64, grip: i64, before: Edit },
 }
 
 /// What is left of a recording, being written to a file of its own. Dropping it calls the
@@ -130,13 +136,39 @@ const STRIP: f32 = 46.0;
 const BUTTONS: f32 = 122.0;
 /// The row of buttons at the bottom, where a picture has its own.
 const ROW: f32 = 58.0;
-/// The time line above it: the times, and under them one lane for each thing that is laid
-/// along the recording: what is drawn over it, and the parts of it that are kept.
+/// The time line above it: the times, under them the rows of what is drawn over the
+/// recording, and under those the lane of the parts of it that are kept.
 const RULER: f32 = 24.0;
 const NOTES: f32 = 30.0;
 const LANE: f32 = 44.0;
-/// All of it, with the room around the lanes and between them.
-const BAND: f32 = 8.0 + RULER + NOTES + 5.0 + LANE + 10.0;
+/// For how many frames the picture goes on trying to choose what the time line chose.
+const FOLLOW: u8 = 30;
+
+/// How high one row of notes is when there are `rows` of them: with more than four they
+/// are made lower, so that the picture keeps its room.
+fn row_height(rows: usize) -> f32 {
+    if rows <= 4 { NOTES } else { (4.0 * NOTES / rows as f32).max(16.0) }
+}
+
+/// How high the whole time line is, with the room around the lanes and between them.
+fn band(rows: usize) -> f32 {
+    8.0 + RULER + rows as f32 * row_height(rows) + 5.0 + LANE + 10.0
+}
+
+/// The sign of the tool a shape is drawn with, for its strip on the time line.
+fn glyph_of(shape: &Shape) -> &'static str {
+    match shape {
+        Shape::Pen { .. } => ic::PENCIL_SIMPLE,
+        Shape::Highlight { .. } => ic::HIGHLIGHTER,
+        Shape::Line { .. } => ic::LINE_SEGMENT,
+        Shape::Arrow { .. } => ic::ARROW_UP_RIGHT,
+        Shape::Rect { .. } => ic::SQUARE,
+        Shape::Oval { .. } => ic::CIRCLE,
+        Shape::Text { .. } => ic::TEXT_AA,
+        Shape::Number { .. } => ic::NUMBER_CIRCLE_ONE,
+        _ => ic::IMAGE,
+    }
+}
 /// How long a note is when it is begun, in seconds: its end is then dragged to where it is
 /// to go.
 const NOTE_SECONDS: u64 = 3;
@@ -172,11 +204,6 @@ fn edited_name(path: &Path) -> String {
     trf("{} (Edited)", &[&base])
 }
 
-/// A text with nothing written in it yet: it is on the sheet only while it is being written.
-fn blank(shape: &Shape) -> bool {
-    matches!(shape, Shape::Text { text, .. } if text.trim().is_empty())
-}
-
 /// A number of its own for each recording that is shown.
 fn serial() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -207,7 +234,7 @@ impl Showing {
         // no part and no note is shorter than a tenth of a second, or than one picture
         let least = (scale / 10).max(grid);
         let edit = Edit { parts: Parts::whole(length, least), notes: Notes::new(length, least) };
-        Showing { serial: serial(), path, size, player, texture: None, pixels: None, hold: None, sent: None, pretend, grid, edit, steps: Steps::default(), picked: None, out: None, stale: true, begun: None, saving: None }
+        Showing { serial: serial(), path, size, player, texture: None, pixels: None, hold: None, sent: None, pretend, grid, edit, steps: Steps::default(), picked: None, out: Vec::new(), stale: true, begun: None, chosen: None, follow: 0, saving: None }
     }
 
     /// Where the recording stands, how long it is, whether it plays, and how many units of
@@ -243,6 +270,34 @@ impl Showing {
         true
     }
 
+    /// In how many rows the strips of the notes are shown: one also while there is no note.
+    fn rows(&self) -> usize {
+        self.edit.notes.rows().max(1)
+    }
+
+    /// Chooses a part or a note on the time line, or none. The picture is to choose the
+    /// same: the shape of the note, or nothing.
+    fn pick(&mut self, what: Option<Pick>) {
+        if self.picked != what {
+            (self.picked, self.follow) = (what, FOLLOW);
+        }
+    }
+
+    /// The editor of the picture holds what it is to hold with the picture on the screen.
+    fn in_step(&self) -> bool {
+        let wanted = self.edit.notes.wanted(self.seen());
+        !self.stale && wanted.iter().eq(self.out.iter().map(|held| &held.0).filter(|held| **held != Held::Begun))
+    }
+
+    /// What the time line chose can be chosen on the picture now, and is not yet.
+    fn to_follow(&self) -> bool {
+        self.follow > 0
+            && match self.picked {
+                Some(Pick::Note(id)) => self.chosen != Some(id) && self.out.iter().any(|held| held.0 == Held::Note(id)),
+                _ => self.chosen.is_some(),
+            }
+    }
+
     /// Something is cut off or out, or drawn over the recording: there is a new recording
     /// to save.
     fn changed(&self) -> bool {
@@ -259,7 +314,7 @@ impl State {
     /// How much of the bottom of the window the time line and the buttons of a recording
     /// take: what is said to the user is shown above them.
     pub fn bottom(&self) -> f32 {
-        if self.open() { ROW + BAND } else { 0.0 }
+        self.showing.as_ref().map_or(0.0, |s| ROW + band(s.rows()))
     }
 
     /// How much of the top of the window the name of a recording takes.
@@ -288,10 +343,10 @@ impl State {
         self.showing.as_ref().map(|s| s.size)
     }
 
-    /// The note on the screen is not the one whose shapes the editor holds: they are about to
-    /// be taken from it, and what it has begun with them is to be finished first.
+    /// The notes on the screen are not the ones whose shapes the editor holds, or it is to
+    /// choose another of them: what it has begun is to be finished first.
     pub fn leaving(&self) -> bool {
-        self.showing.as_ref().is_some_and(|s| s.stale || s.edit.notes.at(s.seen()) != s.out)
+        self.showing.as_ref().is_some_and(|s| !s.in_step() || s.to_follow())
     }
 
     /// Stops the recording where it is: something is being drawn on its picture.
@@ -302,63 +357,80 @@ impl State {
     }
 
     /// Brings the editor of the picture and the notes together, once a frame. `shapes` is
-    /// what the editor holds, `changed` whether it changed since the last time, and `steps`
-    /// what it held before each change it remembered since then. They go into the note that
-    /// is on the screen, or begin one where there is none. Says whether the editor was given
-    /// other shapes (those of the note that is on the screen now), and what the user is to
-    /// be told.
-    pub fn exchange(&mut self, steps: Vec<Vec<Shape>>, shapes: &mut Vec<Shape>, changed: bool) -> (bool, Option<Event>) {
-        let Some(sh) = self.showing.as_mut() else { return (false, None) };
+    /// what the editor holds, `selected` which of them is chosen, `changed` whether they
+    /// changed since the last time, and `steps` what it held before each change it
+    /// remembered since then. What is drawn begins a note where the recording stands, and
+    /// what is done to a shape is done to its note. Says whether the editor was given other
+    /// shapes: those of the notes that are on the screen now.
+    pub fn exchange(&mut self, steps: Vec<Vec<Shape>>, shapes: &mut Vec<Shape>, selected: &mut Option<usize>, changed: bool) -> bool {
+        let Some(sh) = self.showing.as_mut() else { return false };
         let (seen, scale) = (sh.seen(), sh.times().3);
-        let (mut given, mut said) = (false, None);
+        // a note begins on the picture that is on the screen
+        let at = sh.snap(seen).min(seen);
         if !sh.stale {
-            let stepped = !steps.is_empty();
-            for before in steps {
-                let mut was = sh.edit.clone();
-                match sh.out {
-                    Some(i) => {
-                        was.notes.set_shapes(i, before);
-                        sh.steps.remember(was);
-                    }
-                    // nothing is there yet to go back from
-                    None => {
-                        sh.begun.get_or_insert(was);
+            let remembered = steps.len();
+            let mut states: Vec<&[Shape]> = steps.iter().map(|s| s.as_slice()).collect();
+            if changed || remembered > 0 {
+                states.push(shapes.as_slice());
+            }
+            for (n, state) in states.into_iter().enumerate() {
+                let before = sh.edit.clone();
+                let took = sh.edit.notes.take(&mut sh.out, state, at, NOTE_SECONDS * scale, scale);
+                if took.changed || took.other {
+                    // one step back from here is where the editor last remembered one; a
+                    // note that comes or goes is a step of its own in any case
+                    match sh.begun.take() {
+                        Some(begun) => sh.steps.remember(begun),
+                        None if took.other => sh.steps.remember(before),
+                        None => {}
                     }
                 }
-            }
-            if changed || stepped {
-                match sh.out {
-                    // a note with nothing on it is no note
-                    Some(i) if shapes.is_empty() => {
-                        sh.edit.notes.remove(i);
-                        (sh.out, sh.picked, sh.stale) = (None, None, true);
-                    }
-                    Some(i) => sh.edit.notes.set_shapes(i, shapes.clone()),
-                    // a text that is only begun makes no note until something is written
-                    None if shapes.iter().any(|s| !blank(s)) => {
-                        let before = sh.begun.take().unwrap_or_else(|| sh.edit.clone());
-                        match sh.edit.notes.add(sh.snap(seen).min(seen), NOTE_SECONDS * scale, scale, shapes.clone()) {
-                            Some(i) => {
-                                sh.steps.remember(before);
-                                sh.out = Some(i);
-                            }
-                            None => {
-                                said = Some(Event::Toast(tr("There is no room for a note here: the next one starts at once").into()));
-                                sh.stale = true;
-                            }
-                        }
-                    }
-                    None if shapes.is_empty() => sh.begun = None,
-                    None => {}
+                if n < remembered {
+                    sh.begun = Some(sh.edit.clone());
                 }
             }
         }
-        let now = sh.edit.notes.at(seen);
-        if sh.stale || now != sh.out {
-            *shapes = now.map(|i| sh.edit.notes.list()[i].shapes.clone()).unwrap_or_default();
-            (sh.out, sh.stale, sh.begun, given) = (now, false, None, true);
+        if let Some(Pick::Note(id)) = sh.picked {
+            if sh.edit.notes.get(id).is_none() {
+                sh.picked = None;
+            }
         }
-        (given, said)
+        // the shape that is chosen on the picture has its strip chosen on the time line
+        let note_of = |out: &[(Held, Shape)], i: Option<usize>| match i.and_then(|i| out.get(i)) {
+            Some((Held::Note(id), _)) => Some(*id),
+            _ => None,
+        };
+        let mut chosen = if sh.stale { sh.chosen } else { note_of(&sh.out, *selected) };
+        let _ = &mut chosen;
+        if chosen != sh.chosen {
+            match chosen {
+                Some(id) => sh.picked = Some(Pick::Note(id)),
+                None if sh.picked == sh.chosen.map(Pick::Note) => sh.picked = None,
+                None => {}
+            }
+            sh.follow = 0;
+        }
+        let mut given = false;
+        if !sh.in_step() {
+            let wanted = sh.edit.notes.wanted(seen);
+            *shapes = sh.edit.notes.shapes(&wanted);
+            sh.out = wanted.into_iter().zip(shapes.iter().cloned()).collect();
+            (sh.stale, sh.begun, given) = (false, None, true);
+            // what was chosen stays chosen while it is on the screen
+            *selected = chosen.and_then(|id| sh.out.iter().position(|held| held.0 == Held::Note(id)));
+            chosen = note_of(&sh.out, *selected);
+        }
+        // and what is chosen on the time line is chosen on the picture
+        sh.chosen = chosen;
+        if sh.to_follow() {
+            *selected = match sh.picked {
+                Some(Pick::Note(id)) => sh.out.iter().position(|held| held.0 == Held::Note(id)),
+                _ => None,
+            };
+            (sh.chosen, sh.follow) = (note_of(&sh.out, *selected), 0);
+        }
+        sh.follow = sh.follow.saturating_sub(1);
+        given
     }
 
     /// Paints the picture of the recording into `rect`, under what is drawn over it.
@@ -442,23 +514,24 @@ impl State {
             }
             sh.edit.parts.remove(0);
             sh.edit.parts.remove(1);
-            sh.picked = (what == "trim").then_some((Lane::Parts, 1));
+            sh.picked = (what == "trim").then_some(Pick::Part(1));
         }
         if what == "notes" {
             let red = Color32::from_rgb(0xe0, 0x1b, 0x24);
             let (w, h) = (sample.width() as f32, sample.height() as f32);
-            let first = vec![
-                Shape::Rect { a: [w * 0.58, h * 0.12], b: [w * 0.93, h * 0.62], color: red, width: 6.0, fill: Color32::TRANSPARENT, angle: 0.0 },
-                Shape::Arrow { a: [w * 0.34, h * 0.72], b: [w * 0.56, h * 0.5], color: red, width: 8.0 },
-                Shape::Number { pos: [w * 0.31, h * 0.75], radius: 22.0, color: Color32::BLACK, fill: Color32::from_rgb(0xf6, 0x61, 0x51), border: Color32::TRANSPARENT },
-            ];
+            let frame = Shape::Rect { a: [w * 0.58, h * 0.12], b: [w * 0.93, h * 0.62], color: red, width: 6.0, fill: Color32::TRANSPARENT, angle: 0.0 };
+            let arrow = Shape::Arrow { a: [w * 0.34, h * 0.72], b: [w * 0.56, h * 0.5], color: red, width: 8.0 };
+            let mark = Shape::Number { pos: [w * 0.31, h * 0.75], radius: 22.0, color: Color32::BLACK, fill: Color32::from_rgb(0xf6, 0x61, 0x51), border: Color32::TRANSPARENT };
             let text = Shape::Text { pos: [w * 0.08, h * 0.08], text: tr("Image").to_string(), color: Color32::WHITE, size: 34.0, fill: red, outline: Color32::TRANSPARENT, font: FontChoice::Sans, area: [0.0, 0.0], angle: 0.0 };
-            sh.edit.notes.put(Note { span: (20 * second, 34 * second), shapes: first });
-            sh.edit.notes.put(Note { span: (47 * second, 58 * second), shapes: vec![text] });
+            // three that are seen together, each in a row of its own, and one later
+            let picked = sh.edit.notes.put((16 * second, 38 * second), 0, frame);
+            sh.edit.notes.put((22 * second, 34 * second), 1, arrow);
+            sh.edit.notes.put((22 * second, 50 * second), 2, mark);
+            sh.edit.notes.put((47 * second, 60 * second), 0, text);
             sh.edit.parts.split(66 * second);
             sh.edit.parts.split(72 * second);
             sh.edit.parts.remove(1);
-            sh.picked = Some((Lane::Notes, 0));
+            sh.picked = Some(Pick::Note(picked));
         }
         if what == "saving" {
             let (tx, done) = mpsc::channel();
@@ -506,14 +579,16 @@ impl State {
         let (tx, done) = mpsc::channel();
         let work = {
             let (from, to, job, ctx, parts) = (sh.path.clone(), to.clone(), job.clone(), ctx.clone(), sh.edit.parts.merged());
-            let (notes, [w, h]) = (sh.edit.notes.list().to_vec(), sh.size);
+            // what is seen together is drawn together: one picture for each stretch of time
+            // between two notes coming or going
+            let (notes, [w, h]) = (sh.edit.notes.flat(), sh.size);
             move || {
-                // each note as a picture of the recording's size, clear where nothing is drawn
+                // each as a picture of the recording's size, clear where nothing is drawn
                 let layers: Vec<(Part, Layer)> = notes
                     .iter()
-                    .filter_map(|n| {
-                        let drawn = crate::render::annotate(&n.shapes, [0, 0, w as i32, h as i32], Color32::TRANSPARENT);
-                        Some((n.span, Layer::new(drawn.data(), drawn.width() as usize, drawn.height() as usize)?))
+                    .filter_map(|(span, shapes)| {
+                        let drawn = crate::render::annotate(shapes, [0, 0, w as i32, h as i32], Color32::TRANSPARENT);
+                        Some((*span, Layer::new(drawn.data(), drawn.width() as usize, drawn.height() as usize)?))
                     })
                     .collect();
                 let _ = tx.send(trim(&from, &to, &parts, &layers, &job).map(|_| ()));
@@ -608,7 +683,9 @@ impl State {
         if escape {
             if saving {
                 sh.saving = None;
-            } else if sh.picked.take().is_none() {
+            } else if sh.picked.is_some() {
+                sh.pick(None);
+            } else {
                 if sh.changed() {
                     event = Some(Event::Toast(tr("The changes are not saved: the Close button gives them up").into()));
                 } else {
@@ -616,6 +693,8 @@ impl State {
                 }
             }
         }
+        let rows = sh.rows();
+        let (row_h, band) = (row_height(rows), band(rows));
         let saving = sh.saving.is_some();
 
         let area = Rect::from_min_max(pos2(full.left() + side, full.top()), full.max);
@@ -631,10 +710,12 @@ impl State {
 
         // from the bottom up: the row of buttons, and the time line above it
         let row_y = area.bottom() - 12.0 - 23.0;
-        let below = Rect::from_min_max(pos2(area.left(), area.bottom() - ROW - BAND), area.max);
+        let below = Rect::from_min_max(pos2(area.left(), area.bottom() - ROW - band), area.max);
         painter.rect_filled(below, CornerRadius::ZERO, CANVAS);
         let _ = ui.interact(below, Id::new("video-below"), Sense::click());
         let band = Rect::from_min_max(below.min, pos2(area.right(), area.bottom() - ROW));
+        // the rows of the notes are counted from the bottom: a new one comes on top
+        let row_of = |within: Rect, row: usize| Rect::from_min_max(pos2(within.left(), within.bottom() - (row + 1) as f32 * row_h), pos2(within.right(), within.bottom() - row as f32 * row_h));
         painter.rect_filled(band, CornerRadius::ZERO, Color32::from_rgb(0x25, 0x25, 0x29));
         painter.hline(band.x_range(), band.top() + 0.5, Stroke::new(1.0, Color32::from_rgb(0x34, 0x34, 0x38)));
         painter.hline(band.x_range(), band.bottom() - 0.5, Stroke::new(1.0, Color32::from_rgb(0x34, 0x34, 0x38)));
@@ -643,7 +724,7 @@ impl State {
         // recording, and under that the parts of it that are kept
         let line = Rect::from_min_max(pos2(band.left() + 20.0, band.top() + 8.0), pos2(band.right() - 20.0, band.bottom() - 10.0));
         let ruler = Rect::from_min_max(line.min, pos2(line.right(), line.top() + RULER));
-        let drawn = Rect::from_min_max(pos2(line.left(), ruler.bottom()), pos2(line.right(), ruler.bottom() + NOTES));
+        let drawn = Rect::from_min_max(pos2(line.left(), ruler.bottom()), pos2(line.right(), ruler.bottom() + rows as f32 * row_h));
         let lane = Rect::from_min_max(pos2(line.left(), drawn.bottom() + 5.0), line.max);
         let mut released = None;
         if line.width() > 40.0 && length > 0 {
@@ -671,7 +752,7 @@ impl State {
                 let (a, b) = (x_of(from), x_of(to));
                 Rect::from_min_max(pos2(a + 1.0, within.top() + 2.0), pos2((b - 1.0).max(a + 2.0), within.bottom() - 2.0))
             };
-            let paint_strip = |r: Rect, fill: Color32, picked: bool, words: String, ink: Color32, radius: u8| {
+            let paint_strip = |r: Rect, fill: Color32, picked: bool, glyph: Option<&str>, words: String, ink: Color32, radius: u8| {
                 painter.rect_filled(r, CornerRadius::same(radius), fill);
                 if picked {
                     painter.rect_stroke(r, CornerRadius::same(radius), Stroke::new(2.0, TEXT), StrokeKind::Inside);
@@ -682,24 +763,37 @@ impl State {
                         painter.line_segment([pos2(x, r.center().y - half), pos2(x, r.center().y + half)], Stroke::new(2.0, Color32::from_black_alpha(90)));
                     }
                 }
-                if r.width() > 84.0 {
-                    painter.with_clip_rect(r).text(pos2(r.left() + 16.0, r.center().y), Align2::LEFT_CENTER, words, semibold(13.0), ink);
+                // what it is, where there is room for the sign, and for the words after it
+                let mut left = r.left() + 16.0;
+                if let Some(glyph) = glyph.filter(|_| r.width() > 48.0 && r.height() >= 18.0) {
+                    painter.text(pos2(left, r.center().y), Align2::LEFT_CENTER, glyph, icon_font(14.0), ink);
+                    left += 20.0;
+                }
+                if r.width() > left - r.left() + 68.0 && r.height() >= 18.0 {
+                    painter.with_clip_rect(r.shrink2(vec2(12.0, 0.0))).text(pos2(left, r.center().y), Align2::LEFT_CENTER, words, semibold(13.0), ink);
                 }
             };
-            painter.rect_filled(drawn, CornerRadius::same(7), Color32::from_rgb(0x1a, 0x1a, 0x1d));
+            for row in 0..rows {
+                painter.rect_filled(row_of(drawn, row).shrink2(vec2(0.0, 0.5)), CornerRadius::same(7), Color32::from_rgb(0x1a, 0x1a, 0x1d));
+            }
             if sh.edit.notes.is_empty() {
                 // an empty lane says what it is for
                 painter.with_clip_rect(drawn).text(pos2(drawn.left() + 12.0, drawn.center().y), Align2::LEFT_CENTER, tr("Draw on the picture: what is drawn is shown from there on, as long as its strip here is"), regular(12.0), DIM);
             }
-            for (i, note) in sh.edit.notes.list().iter().enumerate() {
-                let picked = sh.picked == Some((Lane::Notes, i));
-                paint_strip(strip_of(drawn, note.span), if picked { NOTE_PICKED } else { NOTE }, picked, tenths(note.span.1 - note.span.0, scale), Color32::from_rgb(0x0a, 0x1c, 0x36), 6);
+            for note in sh.edit.notes.list() {
+                let picked = sh.picked == Some(Pick::Note(note.id));
+                // a text is known by its words, anything else by how long it is seen
+                let words = match &note.shape {
+                    Shape::Text { text, .. } => text.lines().next().unwrap_or_default().to_string(),
+                    _ => tenths(note.span.1 - note.span.0, scale),
+                };
+                paint_strip(strip_of(row_of(drawn, note.row), note.span), if picked { NOTE_PICKED } else { NOTE }, picked, Some(glyph_of(&note.shape)), words, Color32::from_rgb(0x0a, 0x1c, 0x36), 6);
             }
             // what is cut out stays in sight as an empty lane; what is kept lies in it
             painter.rect_filled(lane, CornerRadius::same(8), Color32::from_rgb(0x1a, 0x1a, 0x1d));
             for (i, &part) in sh.edit.parts.list().iter().enumerate() {
-                let picked = sh.picked == Some((Lane::Parts, i));
-                paint_strip(strip_of(lane, part), if picked { KEPT_PICKED } else { KEPT }, picked, tenths(part.1 - part.0, scale), Color32::from_rgb(0x0c, 0x2a, 0x1c), 7);
+                let picked = sh.picked == Some(Pick::Part(i));
+                paint_strip(strip_of(lane, part), if picked { KEPT_PICKED } else { KEPT }, picked, None, tenths(part.1 - part.0, scale), Color32::from_rgb(0x0c, 0x2a, 0x1c), 7);
             }
             // where the recording stands
             let head = x_of(at).round();
@@ -709,32 +803,37 @@ impl State {
             // the pointer: an end of a part or of a note is taken hold of near it, a note
             // by its middle, the recording anywhere else
             let resp = ui.interact(line.expand2(vec2(10.0, 4.0)), Id::new("video-line"), Sense::click_and_drag());
-            let lane_at = |p: Pos2| -> Option<Lane> {
+            // the row of notes the pointer is in (or would be, above them all), the lane
+            // of the parts (`None`), or neither: the times above them
+            let row_at = |p: Pos2| ((drawn.bottom() - p.y) / row_h).floor().max(0.0) as usize;
+            let lane_at = |p: Pos2| -> Option<Option<usize>> {
                 if p.y < drawn.top() {
                     None
                 } else if p.y < drawn.bottom() + 2.5 {
-                    Some(Lane::Notes)
+                    Some(Some(row_at(p).min(rows - 1)))
                 } else {
-                    Some(Lane::Parts)
+                    Some(None)
                 }
             };
-            let edge_at = |p: Pos2, edit: &Edit| -> Option<(Lane, usize, bool)> {
-                let lane = lane_at(p)?;
-                let spans = if lane == Lane::Notes { edit.notes.spans() } else { edit.parts.list().to_vec() };
-                let mut best: Option<(f32, usize, bool)> = None;
-                for (i, &(from, to)) in spans.iter().enumerate() {
+            let edge_at = |p: Pos2, edit: &Edit| -> Option<(Pick, bool)> {
+                let spans: Vec<(Pick, Part)> = match lane_at(p)? {
+                    Some(row) => edit.notes.list().iter().filter(|n| n.row == row).map(|n| (Pick::Note(n.id), n.span)).collect(),
+                    None => edit.parts.list().iter().enumerate().map(|(i, part)| (Pick::Part(i), *part)).collect(),
+                };
+                let mut best: Option<(f32, Pick, bool)> = None;
+                for (what, (from, to)) in spans {
                     for (end, x) in [(false, x_of(from)), (true, x_of(to))] {
                         let d = (p.x - x).abs();
                         // where two touch, the pointer's side says whose end it is
                         let mine = if end { p.x <= x } else { p.x >= x };
                         if d <= NEAR && best.is_none_or(|(bd, ..)| d < bd || (d == bd && mine)) {
-                            best = Some((d, i, end));
+                            best = Some((d, what, end));
                         }
                     }
                 }
-                best.map(|(_, i, end)| (lane, i, end))
+                best.map(|(_, what, end)| (what, end))
             };
-            let note_at = |p: Pos2, edit: &Edit| -> Option<usize> { (lane_at(p) == Some(Lane::Notes)).then(|| edit.notes.at(time_of(p.x))).flatten() };
+            let note_at = |p: Pos2, edit: &Edit| -> Option<u64> { lane_at(p).flatten().and_then(|row| edit.notes.at(row, time_of(p.x))) };
             if !saving && sh.hold.is_none() {
                 if let Some(p) = resp.hover_pos() {
                     if edge_at(p, &sh.edit).is_some() {
@@ -747,37 +846,42 @@ impl State {
             if resp.is_pointer_button_down_on() && !saving {
                 if let Some(p) = resp.interact_pointer_pos() {
                     if sh.hold.is_none() {
-                        sh.hold = Some(match (edge_at(p, &sh.edit), note_at(p, &sh.edit)) {
-                            (Some((lane, i, end)), _) => Hold::Edge { lane, i, end, before: sh.edit.clone() },
-                            (None, Some(i)) => Hold::Whole { i, grip: time_of(p.x) as i64 - sh.edit.notes.list()[i].span.0 as i64, before: sh.edit.clone() },
+                        let hold = match (edge_at(p, &sh.edit), note_at(p, &sh.edit)) {
+                            (Some((what, end)), _) => Hold::Edge { what, end, before: sh.edit.clone() },
+                            (None, Some(id)) => Hold::Whole { id, grip: time_of(p.x) as i64 - sh.edit.notes.get(id).map_or(0, |n| n.span.0) as i64, before: sh.edit.clone() },
                             (None, None) => Hold::Place { playing },
-                        });
+                        };
+                        match &hold {
+                            Hold::Edge { what, .. } => sh.pick(Some(*what)),
+                            Hold::Whole { id, .. } => sh.pick(Some(Pick::Note(*id))),
+                            Hold::Place { .. } => {}
+                        }
+                        sh.hold = Some(hold);
                     }
                     let under = time_of(p.x);
                     let to = match &sh.hold {
-                        Some(Hold::Edge { lane, i, end, .. }) => {
+                        Some(Hold::Edge { what, end, .. }) => {
                             ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                            sh.picked = Some((*lane, *i));
-                            let (from, to) = match lane {
-                                Lane::Parts => {
-                                    sh.edit.parts.move_edge(*i, *end, snap(under));
-                                    sh.edit.parts.list()[*i]
+                            let (from, to) = match *what {
+                                Pick::Part(i) => {
+                                    sh.edit.parts.move_edge(i, *end, snap(under));
+                                    sh.edit.parts.list()[i]
                                 }
-                                Lane::Notes => {
-                                    sh.edit.notes.move_edge(*i, *end, snap(under));
-                                    sh.edit.notes.list()[*i].span
+                                Pick::Note(id) => {
+                                    sh.edit.notes.move_edge(id, *end, snap(under));
+                                    sh.edit.notes.get(id).map_or((at, at + 1), |n| n.span)
                                 }
                             };
                             // the first picture of it, or the last, is the one to look at
                             if *end { to - 1 } else { from }
                         }
-                        Some(Hold::Whole { i, grip, .. }) => {
+                        Some(Hold::Whole { id, grip, .. }) => {
                             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-                            sh.picked = Some((Lane::Notes, *i));
-                            sh.edit.notes.shift(*i, snap((under as i64 - grip).max(0) as u64));
+                            // along its row, or to the row the pointer is in
+                            sh.edit.notes.place(*id, row_at(p), snap((under as i64 - grip).max(0) as u64));
                             // a note that is only clicked on stays where it is, and the
                             // recording goes to it only if it shows another time
-                            let (from, to) = sh.edit.notes.list()[*i].span;
+                            let (from, to) = sh.edit.notes.get(*id).map_or((at, at + 1), |n| n.span);
                             if (from..to).contains(&seen) && sh.sent.is_none() { at } else { from }
                         }
                         _ => under,
@@ -794,8 +898,11 @@ impl State {
                 match hold {
                     Hold::Place { playing } => released = Some(playing),
                     Hold::Edge { before, .. } | Hold::Whole { before, .. } => {
-                        if !before.same_times(&sh.edit) {
+                        // a row that the note left empty is closed up
+                        sh.edit.notes.close_rows();
+                        if !before.same(&sh.edit) {
                             sh.steps.remember(before);
+                            sh.begun = None;
                         }
                     }
                 }
@@ -803,8 +910,11 @@ impl State {
             // a click in a lane chooses the part or the note under it, or none; a click on
             // the times above them only moves the recording, and what is chosen stays so
             if let Some((p, lane)) = resp.interact_pointer_pos().filter(|_| resp.clicked() && !saving).and_then(|p| Some((p, lane_at(p)?))) {
-                let i = if lane == Lane::Notes { sh.edit.notes.at(time_of(p.x)) } else { sh.edit.parts.at(time_of(p.x)) };
-                sh.picked = i.map(|i| (lane, i));
+                let what = match lane {
+                    Some(row) => sh.edit.notes.at(row, time_of(p.x)).map(Pick::Note),
+                    None => sh.edit.parts.at(time_of(p.x)).map(Pick::Part),
+                };
+                sh.pick(what);
             }
         }
 
@@ -833,14 +943,17 @@ impl State {
         let time = painter.text(pos2(area.left() + 64.0, row_y), Align2::LEFT_CENTER, words, regular(13.0), TEXT);
 
         // the scissors and the bin act on the note that is chosen, or else on the parts
-        let note = sh.picked.and_then(|(lane, i)| (lane == Lane::Notes).then_some(i));
-        let in_note = note.is_some() && sh.edit.notes.at(cut_at) == note;
+        let note = match sh.picked {
+            Some(Pick::Note(id)) => Some(id),
+            _ => None,
+        };
+        let in_note = note.filter(|id| sh.edit.notes.get(*id).is_some_and(|n| n.span.0 <= cut_at && cut_at < n.span.1));
         let tools = group(ui, time.right() + 16.0, 2);
-        let can_split = !saving && if in_note { sh.edit.notes.splits(cut_at) } else { sh.edit.parts.clone().split(cut_at) };
+        let can_split = !saving && in_note.map_or_else(|| sh.edit.parts.clone().split(cut_at), |id| sh.edit.notes.splits(id, cut_at));
         if button(ui, pos2(tools.left() + 24.0, row_y), "video-split", ic::SCISSORS, can_split, tr("Cut in Two Here (S)")) {
             split = true;
         }
-        let can_remove = !saving && sh.picked.is_some_and(|(lane, _)| lane == Lane::Notes || sh.edit.parts.list().len() > 1);
+        let can_remove = !saving && sh.picked.is_some_and(|what| matches!(what, Pick::Note(_)) || sh.edit.parts.list().len() > 1);
         let hint = if note.is_some() { tr("Remove the Note (Delete)") } else { tr("Take the Part Out (Delete)") };
         if button(ui, pos2(tools.left() + 58.0, row_y), "video-remove", ic::TRASH, can_remove, hint) {
             remove = true;
@@ -887,18 +1000,24 @@ impl State {
             if split || remove || start_here || end_here {
                 let before = sh.edit.clone();
                 let mut done = false;
+                // a note that is cut in two stays chosen: it is the half from here on
+                let mut keep = false;
                 if split {
-                    done |= if in_note { sh.edit.notes.split(cut_at) } else { sh.edit.parts.split(cut_at) };
+                    match in_note {
+                        Some(id) => keep = sh.edit.notes.split(id, cut_at),
+                        None => done |= sh.edit.parts.split(cut_at),
+                    }
+                    done |= keep;
                 }
                 if remove {
                     match sh.picked {
-                        Some((Lane::Notes, i)) => {
-                            // the editor holds the shapes of a note that may be this one
-                            if sh.edit.notes.remove(i) {
-                                (done, sh.stale) = (true, true);
+                        Some(Pick::Note(id)) => {
+                            // the editor holds the shape of a note that may be this one
+                            if sh.edit.notes.remove(id) {
+                                (done, sh.stale, keep) = (true, true, false);
                             }
                         }
-                        Some((Lane::Parts, i)) => done |= sh.edit.parts.remove(i),
+                        Some(Pick::Part(i)) => done |= sh.edit.parts.remove(i),
                         None => {}
                     }
                 }
@@ -912,7 +1031,10 @@ impl State {
                 }
                 if done {
                     sh.steps.remember(before);
-                    sh.picked = None;
+                    sh.begun = None;
+                    if !keep {
+                        sh.pick(None);
+                    }
                 }
             }
             if undo || redo {
@@ -966,21 +1088,51 @@ mod tests {
         Shape::Line { a: [n, n], b: [n + 10.0, n], color: Color32::RED, width: 2.0 }
     }
 
+    fn mark(n: f32) -> Shape {
+        Shape::Number { pos: [n, n], radius: 10.0, color: Color32::BLACK, fill: Color32::WHITE, border: Color32::TRANSPARENT }
+    }
+
     fn text(words: &str) -> Shape {
         Shape::Text { pos: [5.0, 5.0], text: words.into(), color: Color32::WHITE, size: 20.0, fill: Color32::TRANSPARENT, outline: Color32::TRANSPARENT, font: FontChoice::Sans, area: [0.0, 0.0], angle: 0.0 }
     }
 
+    /// The editor of the picture as the window of a recording sees it: its shapes, which of
+    /// them is chosen, and what it held before each step it remembered.
+    #[derive(Default)]
+    struct Sheet {
+        shapes: Vec<Shape>,
+        selected: Option<usize>,
+        undo: Vec<Vec<Shape>>,
+    }
+
+    impl Sheet {
+        /// One frame of the program: the editor and the notes are brought together.
+        fn frame(&mut self, state: &mut State, changed: bool) -> bool {
+            let steps = std::mem::take(&mut self.undo);
+            state.exchange(steps, &mut self.shapes, &mut self.selected, changed)
+        }
+
+        /// What the editor does when something is drawn: it remembers a step, puts the shape
+        /// on top and chooses it.
+        fn draw(&mut self, state: &mut State, shape: Shape) -> bool {
+            self.undo.push(self.shapes.clone());
+            self.shapes.push(shape);
+            self.selected = Some(self.shapes.len() - 1);
+            self.frame(state, true)
+        }
+    }
+
     /// A window that shows what a recording looks like, standing at `seconds`, and the
     /// sheet of the editor as it is after the first frame: empty.
-    fn window(seconds: u64) -> (State, Vec<Shape>) {
+    fn window(seconds: u64) -> (State, Sheet) {
         let mut state = State::default();
         state.show_as("");
-        state.showing.as_mut().unwrap().pretend.0 = seconds * PRETEND_SCALE;
-        let mut sheet = vec![line(99.0)];
+        go(&mut state, seconds);
+        let mut sheet = Sheet { shapes: vec![line(99.0)], selected: Some(0), undo: Vec::new() };
         // what the editor held belongs to something else: it is not made a note of
         assert!(state.leaving());
-        assert!(state.exchange(Vec::new(), &mut sheet, true).0);
-        assert!(sheet.is_empty() && !state.leaving());
+        assert!(sheet.frame(&mut state, true));
+        assert!(sheet.shapes.is_empty() && sheet.selected.is_none() && !state.leaving());
         (state, sheet)
     }
 
@@ -988,55 +1140,233 @@ mod tests {
         state.showing.as_mut().unwrap().pretend.0 = seconds * PRETEND_SCALE;
     }
 
-    fn spans(state: &State) -> Vec<(u64, u64)> {
-        state.showing.as_ref().unwrap().edit.notes.spans().iter().map(|s| (s.0 / PRETEND_SCALE, s.1 / PRETEND_SCALE)).collect()
+    fn showing(state: &mut State) -> &mut Showing {
+        state.showing.as_mut().unwrap()
+    }
+
+    /// When each note starts and ends, in seconds, and its row.
+    fn strips(state: &State) -> Vec<(u64, u64, usize)> {
+        state.showing.as_ref().unwrap().edit.notes.list().iter().map(|n| (n.span.0 / PRETEND_SCALE, n.span.1 / PRETEND_SCALE, n.row)).collect()
+    }
+
+    fn ids(state: &State) -> Vec<u64> {
+        state.showing.as_ref().unwrap().edit.notes.list().iter().map(|n| n.id).collect()
     }
 
     #[test]
-    fn what_is_drawn_becomes_a_note_at_the_time_it_is_drawn_at() {
+    fn every_shape_that_is_drawn_is_a_note_with_a_strip_of_its_own() {
         let (mut state, mut sheet) = window(10);
-        // the editor remembers the empty sheet and draws a line on it
-        sheet.push(line(1.0));
-        assert_eq!(state.exchange(vec![Vec::new()], &mut sheet, true).0, false);
-        assert_eq!(spans(&state), [(10, 13)]);
-        assert!(state.showing.as_ref().unwrap().changed());
-        // a second line on the same note
-        let before = sheet.clone();
-        sheet.push(line(2.0));
-        state.exchange(vec![before], &mut sheet, true);
-        assert_eq!((spans(&state), state.showing.as_ref().unwrap().edit.notes.list()[0].shapes.len()), (vec![(10, 13)], 2));
-        // the recording goes on past the note: the sheet is cleared, and nothing changes
+        // a line is drawn: a note from there on, and its strip is the one that is chosen
+        assert!(!sheet.draw(&mut state, line(1.0)));
+        assert_eq!(strips(&state), [(10, 13, 0)]);
+        let id = ids(&state)[0];
+        assert_eq!(showing(&mut state).picked, Some(Pick::Note(id)));
+        assert!(showing(&mut state).changed());
+        // a second one beside it: a strip in the row above, and the editor keeps its shapes
+        assert!(!sheet.draw(&mut state, line(2.0)));
+        assert_eq!(strips(&state), [(10, 13, 0), (10, 13, 1)]);
+        assert!(!state.leaving() && sheet.shapes.len() == 2 && sheet.selected == Some(1));
+        let id = ids(&state)[1];
+        assert_eq!(showing(&mut state).picked, Some(Pick::Note(id)));
+        // the recording goes on past them: the sheet is cleared, and nothing changes
         go(&mut state, 20);
         assert!(state.leaving());
-        assert!(state.exchange(Vec::new(), &mut sheet, false).0);
-        assert!(sheet.is_empty());
-        // there something else is drawn: a note of its own
-        sheet.push(line(3.0));
-        state.exchange(vec![Vec::new()], &mut sheet, true);
-        assert_eq!(spans(&state), [(10, 13), (20, 23)]);
-        // back on the first: its two lines are on the sheet again
+        assert!(sheet.frame(&mut state, false));
+        assert!(sheet.shapes.is_empty() && sheet.selected.is_none());
+        // there something else is drawn: the first row is free again
+        sheet.draw(&mut state, line(3.0));
+        assert_eq!(strips(&state), [(10, 13, 0), (10, 13, 1), (20, 23, 0)]);
+        // back on the first two: both are on the sheet again
         go(&mut state, 12);
-        assert!(state.exchange(Vec::new(), &mut sheet, false).0);
-        assert!(matches!(sheet[..], [Shape::Line { a: [1.0, 1.0], .. }, Shape::Line { a: [2.0, 2.0], .. }]));
-        // every change is one step back, and the sheet follows
-        let sh = state.showing.as_mut().unwrap();
-        assert!(sh.step(false));
-        assert!(state.leaving());
-        assert!(state.exchange(Vec::new(), &mut sheet, false).0);
-        assert_eq!((spans(&state), sheet.len()), (vec![(10, 13)], 2));
-        assert!(state.showing.as_mut().unwrap().step(false));
-        state.exchange(Vec::new(), &mut sheet, false);
-        assert_eq!((spans(&state), sheet.len()), (vec![(10, 13)], 1));
-        assert!(state.showing.as_mut().unwrap().step(false));
-        state.exchange(Vec::new(), &mut sheet, false);
-        assert!(spans(&state).is_empty() && sheet.is_empty() && !state.showing.as_ref().unwrap().changed());
-        assert!(!state.showing.as_mut().unwrap().step(false));
+        assert!(sheet.frame(&mut state, false));
+        assert_eq!(sheet.shapes, [line(1.0), line(2.0)]);
+        // every one is one step back, and the sheet follows
+        for left in [2, 1, 0] {
+            assert!(showing(&mut state).step(false));
+            assert!(state.leaving());
+            assert!(sheet.frame(&mut state, false));
+            assert_eq!((strips(&state).len(), sheet.shapes.len()), (left, left.min(2)));
+        }
+        assert!(!showing(&mut state).step(false) && !showing(&mut state).changed());
         // and forward again
         for _ in 0..3 {
-            assert!(state.showing.as_mut().unwrap().step(true));
+            assert!(showing(&mut state).step(true));
         }
-        state.exchange(Vec::new(), &mut sheet, false);
-        assert_eq!((spans(&state), sheet.len()), (vec![(10, 13), (20, 23)], 2));
+        sheet.frame(&mut state, false);
+        assert_eq!((strips(&state), sheet.shapes.len()), (vec![(10, 13, 0), (10, 13, 1), (20, 23, 0)], 2));
+    }
+
+    #[test]
+    fn what_is_done_to_a_shape_is_one_step_however_long_it_takes() {
+        let (mut state, mut sheet) = window(10);
+        sheet.draw(&mut state, line(1.0));
+        sheet.draw(&mut state, line(2.0));
+        // the first is taken hold of: the editor remembers a step, and nothing comes of it yet
+        sheet.undo.push(sheet.shapes.clone());
+        assert!(!sheet.frame(&mut state, false));
+        // then it is dragged, a frame at a time
+        for n in [5.0, 6.0, 7.0] {
+            sheet.shapes[0] = line(n);
+            assert!(!sheet.frame(&mut state, true));
+        }
+        let list = showing(&mut state).edit.notes.list().to_vec();
+        assert_eq!((list[0].shape.clone(), list[0].span.0 / PRETEND_SCALE, strips(&state).len()), (line(7.0), 10, 2));
+        // one step back it is where it was
+        assert!(showing(&mut state).step(false));
+        sheet.frame(&mut state, false);
+        assert_eq!(sheet.shapes, [line(1.0), line(2.0)]);
+        // deleted on the picture, its note goes; one step back it is there again
+        sheet.undo.push(sheet.shapes.clone());
+        sheet.shapes.remove(0);
+        assert!(!sheet.frame(&mut state, true));
+        assert_eq!((strips(&state), sheet.shapes.clone()), (vec![(10, 13, 0)], vec![line(2.0)]));
+        assert!(showing(&mut state).step(false));
+        sheet.frame(&mut state, false);
+        assert_eq!((strips(&state), sheet.shapes.clone()), (vec![(10, 13, 0), (10, 13, 1)], vec![line(1.0), line(2.0)]));
+        // a strip moved on the time line is a step too, and what the editor remembered
+        // before that is not gone back to in its place
+        sheet.undo.push(sheet.shapes.clone());
+        sheet.frame(&mut state, false);
+        let id = ids(&state)[0];
+        let sh = showing(&mut state);
+        let before = sh.edit.clone();
+        sh.edit.notes.place(id, 0, 11 * PRETEND_SCALE);
+        sh.steps.remember(before);
+        sh.begun = None;
+        sheet.shapes[1] = line(8.0);
+        sheet.frame(&mut state, true);
+        assert!(showing(&mut state).step(false));
+        assert_eq!(strips(&state)[0], (10, 13, 0));
+    }
+
+    #[test]
+    fn a_text_that_is_only_begun_is_no_note() {
+        let (mut state, mut sheet) = window(10);
+        sheet.draw(&mut state, line(1.0));
+        // the Text tool puts an empty text on the sheet, and the editor goes on holding it
+        // for as long as nothing is written
+        assert!(!sheet.draw(&mut state, text(" ")));
+        for _ in 0..3 {
+            assert!(!state.leaving() && !sheet.frame(&mut state, false));
+        }
+        assert_eq!((strips(&state).len(), sheet.shapes.len()), (1, 2));
+        // given up, it leaves nothing, and no step to go back
+        sheet.shapes.pop();
+        sheet.selected = None;
+        assert!(!sheet.frame(&mut state, true));
+        assert!(showing(&mut state).step(false));
+        assert!(strips(&state).is_empty() && !showing(&mut state).step(false));
+        showing(&mut state).step(true);
+        sheet.frame(&mut state, false);
+        // written, it is a note from its first letter on, and one step back there is none
+        sheet.draw(&mut state, text(""));
+        sheet.shapes[1] = text("L");
+        assert!(!sheet.frame(&mut state, true));
+        sheet.shapes[1] = text("Look");
+        assert!(!sheet.frame(&mut state, true));
+        assert_eq!(strips(&state), [(10, 13, 0), (10, 13, 1)]);
+        assert_eq!(showing(&mut state).edit.notes.list()[1].shape, text("Look"));
+        assert!(showing(&mut state).step(false));
+        sheet.frame(&mut state, false);
+        assert_eq!((strips(&state), sheet.shapes.clone()), (vec![(10, 13, 0)], vec![line(1.0)]));
+    }
+
+    #[test]
+    fn what_is_chosen_on_the_picture_is_chosen_on_the_time_line_and_the_other_way() {
+        let (mut state, mut sheet) = window(10);
+        sheet.draw(&mut state, line(1.0));
+        sheet.draw(&mut state, line(2.0));
+        go(&mut state, 30);
+        sheet.frame(&mut state, false);
+        sheet.draw(&mut state, line(3.0));
+        go(&mut state, 11);
+        sheet.frame(&mut state, false);
+        let ids = ids(&state);
+        // a shape is clicked on: its strip
+        sheet.selected = Some(0);
+        sheet.frame(&mut state, false);
+        assert_eq!(showing(&mut state).picked, Some(Pick::Note(ids[0])));
+        // another strip is clicked on: its shape, once what the editor was doing is finished
+        showing(&mut state).pick(Some(Pick::Note(ids[1])));
+        assert!(state.leaving());
+        assert!(!sheet.frame(&mut state, false));
+        assert_eq!(sheet.selected, Some(1));
+        assert!(!state.leaving());
+        // a part is clicked on, or nothing: no shape is chosen, so Delete is not its
+        showing(&mut state).pick(Some(Pick::Part(0)));
+        sheet.frame(&mut state, false);
+        assert_eq!((sheet.selected, showing(&mut state).picked), (None, Some(Pick::Part(0))));
+        // nothing is chosen on the picture: the part stays chosen
+        sheet.frame(&mut state, false);
+        assert_eq!(showing(&mut state).picked, Some(Pick::Part(0)));
+        // the strip of a note that is not on the screen: chosen there when the recording
+        // has gone to it
+        showing(&mut state).pick(Some(Pick::Note(ids[2])));
+        assert!(!sheet.frame(&mut state, false) && sheet.selected.is_none());
+        go(&mut state, 31);
+        assert!(sheet.frame(&mut state, false));
+        assert_eq!((sheet.shapes.clone(), sheet.selected), (vec![line(3.0)], Some(0)));
+        // the shape is let go of on the picture: its strip is too
+        sheet.selected = None;
+        sheet.frame(&mut state, false);
+        assert_eq!(showing(&mut state).picked, None);
+        // a choice that never comes to the screen is forgotten, and the editor left alone
+        showing(&mut state).pick(Some(Pick::Note(ids[0])));
+        for _ in 0..FOLLOW {
+            sheet.frame(&mut state, false);
+        }
+        go(&mut state, 11);
+        sheet.frame(&mut state, false);
+        assert_eq!((sheet.shapes.len(), sheet.selected), (2, None));
+        // a chosen shape stays chosen when another note comes on the screen beside it
+        sheet.selected = Some(1);
+        sheet.frame(&mut state, false);
+        let sh = showing(&mut state);
+        sh.edit.notes.place(ids[2], 2, 11 * PRETEND_SCALE);
+        assert!(sheet.frame(&mut state, false));
+        assert_eq!((sheet.shapes.len(), sheet.selected, showing(&mut state).picked), (3, Some(1), Some(Pick::Note(ids[1]))));
+    }
+
+    #[test]
+    fn a_numbered_mark_keeps_its_number_when_the_one_before_it_is_gone() {
+        let (mut state, mut sheet) = window(0);
+        sheet.draw(&mut state, mark(1.0));
+        go(&mut state, 2);
+        sheet.frame(&mut state, false);
+        sheet.draw(&mut state, mark(2.0));
+        assert_eq!((strips(&state), sheet.shapes.len()), (vec![(0, 3, 0), (2, 5, 1)], 2));
+        // at four seconds only the second is seen, and it is still the second on the sheet
+        go(&mut state, 4);
+        assert!(sheet.frame(&mut state, false));
+        assert!(sheet.shapes.len() == 2 && sheet.shapes[1] == mark(2.0) && sheet.shapes[0] != mark(1.0));
+        assert!(!state.leaving());
+        // and in what is drawn on the pictures of the file
+        let flat = showing(&mut state).edit.notes.flat();
+        assert_eq!(flat.iter().map(|(span, shapes)| (span.0 / PRETEND_SCALE, span.1 / PRETEND_SCALE, shapes.len())).collect::<Vec<_>>(), [(0, 2, 2), (2, 3, 2), (3, 5, 2)]);
+    }
+
+    #[test]
+    fn what_the_editor_holds_of_a_note_that_is_gone_is_not_put_back() {
+        let (mut state, mut sheet) = window(81);
+        // near the end a note has the room that is there, and is seen where it is drawn
+        go(&mut state, 83);
+        sheet.frame(&mut state, false);
+        assert!(!sheet.draw(&mut state, line(1.0)));
+        assert_eq!(strips(&state), [(82, 83, 0)]);
+        sheet.draw(&mut state, line(2.0));
+        // a note taken out on the time line while its shape is on the sheet leaves the sheet
+        let id = ids(&state)[0];
+        let sh = showing(&mut state);
+        assert!(sh.edit.notes.remove(id));
+        sh.stale = true;
+        assert!(sheet.frame(&mut state, true));
+        assert_eq!((sheet.shapes.clone(), strips(&state)), (vec![line(2.0)], vec![(82, 83, 0)]));
+        // another recording in the window: what the sheet holds is not laid on it
+        let was = state.serial();
+        state.show_as("");
+        assert!(state.serial() != was && state.leaving());
+        assert!(sheet.frame(&mut state, true));
+        assert!(sheet.shapes.is_empty() && strips(&state).is_empty());
     }
 
     #[test]
@@ -1052,64 +1382,20 @@ mod tests {
     }
 
     #[test]
-    fn a_text_that_is_only_begun_is_no_note_and_an_emptied_note_is_none() {
+    fn the_time_line_grows_by_a_row_for_notes_that_are_seen_together() {
+        assert_eq!((row_height(1), row_height(4), band(1)), (NOTES, NOTES, 8.0 + RULER + NOTES + 5.0 + LANE + 10.0));
+        assert_eq!(band(3) - band(1), 2.0 * NOTES);
+        // with many rows they are made lower, and never too low to take hold of
+        assert!(band(6) == band(4) && row_height(12) >= 16.0);
         let (mut state, mut sheet) = window(10);
-        // the Text tool puts an empty text on the sheet, and it is given up
-        sheet.push(text(" "));
-        state.exchange(vec![Vec::new()], &mut sheet, true);
-        assert!(spans(&state).is_empty());
-        sheet.clear();
-        state.exchange(Vec::new(), &mut sheet, true);
-        assert!(spans(&state).is_empty() && !state.showing.as_ref().unwrap().steps.can_undo());
-        // written, it is a note, and one step back there is none
-        sheet.push(text(""));
-        state.exchange(vec![Vec::new()], &mut sheet, true);
-        sheet[0] = text("Look");
-        state.exchange(Vec::new(), &mut sheet, true);
-        assert_eq!(spans(&state), [(10, 13)]);
-        // the only shape of the note is taken off the sheet: the note goes with it
-        let before = sheet.clone();
-        sheet.clear();
-        state.exchange(vec![before], &mut sheet, true);
-        assert!(spans(&state).is_empty());
-        let sh = state.showing.as_mut().unwrap();
-        assert!(sh.step(false));
-        state.exchange(Vec::new(), &mut sheet, false);
-        assert!(matches!(&sheet[..], [Shape::Text { text, .. }] if text == "Look"));
-        assert!(state.showing.as_mut().unwrap().step(false));
-        state.exchange(Vec::new(), &mut sheet, false);
-        assert!(spans(&state).is_empty() && sheet.is_empty());
-    }
-
-    #[test]
-    fn a_note_begun_at_the_end_or_before_another_has_the_room_that_is_there() {
-        // on the last picture: the second before the end
-        let (mut state, mut sheet) = window(83);
-        sheet.push(line(1.0));
-        state.exchange(vec![Vec::new()], &mut sheet, true);
-        assert_eq!(spans(&state), [(82, 83)]);
-        // a second before that note: up to it
-        go(&mut state, 81);
-        state.exchange(Vec::new(), &mut sheet, false);
-        sheet.push(line(2.0));
-        state.exchange(vec![Vec::new()], &mut sheet, true);
-        assert_eq!(spans(&state), [(81, 82), (82, 83)]);
-        // a note taken out while its shapes are on the sheet leaves the sheet empty
-        let sh = state.showing.as_mut().unwrap();
-        assert!(sh.edit.notes.remove(0));
-        sh.stale = true;
-        assert!(state.exchange(Vec::new(), &mut sheet, true).0);
-        assert!(sheet.is_empty());
-        assert_eq!(spans(&state), [(82, 83)]);
-        // another recording in the window: what the sheet holds is not laid on it
-        go(&mut state, 82);
-        state.exchange(Vec::new(), &mut sheet, false);
-        assert_eq!(sheet.len(), 1);
-        let was = state.serial();
-        state.show_as("");
-        assert!(state.serial() != was && state.leaving());
-        assert!(state.exchange(Vec::new(), &mut sheet, true).0);
-        assert!(sheet.is_empty() && spans(&state).is_empty());
+        let one = state.bottom();
+        sheet.draw(&mut state, line(1.0));
+        assert_eq!(state.bottom(), one);
+        sheet.draw(&mut state, line(2.0));
+        assert_eq!(state.bottom(), one + NOTES);
+        // what the program shows of it has three rows
+        state.show_as("notes");
+        assert_eq!(showing(&mut state).rows(), 3);
     }
 
     #[test]

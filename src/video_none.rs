@@ -55,8 +55,8 @@ impl State {
         None
     }
 
-    pub fn exchange(&mut self, _steps: Vec<Vec<Shape>>, _shapes: &mut Vec<Shape>, _changed: bool) -> (bool, Option<Event>) {
-        (false, None)
+    pub fn exchange(&mut self, _steps: Vec<Vec<Shape>>, _shapes: &mut Vec<Shape>, _selected: &mut Option<usize>, _changed: bool) -> bool {
+        false
     }
 
     pub fn picture(&mut self, _painter: &egui::Painter, _rect: Rect, _ppp: f32) {}
