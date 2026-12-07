@@ -1958,9 +1958,26 @@ impl App {
     }
 
     /// What the window of a recording being watched asks for.
-    fn video_event(&mut self, event: Option<crate::video_view::Event>) {
+    fn video_event(&mut self, ctx: &egui::Context, event: Option<crate::video_view::Event>) {
         use crate::video_view::Event;
         match event {
+            // where what is left of the recording goes is asked as it is for a picture
+            Some(Event::SaveAs { name, dir }) => {
+                // a run that takes a picture of the window has nobody to answer: it is told
+                // the file with `SKRINCHIK_SAVE_AS`
+                let told = std::env::var_os("SKRINCHIK_SAVE_AS").map(PathBuf::from);
+                let chosen = told.or_else(|| {
+                    let mut dlg = rfd::FileDialog::new().set_file_name(name).add_filter(tr("MP4 video"), &["mp4"]);
+                    if let Some(d) = &dir {
+                        dlg = dlg.set_directory(d);
+                    }
+                    dlg.save_file()
+                });
+                if let Some(path) = chosen {
+                    let event = self.video.save_to(ctx, path);
+                    self.video_event(ctx, event);
+                }
+            }
             Some(Event::Toast(t)) => self.show_toast(t),
             // the question about the codec; the recording is opened when it is answered
             Some(Event::NeedsCodec) => self.rec.ask_for_codec(),
@@ -2769,10 +2786,10 @@ impl eframe::App for App {
         }
         if let Some(path) = self.to_watch.take() {
             let event = self.video.show(ctx, &path);
-            self.video_event(event);
+            self.video_event(ctx, event);
         }
         let event = self.video.poll(ctx, self.rec.open());
-        self.video_event(event);
+        self.video_event(ctx, event);
         if self.countdown.as_ref().is_some_and(|c| std::time::Instant::now() >= c.at) {
             let near = self.countdown.as_ref().and_then(|c| c.near);
             self.cancel_countdown();
@@ -2937,7 +2954,7 @@ impl eframe::App for App {
         }
         // under the window's own buttons, which it leaves room for
         let event = self.video.ui(ui, full, SIDEBAR_W);
-        self.video_event(event);
+        self.video_event(&ctx, event);
         self.window_buttons(ui, full);
         self.popovers(ui);
         self.text_popover(ui);
@@ -5367,7 +5384,7 @@ impl App {
                             if menu_item(ui, label, "") {
                                 close = true;
                                 let event = self.video.export(&ctx, *what);
-                                self.video_event(event);
+                                self.video_event(&ctx, event);
                             }
                         }
                         // the file itself, in another program and where it lies
@@ -5376,7 +5393,7 @@ impl App {
                             if menu_item(ui, label, "") {
                                 close = true;
                                 let event = self.video.open_outside(folder);
-                                self.video_event(event);
+                                self.video_event(&ctx, event);
                             }
                         }
                     }

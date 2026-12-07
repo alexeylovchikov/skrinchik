@@ -59,8 +59,8 @@ The name is the Russian diminutive of "screenshot".
   it out. Notes that are seen at the same time lie in rows one above the other, and a strip
   is dragged up or down to another row. While a note is on the screen its shape is moved and
   changed as on a screenshot, and the shape that is clicked on has its strip marked. **Save**
-  writes what is left, with the notes drawn into the pictures, to a new file beside the
-  recording, which itself stays as it is. **Crop**, beside the scissors, sets the frame that
+  asks where to and writes what is left, with the notes drawn into the pictures, to a new
+  file; the recording itself stays as it is, and stays open to be worked on further. **Crop**, beside the scissors, sets the frame that
   is kept of the pictures, and the button next to it plays a part faster or slower, from half
   to four times its pace. **Export**, in the bottom row, makes a GIF of what is left, or a
   smaller copy of it, or hands the picture on the screen to the editor as a screenshot. See

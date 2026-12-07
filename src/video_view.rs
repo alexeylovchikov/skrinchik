@@ -181,9 +181,6 @@ struct Saving {
     job: Arc<Job>,
     done: mpsc::Receiver<Result<(), Failed>>,
     to: PathBuf,
-    /// What is written is what is left of the recording, to be shown in its place when it is
-    /// done. A GIF or a smaller copy is only said to be there.
-    shown: bool,
     /// Held by a window that only shows what saving looks like: nothing ever comes.
     pretend: Option<mpsc::Sender<Result<(), Failed>>>,
 }
@@ -278,6 +275,13 @@ fn free_file(dir: &Path, name: &str, kind: &str) -> PathBuf {
     path
 }
 
+/// The path with `.mp4` after its name, whatever the name ends in.
+fn with_kind(path: PathBuf) -> PathBuf {
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".mp4");
+    path.with_file_name(name)
+}
+
 /// The name for the file a changed recording `path` goes to: the same name with a word that
 /// says what it is, and no second such word when it is changed once more.
 fn edited_name(path: &Path) -> String {
@@ -317,6 +321,9 @@ pub enum Event {
     SpeedMenu(Pos2),
     /// The frame of the pictures is to be set, or, while it is being set, left as it was.
     Crop,
+    /// What is left of the recording is to be written to a file: where to is asked, with
+    /// this name and this folder offered, and `save_to` is told the answer.
+    SaveAs { name: String, dir: Option<PathBuf> },
     /// A picture of the recording for the editor, with a name for it and where it is from.
     Picture { image: image::RgbaImage, name: String, from: String },
 }
@@ -717,13 +724,14 @@ impl State {
             let job = Arc::new(Job::default());
             job.done.store(41, Ordering::Relaxed);
             job.total.store(100, Ordering::Relaxed);
-            sh.saving = Some(Saving { job, done, to: PathBuf::new(), shown: true, pretend: Some(tx) });
+            sh.saving = Some(Saving { job, done, to: PathBuf::new(), pretend: Some(tx) });
         }
         self.showing = Some(sh);
     }
 
-    /// Looks whether what is being written is done: a new recording is shown then, and a GIF
-    /// or a smaller copy is said to be there, the recording staying as it is.
+    /// Looks whether what is being written is done: the file is said to be there then, and
+    /// the recording stays in the window as it is, with all that was done to it, to be
+    /// worked on further.
     fn saved(&mut self, ctx: &egui::Context) -> Option<Event> {
         let sh = self.showing.as_mut()?;
         let saving = sh.saving.as_ref()?;
@@ -734,13 +742,10 @@ impl State {
                 return None;
             }
             Ok(Ok(())) => {
-                let (to, shown) = (saving.to.clone(), saving.shown);
-                let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                // saved, whether or not it can be shown
+                let name = saving.to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 sh.saving = None;
                 ctx.request_repaint();
-                let said = Some(Event::Toast(trf("Saved as {}", &[&name])));
-                return if shown { self.show(ctx, &to).or(said) } else { said };
+                return Some(Event::Toast(trf("Saved as {}", &[&name])));
             }
             Ok(Err(Failed::Cancelled)) => None,
             Ok(Err(Failed::Other(why))) => Some(why),
@@ -781,8 +786,25 @@ impl State {
         }
         match what {
             Export::Frame => Self::frame(sh),
-            _ => Self::save(sh, ctx, Some(what)),
+            _ => Self::save(sh, ctx, Some(what), None),
         }
+    }
+
+    /// Writes what is left of the recording, with what is drawn over it, to the file that
+    /// was chosen for it. The recording stays in the window as it is.
+    pub fn save_to(&mut self, ctx: &egui::Context, to: PathBuf) -> Option<Event> {
+        let sh = self.showing.as_mut()?;
+        if sh.saving.is_some() {
+            return None;
+        }
+        // a recording whatever name it was given
+        let to = if to.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) { to } else { with_kind(to) };
+        // it is read while the new file is written: the two cannot be one
+        let same = |a: &Path, b: &Path| a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
+        if same(&to, &sh.path) {
+            return Some(Event::Toast(tr("Choose another name: the recording itself is read while the new file is written").into()));
+        }
+        Self::save(sh, ctx, None, Some(to))
     }
 
     /// The picture on the screen as a picture for the editor, with the notes that are on it
@@ -812,15 +834,16 @@ impl State {
     }
 
     /// Starts writing the parts of the recording that are kept, with what is drawn over
-    /// them, to a new file beside it: a recording of its own, or the GIF or the smaller copy
-    /// that `export` names.
-    fn save(sh: &mut Showing, ctx: &egui::Context, export: Option<Export>) -> Option<Event> {
+    /// them, to a new file: a recording of its own in the file `to`, or the GIF or the
+    /// smaller copy that `export` names, beside the recording.
+    fn save(sh: &mut Showing, ctx: &egui::Context, export: Option<Export>, to: Option<PathBuf>) -> Option<Event> {
         let player = sh.player.as_ref()?;
         player.pause();
         let (dir, stem) = (sh.path.parent()?, sh.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-        let to = match export {
-            Some(Export::Gif(_)) => free_file(dir, &stem, "gif"),
-            Some(Export::Copy([w, h])) => free_path(dir, &format!("{stem} {w}x{h}")),
+        let to = match (export, to) {
+            (Some(Export::Gif(_)), _) => free_file(dir, &stem, "gif"),
+            (Some(Export::Copy([w, h])), _) => free_path(dir, &format!("{stem} {w}x{h}")),
+            (_, Some(to)) => to,
             _ => free_path(dir, &edited_name(&sh.path)),
         };
         let job = Arc::new(Job::default());
@@ -852,7 +875,7 @@ impl State {
             }
         };
         match std::thread::Builder::new().name("trim".into()).spawn(work) {
-            Ok(_) => sh.saving = Some(Saving { job, done, to, shown: export.is_none(), pretend: None }),
+            Ok(_) => sh.saving = Some(Saving { job, done, to, pretend: None }),
             Err(e) => return Some(Event::Toast(trf("Couldn't save the recording: {}", &[&e]))),
         }
         None
@@ -1331,8 +1354,15 @@ impl State {
             if undo || redo {
                 sh.step(redo);
             }
+            // where to is asked first: the name it would get beside the recording is offered
             if save && changed && sh.saving.is_none() {
-                event = Self::save(sh, &ctx, None).or(event);
+                if let Some(player) = &sh.player {
+                    player.pause();
+                }
+                let dir = sh.path.parent().map(Path::to_path_buf);
+                let free = free_path(dir.as_deref().unwrap_or(Path::new("")), &edited_name(&sh.path));
+                let name = free.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                event = Some(Event::SaveAs { name, dir });
             }
         }
         if let Some(player) = &sh.player {

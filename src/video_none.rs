@@ -29,6 +29,7 @@ pub enum Event {
     ExportMenu(egui::Pos2),
     SpeedMenu(egui::Pos2),
     Crop,
+    SaveAs { name: String, dir: Option<std::path::PathBuf> },
     Picture { image: image::RgbaImage, name: String, from: String },
 }
 
@@ -114,6 +115,10 @@ impl State {
     }
 
     pub fn export(&mut self, _ctx: &egui::Context, _what: Export) -> Option<Event> {
+        None
+    }
+
+    pub fn save_to(&mut self, _ctx: &egui::Context, _to: std::path::PathBuf) -> Option<Event> {
         None
     }
 
