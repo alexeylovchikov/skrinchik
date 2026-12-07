@@ -322,9 +322,11 @@ OpenH264 Video Codec provided by Cisco Systems, Inc.
 While it goes on, a recording is written in pieces that each play on their own, and is put
 into the usual layout when it ends, so a file left by a crash or a power cut is not lost.
 
-The program plays its own recordings, with the same library; other video files are not
-opened, and neither are recordings with sound or pictures out of order, which it does not
-make. A large recording is shown no larger than the window has room for.
+The program plays its own recordings, with the same library. It is not a player for other
+video: a file is opened only if it is laid out as the recordings are, with one H.264 video
+track, no sound and the pictures stored in the order they are shown. A recording is shown
+no larger than it was recorded, and a large one no larger than the window has room for; on
+a computer too slow for it, it plays slower rather than in jumps.
 
 ## Keyboard shortcuts
 

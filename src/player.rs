@@ -558,10 +558,12 @@ mod tests {
     #[test]
     #[ignore]
     fn saves_a_picture_of_a_file() {
+        // not asked for: the other tests that need the library are run without it
+        let Ok(movie) = std::env::var("SKRINCHIK_TEST_MOVIE") else { return };
         let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
         let n: usize = var("SKRINCHIK_TEST_PICTURE").parse().unwrap();
         let (tx, woken) = mpsc::channel();
-        let player = Player::open(Path::new(&var("SKRINCHIK_TEST_MOVIE")), move || {
+        let player = Player::open(Path::new(&movie), move || {
             let _ = tx.send(());
         }).unwrap();
         player.seek(player.movie.millis(player.movie.pictures[n].time) + 1);
@@ -573,5 +575,96 @@ mod tests {
         };
         let rgba: Vec<u8> = frame.pixels.iter().flat_map(|c| c.to_array()).collect();
         image::RgbaImage::from_raw(frame.size[0] as u32, frame.size[1] as u32, rgba).unwrap().save(var("SKRINCHIK_TEST_OUT")).unwrap();
+    }
+
+    /// A picture of `w` by `h` that changes all over from one `n` to the next: stripes that
+    /// move, with noise over the upper half.
+    fn moving(w: usize, h: usize, n: usize) -> Vec<u8> {
+        let mut data = vec![0u8; w * h * 4];
+        let mut seed = (n as u32).wrapping_mul(2654435761).wrapping_add(1);
+        for y in 0..h {
+            for x in 0..w {
+                let px = if y < h / 2 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    [(seed >> 24) as u8, (seed >> 16) as u8, (seed >> 8) as u8, 255]
+                } else if (x + n * 8) / 64 % 2 == 0 {
+                    [0xd6, 0x6f, 0x2b, 255]
+                } else {
+                    [(y * 255 / h) as u8, 0xd3, 0xf6, 255]
+                };
+                data[(y * w + x) * 4..][..4].copy_from_slice(&px);
+            }
+        }
+        data
+    }
+
+    /// Recordings whose pictures take longer to decode than they are shown for: the worst a
+    /// screen can give, at the sizes of an HD and a 4K screen.
+    #[test]
+    #[ignore]
+    fn a_recording_too_heavy_for_the_computer_plays_slower_but_plays() {
+        const PICTURES: usize = 45;
+        for (w, h) in [(1920, 1080), (3840, 2160)] {
+            let path = temp(&format!("heavy-{w}"));
+            let mut enc = Encoder::new(w, h, 30.0).unwrap();
+            let (mut yuv, mut writer) = (Yuv::default(), None);
+            for n in 0..PICTURES {
+                convert(&moving(w, h, n), w, h, w * 4, true, (w, h, 1), &mut yuv);
+                let p = enc.encode(&yuv, n as u64 * 1000 / 30, n % 30 == 0).unwrap().expect("a picture");
+                let writer = writer.get_or_insert_with(|| {
+                    let (sps, pps) = enc.parameter_sets().unwrap();
+                    Writer::create(&path, Track { width: w as u32, height: h as u32, timescale: 30000, sps: sps.to_vec(), pps: pps.to_vec(), created: 0 }).unwrap()
+                });
+                writer.push(&p.data, n as u64 * 1000, p.key).unwrap();
+            }
+            writer.unwrap().finish(PICTURES as u64 * 1000).unwrap();
+            let (tx, woken) = mpsc::channel();
+            let player = Player::open(&path, move || {
+                let _ = tx.send(());
+            })
+            .unwrap();
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            woken.recv_timeout(Duration::from_secs(10)).expect("the first picture");
+            assert_eq!(player.take_frame().map(|f| f.index), Some(0));
+
+            let started = Instant::now();
+            player.play();
+            let (mut shown, mut last, mut longest) = (Vec::new(), Instant::now(), Duration::ZERO);
+            while !player.ended() {
+                match player.take_frame() {
+                    Some(f) => {
+                        assert!(shown.last().is_none_or(|l| f.index > *l), "picture {} after {shown:?}", f.index);
+                        shown.push(f.index);
+                        longest = longest.max(last.elapsed());
+                        last = Instant::now();
+                    }
+                    None => woken.recv_timeout(Duration::from_secs(10)).expect("playing goes on"),
+                }
+            }
+            let took = started.elapsed().as_secs_f64();
+            println!("{w}x{h}: a second and a half played in {took:.2} s, {} of {PICTURES} pictures shown, the longest wait {} ms", shown.len(), longest.as_millis());
+            // never faster than the recording, the last picture is reached, and the screen
+            // never stands for long
+            assert!(took >= 1.45, "{took:.2}");
+            assert!(shown.len() >= 5 && longest < Duration::from_millis(700), "{shown:?}, {longest:?}");
+            assert_eq!(player.position(), 1500);
+
+            // stopping and closing in the middle of it do not wait for more than a picture
+            player.play();
+            std::thread::sleep(Duration::from_millis(400));
+            let t = Instant::now();
+            player.pause();
+            assert!(t.elapsed() < Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(400));
+            while player.take_frame().is_some() {}
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(player.take_frame().is_none(), "a picture came after playing was stopped");
+            player.seek(1400);
+            player.play();
+            std::thread::sleep(Duration::from_millis(100));
+            let t = Instant::now();
+            drop(player);
+            assert!(t.elapsed() < Duration::from_millis(600), "closing took {:?}", t.elapsed());
+        }
     }
 }

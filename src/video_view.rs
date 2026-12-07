@@ -5,7 +5,6 @@ use crate::codec;
 use crate::i18n::{tr, trf};
 use crate::movie::Unreadable;
 use crate::player::{Player, Unopened};
-use crate::preferences::shade;
 use crate::record_view::clock;
 use crate::widgets::*;
 use egui::{Align2, Color32, CornerRadius, Id, Key, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, pos2, vec2};
@@ -33,6 +32,35 @@ struct Showing {
     sent: Option<u64>,
     /// What a window without a player shows: where it stands, its length, whether it plays.
     pretend: (u64, u64, bool),
+}
+
+/// The strip at the top of the window that the recording leaves free: the window is dragged
+/// by it, and its three buttons at the right stay in use, so that the window can be made
+/// larger to watch.
+const STRIP: f32 = 46.0;
+const BUTTONS: f32 = 122.0;
+
+/// Darkens the window behind the recording and keeps the pointer off what is there, all but
+/// the window's own buttons.
+fn backdrop(ctx: &egui::Context, full: Rect) {
+    let top = Rect::from_min_max(full.min, pos2(full.right() - BUTTONS, full.top() + STRIP));
+    let rest = Rect::from_min_max(pos2(full.left(), full.top() + STRIP), full.max);
+    let dark = Color32::from_black_alpha(120);
+    egui::Area::new(Id::new("video-shade-top")).order(egui::Order::Middle).fixed_pos(top.min).show(ctx, |ui| {
+        let (r, resp) = ui.allocate_exact_size(top.size(), Sense::click_and_drag());
+        ui.painter().rect_filled(r, CornerRadius::ZERO, dark);
+        if resp.drag_started() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if resp.double_clicked() {
+            let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed));
+        }
+    });
+    egui::Area::new(Id::new("video-shade")).order(egui::Order::Middle).fixed_pos(rest.min).show(ctx, |ui| {
+        let (r, _) = ui.allocate_exact_size(rest.size(), Sense::click_and_drag());
+        ui.painter().rect_filled(r, CornerRadius::ZERO, dark);
+    });
 }
 
 pub enum Event {
@@ -134,8 +162,8 @@ impl State {
             (None, None) => vec2(16.0, 9.0),
         };
 
-        shade(&ctx, "video-shade", full);
-        let rect = full.shrink(20.0);
+        backdrop(&ctx, full);
+        let rect = Rect::from_min_max(pos2(full.left() + 20.0, full.top() + STRIP), full.max - vec2(20.0, 20.0));
         let (mut close, mut toggle, mut go): (bool, bool, Option<u64>) = (false, false, None);
         let mut step = 0i64;
         if !ctx.text_edit_focused() {
@@ -247,7 +275,8 @@ impl State {
             if let Some(to) = go {
                 player.seek(to);
             }
-            if released == Some(true) {
+            // let go at the very end, the recording stays there and does not start over
+            if released == Some(true) && player.position() < player.length() {
                 player.play();
             } else if toggle && sh.held.is_none() {
                 if playing { player.pause() } else { player.play() }

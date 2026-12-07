@@ -526,7 +526,7 @@ mod tests {
     #[test]
     #[ignore]
     fn lists_the_pictures_of_a_file() {
-        let path = std::env::var("SKRINCHIK_TEST_MOVIE").expect("SKRINCHIK_TEST_MOVIE names a recording");
+        let Ok(path) = std::env::var("SKRINCHIK_TEST_MOVIE") else { return };
         let (movie, _) = Movie::open(Path::new(&path)).unwrap();
         println!("track {}x{} timescale {} length {}", movie.track.width, movie.track.height, movie.track.timescale, movie.length());
         for p in &movie.pictures {
