@@ -2835,7 +2835,9 @@ impl App {
         if mresp.clicked() {
             self.toggle_pop(Pop::Menu, mresp.rect.left_bottom() + vec2(-190.0, 6.0));
         }
-        let c = full.center();
+        // where the screen can be recorded there is one button more: the rest moves up a little
+        let recording = crate::record_view::AVAILABLE;
+        let c = full.center() - vec2(0.0, if recording { 24.0 } else { 0.0 });
         // a framed picture placeholder made of simple shapes
         let frame = Rect::from_center_size(c - vec2(0.0, 120.0), vec2(120.0, 84.0));
         ui.painter().rect_filled(frame, CornerRadius::same(14), Color32::from_rgb(0x3f, 0xd6, 0xc6));
@@ -2857,11 +2859,19 @@ impl App {
         if self.pop.is_none() {
             lresp.on_hover_text(tr("Take a Screenshot with a Delay"));
         }
-        let b2 = Rect::from_center_size(c + vec2(0.0, 124.0), vec2(240.0, 44.0));
+        let mut y = 124.0;
+        if recording {
+            let b = Rect::from_center_size(c + vec2(0.0, y), vec2(240.0, 44.0));
+            if pill_button(ui, b, Id::new("w-record"), tr("Record the Screen…"), Some(ic::RECORD), BTN, BTN_HOVER, 22.0).clicked() {
+                self.start_recording(&ctx);
+            }
+            y += 54.0;
+        }
+        let b2 = Rect::from_center_size(c + vec2(0.0, y), vec2(240.0, 44.0));
         if pill_button(ui, b2, Id::new("w-open"), tr("Open Image…"), Some(ic::FOLDER_OPEN), BTN, BTN_HOVER, 22.0).clicked() {
             self.open_dialog();
         }
-        let b3 = Rect::from_center_size(c + vec2(0.0, 172.0), vec2(240.0, 28.0));
+        let b3 = Rect::from_center_size(c + vec2(0.0, y + 48.0), vec2(240.0, 28.0));
         let r3 = ui.interact(b3, Id::new("w-sample"), Sense::click());
         ui.painter().text(b3.center(), Align2::CENTER_CENTER, tr("or try a sample picture"), regular(14.0), if r3.hovered() { TEXT } else { ACCENT });
         if r3.clicked() {
