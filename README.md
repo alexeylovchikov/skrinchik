@@ -60,7 +60,9 @@ The name is the Russian diminutive of "screenshot".
   is dragged up or down to another row. While a note is on the screen its shape is moved and
   changed as on a screenshot, and the shape that is clicked on has its strip marked. **Save**
   writes what is left, with the notes drawn into the pictures, to a new file beside the
-  recording, which itself stays as it is. See [Screen recording](#screen-recording).
+  recording, which itself stays as it is. **Export**, in the bottom row, makes a GIF of what
+  is left, or a smaller copy of it, or hands the picture on the screen to the editor as a
+  screenshot. See [Screen recording](#screen-recording).
 - **Backgrounds** — none, a solid colour, a gradient (linear, radial or conic) or an image,
   with presets for gradients and images.
 - **Framing** — padding, corner radius, shadow, rotation, auto balance and fixed aspect
@@ -369,6 +371,21 @@ healing need the picture under them and are left out over a recording, and so ar
 images and cutting a band out; the highlighter lays its colour over the picture and does
 not darken it as on a screenshot. While a recording is open, S, I and O are its own keys, so
 the Select and Oval tools are taken with 0 and 6.
+
+**Export** makes other things of the recording as it is in the window, with what is cut out
+left out and the notes drawn in, whether or not that was saved; the recording stays open and
+is not changed. A **GIF** is written beside the recording under its name, as large as the
+recording or at three quarters, a half or a third of its size. It has at most ten pictures a
+second, and a picture of it only when something on the screen changed, holding only what
+changed; each picture has 256 colours of its own, chosen for what it holds, so smooth
+gradients show bands. It plays over and over. A GIF packs without loss, so a busy recording
+makes a large one: a smaller size is the way to a smaller file. A **smaller copy** is the
+recording with its pictures made smaller, named after it and its size; every picture is
+encoded anew, which takes longer than saving does. **Frame to
+the Editor** takes the picture on the screen, as large as it was recorded and with the notes
+that are on it drawn in, and opens it as a screenshot; it takes the place of the recording in
+the window, so where something was cut or drawn and not saved it says so first and gives the
+picture when it is asked for again.
 
 ## Keyboard shortcuts
 

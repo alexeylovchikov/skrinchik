@@ -76,7 +76,13 @@ fn unfinished(to: &Path) -> PathBuf {
 /// Each of the `notes` is a drawing that lies on the recording from a time up to another, in
 /// the times of the old recording: the pictures shown in that time are written with it.
 pub fn trim(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Job) -> Result<(Summary, How), Failed> {
-    trim_as(from, to, parts, notes, job, Way::Join)
+    trim_as(from, to, parts, notes, job, Way::Join, None)
+}
+
+/// The same, with every picture made smaller, `size` large (both sides even): a copy of the
+/// recording that is lighter to send. Every picture of it is encoded anew.
+pub fn trim_small(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], size: [usize; 2], job: &Job) -> Result<(Summary, How), Failed> {
+    trim_as(from, to, parts, notes, job, Way::Encode, Some(size))
 }
 
 /// How the pictures of the new recording are to be made.
@@ -105,18 +111,18 @@ impl<E: Into<Failed>> From<E> for Stopped {
     }
 }
 
-fn trim_as(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Job, way: Way) -> Result<(Summary, How), Failed> {
+fn trim_as(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Job, way: Way, size: Option<[usize; 2]>) -> Result<(Summary, How), Failed> {
     let tmp = unfinished(to);
     let clear = || {
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(tmp.with_extension("mp4.part"));
     };
-    let mut done = cut(from, &tmp, parts, notes, job, way);
+    let mut done = cut(from, &tmp, parts, notes, job, way, size);
     if matches!(done, Err(Stopped::Differs)) {
         // from the beginning once more: copies may be written already
         clear();
         job.done.store(0, Ordering::Relaxed);
-        done = cut(from, &tmp, parts, notes, job, Way::Encode);
+        done = cut(from, &tmp, parts, notes, job, Way::Encode, size);
     }
     let done = done.map_err(|e| match e {
         Stopped::Failed(e) => e,
@@ -139,7 +145,7 @@ fn trim_as(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job:
 /// to `to` (in the times of the old recording): one, or, where a note starts or ends while it
 /// is on the screen, one for each stretch. Each with the time it starts at and the note that
 /// lies on it.
-fn stretches(from: u64, to: u64, notes: &[(Part, Layer)]) -> Vec<(u64, Option<usize>)> {
+pub(crate) fn stretches(from: u64, to: u64, notes: &[(Part, Layer)]) -> Vec<(u64, Option<usize>)> {
     let mut starts = vec![from];
     for ((start, end), _) in notes {
         starts.extend([*start, *end].into_iter().filter(|t| from < *t && *t < to));
@@ -158,7 +164,7 @@ fn stretches(from: u64, to: u64, notes: &[(Part, Layer)]) -> Vec<(u64, Option<us
     out
 }
 
-fn cut(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Job, way: Way) -> Result<(Summary, How), Stopped> {
+fn cut(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Job, way: Way, size: Option<[usize; 2]>) -> Result<(Summary, How), Stopped> {
     let (movie, mut file) = Movie::open(from).map_err(|e| match e {
         Unreadable::Io(e) => Failed::Other(e.to_string()),
         Unreadable::Foreign(what) => Failed::Other(what.into()),
@@ -185,7 +191,7 @@ fn cut(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Jo
     };
 
     let join = way != Way::Encode;
-    let (mut writer, mut decoder, mut encoder, mut yuv) = (None, None, None, Yuv::default());
+    let (mut writer, mut decoder, mut encoder, mut yuv, mut small) = (None, None, None, Yuv::default(), Yuv::default());
     let (mut how, mut compared) = (How::Copied, false);
     // the picture the decoder was given last: the next one in line can follow it at once
     let mut decoded: Option<usize> = None;
@@ -243,15 +249,23 @@ fn cut(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Jo
                 if let Some(note) = note {
                     notes[note].1.lay(&mut yuv);
                 }
+                // a smaller copy has every picture made smaller, with what is drawn on it
+                let made = match size.filter(|size| *size != [yuv.width, yuv.height]) {
+                    Some([w, h]) => {
+                        crate::export::shrink(&yuv, w, h, &mut small);
+                        &small
+                    }
+                    None => &yuv,
+                };
                 let enc = match &mut encoder {
                     Some(e) => e,
-                    None => encoder.insert(Encoder::new(yuv.width, yuv.height, 30.0)?),
+                    None => encoder.insert(Encoder::new(made.width, made.height, 30.0)?),
                 };
                 // a key picture to start the part with, and one where the recording had
                 // one, so that going to a place in the new recording is as quick as in the old
                 let key = n == 0 && (i == first || pictures[i].key || after_copy);
                 let time = written + at - start;
-                let packet = enc.encode(&yuv, movie.millis(time), key)?.ok_or_else(|| "the encoder left a picture out".to_string())?;
+                let packet = enc.encode(made, movie.millis(time), key)?.ok_or_else(|| "the encoder left a picture out".to_string())?;
                 let (sps, pps) = enc.parameter_sets().ok_or_else(|| "the encoder gave no parameter sets".to_string())?;
                 if join && !std::mem::replace(&mut compared, true) && (way == Way::Distrust || sps != movie.track.sps || pps != movie.track.pps) {
                     // copied pictures can come before and after these only if the encoder
@@ -260,7 +274,7 @@ fn cut(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Jo
                 }
                 let w = match &mut writer {
                     Some(w) => w,
-                    None => writer.insert(Writer::create(to, Track { sps: sps.to_vec(), pps: pps.to_vec(), created, ..movie.track.clone() })?),
+                    None => writer.insert(Writer::create(to, Track { sps: sps.to_vec(), pps: pps.to_vec(), created, width: made.width as u32, height: made.height as u32, ..movie.track.clone() })?),
                 };
                 w.push(&packet.data, time, packet.key)?;
                 job.done.fetch_add(1, Ordering::Relaxed);
@@ -545,7 +559,7 @@ mod tests {
         for way in [Way::Join, Way::Encode, Way::Distrust] {
             for parts in &cases {
                 let name = format!("{parts:?}, way {}", way as u8);
-                let (summary, how) = trim_as(&from, &to, &units(parts), &[], &Job::default(), way).unwrap();
+                let (summary, how) = trim_as(&from, &to, &units(parts), &[], &Job::default(), way, None).unwrap();
                 let (got, want) = (watched(&to), expected(parts));
                 let copies = want.iter().enumerate().all(|(n, w)| w.3 == (w.0 % KEY_EVERY == 0) || (n > 0 && want[n - 1].0 + 1 == w.0));
                 assert_eq!(how, if way == Way::Encode { How::Encoded } else if copies { How::Copied } else if way == Way::Join { How::Joined } else { How::Encoded }, "{name}");
@@ -649,7 +663,7 @@ mod tests {
             for (parts, notes, want) in &cases {
                 let name = format!("{parts:?} with {notes:?}, way {}", way as u8);
                 let layers: Vec<(Part, Layer)> = notes.iter().map(|&(a, b, grey)| ((a * 1000, b * 1000), boxed(w, h, middle, grey))).collect();
-                let (summary, how) = trim_as(&from, &to, &units(parts), &layers, &Job::default(), way).unwrap();
+                let (summary, how) = trim_as(&from, &to, &units(parts), &layers, &Job::default(), way, None).unwrap();
                 let copies = notes.len() == 1 && notes[0].0 == 10 && parts.len() == 2;
                 assert_eq!(how, if way == Way::Encode { How::Encoded } else if copies { How::Copied } else if way == Way::Join { How::Joined } else { How::Encoded }, "{name}");
                 // the grey of a picture is a square in its middle; the drawing leaves the sides of it free
@@ -679,6 +693,60 @@ mod tests {
         }
         assert!((5..10).all(|i| got[i] != source[i]));
         assert_eq!(files(to.parent().unwrap()), ["cut.mp4", "recording.mp4"]);
+        tidy(&from);
+    }
+
+    /// With the real library: `SKRINCHIK_DATA_DIR=<folder with codecs/> cargo test trim -- --ignored`.
+    #[test]
+    #[ignore]
+    fn a_smaller_copy_shows_the_same_pictures_at_the_same_times() {
+        let from = temp("small");
+        let to = from.with_file_name("small.mp4");
+        let (w, h) = (320, 240);
+        record(&from, w, h);
+        let light = 250u8;
+        let layers = [((20_000, 70_000), boxed(w, h, (w / 2 - 20, h / 2 - 20, w / 2 + 20, h / 2 + 20), light))];
+        for (size, parts) in [([160, 120], vec![(0, END)]), ([240, 180], vec![(2, 35), (69, END)]), ([106, 80], vec![(34, 70)])] {
+            let name = format!("{parts:?} at {size:?}");
+            let units: Vec<Part> = parts.iter().map(|p| (p.0 * 1000, p.1 * 1000)).collect();
+            let (summary, how) = trim_small(&from, &to, &units, &layers, size, &Job::default()).unwrap();
+            assert_eq!(how, How::Encoded, "{name}");
+            let (movie, _) = Movie::open(&to).unwrap();
+            assert_eq!([movie.track.width as usize, movie.track.height as usize], size, "{name}");
+            // what the pictures show, with the note where it lies in the recording
+            let mut want = Vec::new();
+            let mut written = 0;
+            for &(start, end) in &parts {
+                for (i, at, stays, _) in expected(&[(start, end)]) {
+                    let (a, b) = (at / 1000 + start, (at + stays) / 1000 + start);
+                    for (from, to, drawn) in [(a, b.min(20), false), (a.max(20), b.min(70), true), (a.max(70), b, false)] {
+                        if from < to {
+                            want.push((i, drawn, (written + from - start) * 1000, (to - from) * 1000));
+                        }
+                    }
+                }
+                written += end - start;
+            }
+            let (got, beside) = (watched(&to), watched_at(&to, (0.41, 0.5)));
+            assert_eq!((got.len(), summary.pictures), (want.len(), want.len()), "{name}: {got:?}");
+            for (n, ((shade, time, duration, _), (i, drawn, at, stays))) in got.iter().zip(&want).enumerate() {
+                assert!(shade.abs_diff(if *drawn { light } else { grey(*i) }) <= 8, "the middle of picture {i} of {name}: {got:?}");
+                assert!(beside[n].0.abs_diff(grey(*i)) <= 8, "beside the drawing on picture {i} of {name}: {beside:?}");
+                assert_eq!((*time, *duration as u64), (*at, *stays), "picture {i} of {name}: {got:?}");
+            }
+            assert!(got[0].3, "{name}");
+            assert_eq!(summary.millis, parts.iter().map(|p| p.1 - p.0).sum::<u64>() * 1000 / 30, "{name}");
+        }
+        // a quarter of the pixels is less to keep
+        trim_small(&from, &to, &[(0, END * 1000)], &[], [160, 120], &Job::default()).unwrap();
+        let (small, whole) = (std::fs::metadata(&to).unwrap().len(), std::fs::metadata(&from).unwrap().len());
+        assert!(small < whole, "{small} of {whole}");
+        // called off, nothing is left
+        let job = Job::default();
+        job.cancel.store(true, Ordering::Relaxed);
+        std::fs::remove_file(&to).unwrap();
+        assert!(matches!(trim_small(&from, &to, &[(0, END * 1000)], &[], [160, 120], &job), Err(Failed::Cancelled)));
+        assert_eq!(files(to.parent().unwrap()), ["recording.mp4"]);
         tidy(&from);
     }
 
@@ -715,7 +783,19 @@ mod tests {
             (None, Some(_)) => Way::Distrust,
             (None, None) => Way::Join,
         };
-        let (summary, how) = trim_as(Path::new(&movie), Path::new(&var("SKRINCHIK_TEST_OUT")), &parts, &notes, &Job::default(), way).unwrap();
+        // `SKRINCHIK_TEST_SIZE` is how many hundredths of its size each way the copy is; a
+        // name that ends in `.gif` makes a GIF of it
+        let percent: Option<usize> = std::env::var("SKRINCHIK_TEST_SIZE").ok().map(|v| v.parse().unwrap());
+        let size = percent.map(|percent| crate::export::sized(source.track.width as usize, source.track.height as usize, percent));
+        let out = var("SKRINCHIK_TEST_OUT");
+        if out.ends_with(".gif") {
+            let size = size.unwrap_or([source.track.width as usize, source.track.height as usize]);
+            let started = std::time::Instant::now();
+            crate::export::gif(Path::new(&movie), Path::new(&out), &parts, &notes, size, &Job::default()).unwrap();
+            println!("gif: {} by {}, {} bytes, in {} ms", size[0], size[1], std::fs::metadata(&out).unwrap().len(), started.elapsed().as_millis());
+            return;
+        }
+        let (summary, how) = trim_as(Path::new(&movie), Path::new(&out), &parts, &notes, &Job::default(), if size.is_some() { Way::Encode } else { way }, size).unwrap();
         println!("cut: {how:?}, {} pictures, {} ms, {} bytes", summary.pictures, summary.millis, summary.bytes);
     }
 }

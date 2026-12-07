@@ -11,9 +11,18 @@ pub const AVAILABLE: bool = false;
 #[derive(Default)]
 pub struct State;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Export {
+    Frame,
+    Gif([usize; 2]),
+    Copy([usize; 2]),
+}
+
 pub enum Event {
     Toast(String),
     NeedsCodec,
+    ExportMenu(egui::Pos2),
+    Picture { image: image::RgbaImage, name: String, from: String },
 }
 
 impl State {
@@ -72,6 +81,14 @@ impl State {
     }
 
     pub fn show_as(&mut self, _what: &str) {}
+
+    pub fn export_sizes(&self) -> Vec<[usize; 2]> {
+        Vec::new()
+    }
+
+    pub fn export(&mut self, _ctx: &egui::Context, _what: Export) -> Option<Event> {
+        None
+    }
 
     pub fn ui(&mut self, _ui: &mut Ui, _full: Rect, _side: f32) -> Option<Event> {
         None

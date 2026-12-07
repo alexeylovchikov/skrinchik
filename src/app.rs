@@ -128,6 +128,8 @@ enum Pop {
     ImagePresets,
     Custom(ColorTarget),
     Context,
+    /// What can be made of the recording in the window: a GIF, a smaller copy, a picture.
+    Export,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
@@ -1931,6 +1933,9 @@ impl App {
             Some(Event::Toast(t)) => self.show_toast(t),
             // the question about the codec; the recording is opened when it is answered
             Some(Event::NeedsCodec) => self.rec.ask_for_codec(),
+            Some(Event::ExportMenu(at)) => self.toggle_pop(Pop::Export, at),
+            // a picture of the recording takes its place, as a screenshot would
+            Some(Event::Picture { image, name, from }) => self.set_image(image, name, from, None, true),
             None => {}
         }
     }
@@ -5039,6 +5044,8 @@ impl App {
         // what the selected object or the text being written has, for the options that set it
         let own = self.option_target().and_then(|i| self.shapes.get(i)).cloned();
         let area = egui::Area::new(Id::new("popover")).order(egui::Order::Foreground).fixed_pos(at).constrain(true);
+        // the list of a button in the bottom row opens above it
+        let area = if pop == Pop::Export { area.pivot(Align2::RIGHT_BOTTOM) } else { area };
         let resp = area.show(&ctx, |ui| {
             let frame = egui::Frame::new()
                 .fill(POPOVER)
@@ -5285,6 +5292,25 @@ impl App {
                                 self.settings.bg_image = Some(self.bg_presets[i].clone());
                                 self.dirty = true;
                                 close = true;
+                            }
+                        }
+                    }
+                    Pop::Export => {
+                        use crate::video_view::Export;
+                        let sizes = self.video.export_sizes();
+                        let mut rows = vec![(tr("Frame to the Editor").to_string(), Export::Frame)];
+                        rows.extend(sizes.iter().map(|s| (trf("GIF, {} × {}", &[&s[0], &s[1]]), Export::Gif(*s))));
+                        // a copy as large as the recording is the recording
+                        rows.extend(sizes.iter().skip(1).map(|s| (trf("Smaller Copy, {} × {}", &[&s[0], &s[1]]), Export::Copy(*s))));
+                        ui.set_width(menu_width(ui, rows.iter().map(|(label, _)| (label.as_str(), "")), 0.0, 200.0));
+                        for (n, (label, what)) in rows.iter().enumerate() {
+                            if n == 1 || n == 1 + sizes.len() {
+                                ui.separator();
+                            }
+                            if menu_item(ui, label, "") {
+                                close = true;
+                                let event = self.video.export(&ctx, *what);
+                                self.video_event(event);
                             }
                         }
                     }

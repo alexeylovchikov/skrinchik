@@ -9,6 +9,8 @@ mod changelog;
 mod codec;
 mod cover;
 #[cfg(target_os = "linux")]
+mod export;
+#[cfg(target_os = "linux")]
 mod cuts;
 mod heal;
 mod history;

@@ -47,6 +47,9 @@ libc = "0.2"
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.14", default-features = false, features = ["async-io", "screenshot", "screencast"] }
 bzip2 = "0.6"
+# Writes a recording as an animated GIF. (The `image` crate has it built in already, for
+# reading pictures.)
+gif = "0.14"
 # PipeWire, which hands over the pictures of a screen being recorded, is loaded when a
 # recording starts: the program is not linked with it.
 libloading = "0.8"

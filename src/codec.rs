@@ -474,7 +474,6 @@ impl<'a> Planes<'a> {
     }
 }
 
-#[cfg(test)]
 impl Yuv {
     /// The picture as the decoder would give it.
     pub fn as_planes(&self) -> Option<Planes<'_>> {

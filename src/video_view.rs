@@ -1,7 +1,8 @@
 //! A recording in the window: its picture where a screenshot's would be, under it the time
 //! line with the notes drawn over the recording and the parts of it that are kept, and under
 //! that the buttons to play it, to cut it in parts, to take parts out and to save what is
-//! left as a new file. Only recordings made by this program are opened.
+//! left as a new file, or as a GIF, a smaller copy or one picture for the editor (`export`).
+//! Only recordings made by this program are opened.
 //!
 //! What is drawn over the recording is drawn with the tools of the picture editor, on a clear
 //! sheet of the recording's size that the editor holds in the place of a picture. Once a
@@ -18,7 +19,7 @@ use crate::overlay::Layer;
 use crate::player::{Player, Unopened};
 use crate::record_view::free_path;
 use crate::render::{FontChoice, Shape};
-use crate::trim::{Failed, Job, trim};
+use crate::trim::{Failed, Job, trim, trim_small};
 use crate::widgets::*;
 use egui::{Align2, Color32, CornerRadius, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use egui_phosphor::regular as ic;
@@ -28,6 +29,25 @@ use std::sync::{Arc, mpsc};
 
 /// Whether this system's version of the program plays recordings.
 pub const AVAILABLE: bool = true;
+
+/// How large, in hundredths of the recording's size each way, a GIF or a smaller copy of it
+/// may be made.
+const EXPORT_SIZES: [usize; 4] = [100, 75, 50, 33];
+/// For how long, after it was said that a picture for the editor gives up what is not saved,
+/// asking for the picture again is taken for an answer.
+const SAID: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What is made of a recording besides a recording of what is left of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Export {
+    /// The picture on the screen, with what is drawn over it, as a picture for the editor:
+    /// it takes the place of the recording in the window.
+    Frame,
+    /// What is left of the recording as a GIF this large, in a file beside it.
+    Gif([usize; 2]),
+    /// What is left of it as a recording with pictures this large, in a file beside it.
+    Copy([usize; 2]),
+}
 
 #[derive(Default)]
 pub struct State {
@@ -99,6 +119,11 @@ struct Showing {
     /// forgotten.
     follow: u8,
     saving: Option<Saving>,
+    /// When it was said that a picture for the editor gives up what is not saved.
+    said: Option<std::time::Instant>,
+    /// The window only shows what it looks like with the list of what can be made of a
+    /// recording open: it is asked for once the button it hangs on has its place.
+    menu: bool,
 }
 
 enum Hold {
@@ -117,6 +142,9 @@ struct Saving {
     job: Arc<Job>,
     done: mpsc::Receiver<Result<(), Failed>>,
     to: PathBuf,
+    /// What is written is what is left of the recording, to be shown in its place when it is
+    /// done. A GIF or a smaller copy is only said to be there.
+    shown: bool,
     /// Held by a window that only shows what saving looks like: nothing ever comes.
     pretend: Option<mpsc::Sender<Result<(), Failed>>>,
 }
@@ -197,6 +225,17 @@ fn step_for(wide: f32) -> f64 {
 
 /// The name for the file a changed recording `path` goes to: the same name with a word that
 /// says what it is, and no second such word when it is changed once more.
+/// A file named `name` of the kind `kind` in `dir` that is not there yet.
+fn free_file(dir: &Path, name: &str, kind: &str) -> PathBuf {
+    let mut path = dir.join(format!("{name}.{kind}"));
+    let mut n = 2;
+    while path.exists() {
+        path = dir.join(format!("{name} ({n}).{kind}"));
+        n += 1;
+    }
+    path
+}
+
 fn edited_name(path: &Path) -> String {
     let stem = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mark = trf("{} (Edited)", &[&""]);
@@ -226,6 +265,11 @@ pub enum Event {
     Toast(String),
     /// The recording cannot be opened before the codec is downloaded.
     NeedsCodec,
+    /// The list of what can be made of the recording is asked for: its bottom right corner
+    /// belongs here.
+    ExportMenu(Pos2),
+    /// A picture of the recording for the editor, with a name for it and where it is from.
+    Picture { image: image::RgbaImage, name: String, from: String },
 }
 
 impl Showing {
@@ -234,7 +278,7 @@ impl Showing {
         // no part and no note is shorter than a tenth of a second, or than one picture
         let least = (scale / 10).max(grid);
         let edit = Edit { parts: Parts::whole(length, least), notes: Notes::new(length, least) };
-        Showing { serial: serial(), path, size, player, texture: None, pixels: None, hold: None, sent: None, pretend, grid, edit, steps: Steps::default(), picked: None, out: Vec::new(), stale: true, begun: None, chosen: None, follow: 0, saving: None }
+        Showing { serial: serial(), path, size, player, texture: None, pixels: None, hold: None, sent: None, pretend, grid, edit, steps: Steps::default(), picked: None, out: Vec::new(), stale: true, begun: None, chosen: None, follow: 0, saving: None, said: None, menu: false }
     }
 
     /// Where the recording stands, how long it is, whether it plays, and how many units of
@@ -502,7 +546,8 @@ impl State {
 
     /// Shows the window as it looks with a recording in it, for a picture of the program:
     /// standing still, `playing`, with parts cut out of it (`trim`), with something drawn
-    /// over it (`notes`) or with what is left being written (`saving`).
+    /// over it (`notes`), with what is left being written (`saving`) or with the list of what
+    /// can be made of it open (`export`).
     pub fn show_as(&mut self, what: &str) {
         let second = PRETEND_SCALE;
         let sample = crate::sample::sample_image();
@@ -516,7 +561,8 @@ impl State {
             sh.edit.parts.remove(1);
             sh.picked = (what == "trim").then_some(Pick::Part(1));
         }
-        if what == "notes" {
+        sh.menu = what == "export";
+        if matches!(what, "notes" | "export") {
             let red = Color32::from_rgb(0xe0, 0x1b, 0x24);
             let (w, h) = (sample.width() as f32, sample.height() as f32);
             let frame = Shape::Rect { a: [w * 0.58, h * 0.12], b: [w * 0.93, h * 0.62], color: red, width: 6.0, fill: Color32::TRANSPARENT, angle: 0.0 };
@@ -538,12 +584,13 @@ impl State {
             let job = Arc::new(Job::default());
             job.done.store(41, Ordering::Relaxed);
             job.total.store(100, Ordering::Relaxed);
-            sh.saving = Some(Saving { job, done, to: PathBuf::new(), pretend: Some(tx) });
+            sh.saving = Some(Saving { job, done, to: PathBuf::new(), shown: true, pretend: Some(tx) });
         }
         self.showing = Some(sh);
     }
 
-    /// Looks whether what is being written is done: the new recording is shown then.
+    /// Looks whether what is being written is done: a new recording is shown then, and a GIF
+    /// or a smaller copy is said to be there, the recording staying as it is.
     fn saved(&mut self, ctx: &egui::Context) -> Option<Event> {
         let sh = self.showing.as_mut()?;
         let saving = sh.saving.as_ref()?;
@@ -554,12 +601,13 @@ impl State {
                 return None;
             }
             Ok(Ok(())) => {
-                let to = saving.to.clone();
+                let (to, shown) = (saving.to.clone(), saving.shown);
                 let name = to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 // saved, whether or not it can be shown
                 sh.saving = None;
                 ctx.request_repaint();
-                return self.show(ctx, &to).or(Some(Event::Toast(trf("Saved as {}", &[&name]))));
+                let said = Some(Event::Toast(trf("Saved as {}", &[&name])));
+                return if shown { self.show(ctx, &to).or(said) } else { said };
             }
             Ok(Err(Failed::Cancelled)) => None,
             Ok(Err(Failed::Other(why))) => Some(why),
@@ -569,12 +617,66 @@ impl State {
         why.map(|why| Event::Toast(trf("Couldn't save the recording: {}", &[&why])))
     }
 
+    /// How large a GIF or a smaller copy of the recording may be made: its own size first,
+    /// then the smaller ones.
+    pub fn export_sizes(&self) -> Vec<[usize; 2]> {
+        let Some(sh) = &self.showing else { return Vec::new() };
+        let mut sizes: Vec<[usize; 2]> = EXPORT_SIZES.iter().map(|percent| crate::export::sized(sh.size[0] as usize, sh.size[1] as usize, *percent)).collect();
+        sizes.dedup();
+        sizes
+    }
+
+    /// Makes of the recording what was chosen from the list. As it is in the window: what
+    /// was cut out is not in a GIF or a copy, and what is drawn over it is.
+    pub fn export(&mut self, ctx: &egui::Context, what: Export) -> Option<Event> {
+        let sh = self.showing.as_mut()?;
+        if sh.saving.is_some() {
+            return None;
+        }
+        match what {
+            Export::Frame => Self::frame(sh),
+            _ => Self::save(sh, ctx, Some(what)),
+        }
+    }
+
+    /// The picture on the screen as a picture for the editor, with the notes that are on it
+    /// drawn into it. It takes the place of the recording: where something was cut or drawn
+    /// and not saved, that is said first, and the picture is given when it is asked for again.
+    fn frame(sh: &mut Showing) -> Option<Event> {
+        sh.player.as_ref()?.pause();
+        if sh.changed() && !sh.said.is_some_and(|at| at.elapsed() < SAID) {
+            sh.said = Some(std::time::Instant::now());
+            return Some(Event::Toast(tr("The changes to the recording are not saved: choose the frame again to give them up").into()));
+        }
+        let (time, [w, h]) = (sh.seen(), sh.size);
+        let note = sh.edit.notes.flat().into_iter().find(|(span, _)| span.0 <= time && time < span.1).and_then(|(_, shapes)| {
+            let drawn = crate::render::annotate(&shapes, [0, 0, w as i32, h as i32], Color32::TRANSPARENT);
+            Layer::new(drawn.data(), drawn.width() as usize, drawn.height() as usize)
+        });
+        match crate::export::picture(&sh.path, time, note.as_ref()) {
+            Ok(image) => {
+                let name = |path: &Path, of: fn(&Path) -> Option<&std::ffi::OsStr>| of(path).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                // named after the recording and the time it is of
+                let at = tenths(time, sh.times().3).replace([':', '.'], "-");
+                Some(Event::Picture { image, name: format!("{} {at}", name(&sh.path, Path::file_stem)), from: name(&sh.path, Path::file_name) })
+            }
+            Err(Failed::Other(why)) => Some(Event::Toast(trf("Couldn't take the frame: {}", &[&why]))),
+            Err(Failed::Cancelled) => None,
+        }
+    }
+
     /// Starts writing the parts of the recording that are kept, with what is drawn over
-    /// them, to a new file beside it.
-    fn save(sh: &mut Showing, ctx: &egui::Context) -> Option<Event> {
+    /// them, to a new file beside it: a recording of its own, or the GIF or the smaller copy
+    /// that `export` names.
+    fn save(sh: &mut Showing, ctx: &egui::Context, export: Option<Export>) -> Option<Event> {
         let player = sh.player.as_ref()?;
         player.pause();
-        let to = free_path(sh.path.parent()?, &edited_name(&sh.path));
+        let (dir, stem) = (sh.path.parent()?, sh.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+        let to = match export {
+            Some(Export::Gif(_)) => free_file(dir, &stem, "gif"),
+            Some(Export::Copy([w, h])) => free_path(dir, &format!("{stem} {w}x{h}")),
+            _ => free_path(dir, &edited_name(&sh.path)),
+        };
         let job = Arc::new(Job::default());
         let (tx, done) = mpsc::channel();
         let work = {
@@ -591,12 +693,17 @@ impl State {
                         Some((*span, Layer::new(drawn.data(), drawn.width() as usize, drawn.height() as usize)?))
                     })
                     .collect();
-                let _ = tx.send(trim(&from, &to, &parts, &layers, &job).map(|_| ()));
+                let done = match export {
+                    Some(Export::Gif(size)) => crate::export::gif(&from, &to, &parts, &layers, size, &job),
+                    Some(Export::Copy(size)) => trim_small(&from, &to, &parts, &layers, size, &job).map(|_| ()),
+                    _ => trim(&from, &to, &parts, &layers, &job).map(|_| ()),
+                };
+                let _ = tx.send(done);
                 ctx.request_repaint();
             }
         };
         match std::thread::Builder::new().name("trim".into()).spawn(work) {
-            Ok(_) => sh.saving = Some(Saving { job, done, to, pretend: None }),
+            Ok(_) => sh.saving = Some(Saving { job, done, to, shown: export.is_none(), pretend: None }),
             Err(e) => return Some(Event::Toast(trf("Couldn't save the recording: {}", &[&e]))),
         }
         None
@@ -948,27 +1055,36 @@ impl State {
             _ => None,
         };
         let in_note = note.filter(|id| sh.edit.notes.get(*id).is_some_and(|n| n.span.0 <= cut_at && cut_at < n.span.1));
-        let tools = group(ui, time.right() + 16.0, 2);
-        let can_split = !saving && in_note.map_or_else(|| sh.edit.parts.clone().split(cut_at), |id| sh.edit.notes.splits(id, cut_at));
-        if button(ui, pos2(tools.left() + 24.0, row_y), "video-split", ic::SCISSORS, can_split, tr("Cut in Two Here (S)")) {
-            split = true;
-        }
-        let can_remove = !saving && sh.picked.is_some_and(|what| matches!(what, Pick::Note(_)) || sh.edit.parts.list().len() > 1);
-        let hint = if note.is_some() { tr("Remove the Note (Delete)") } else { tr("Take the Part Out (Delete)") };
-        if button(ui, pos2(tools.left() + 58.0, row_y), "video-remove", ic::TRASH, can_remove, hint) {
-            remove = true;
+        // while something is written they have nothing to do, and Cancel takes their place
+        let mut tools_right = time.right() + 8.0;
+        if !saving {
+            let tools = group(ui, time.right() + 16.0, 2);
+            tools_right = tools.right();
+            let can_split = in_note.map_or_else(|| sh.edit.parts.clone().split(cut_at), |id| sh.edit.notes.splits(id, cut_at));
+            if button(ui, pos2(tools.left() + 24.0, row_y), "video-split", ic::SCISSORS, can_split, tr("Cut in Two Here (S)")) {
+                split = true;
+            }
+            let can_remove = sh.picked.is_some_and(|what| matches!(what, Pick::Note(_)) || sh.edit.parts.list().len() > 1);
+            let hint = if note.is_some() { tr("Remove the Note (Delete)") } else { tr("Take the Part Out (Delete)") };
+            if button(ui, pos2(tools.left() + 58.0, row_y), "video-remove", ic::TRASH, can_remove, hint) {
+                remove = true;
+            }
         }
 
-        let file = group(ui, area.right() - 12.0 - 116.0, 3);
+        let file = group(ui, area.right() - 12.0 - 150.0, 4);
+        // a GIF, a smaller copy or a picture for the editor: the list opens above the button
+        if button(ui, pos2(file.left() + 24.0, row_y), "video-export", ic::EXPORT, !saving, tr("Export")) || std::mem::take(&mut sh.menu) {
+            event = Some(Event::ExportMenu(pos2(file.right(), file.top() - 6.0)));
+        }
         for (i, (glyph, hint, id)) in [(ic::ARROW_SQUARE_OUT, tr("Open in Another Program"), "video-out"), (ic::FOLDER_OPEN, tr("Show in Folder"), "video-folder")].into_iter().enumerate() {
-            if button(ui, pos2(file.left() + 24.0 + 34.0 * i as f32, row_y), id, glyph, true, hint) {
+            if button(ui, pos2(file.left() + 58.0 + 34.0 * i as f32, row_y), id, glyph, true, hint) {
                 let target = if i == 0 { Some(sh.path.as_path()) } else { sh.path.parent() };
                 if !target.is_some_and(crate::app::open_with_system) {
                     event = Some(Event::Toast(tr("Couldn't open the recording").into()));
                 }
             }
         }
-        if button(ui, pos2(file.left() + 92.0, row_y), "video-x", ic::X, true, tr("Close")) {
+        if button(ui, pos2(file.left() + 126.0, row_y), "video-x", ic::X, true, tr("Close")) {
             close = true;
         }
         let history = group(ui, file.left() - 13.0 - 82.0, 2);
@@ -981,7 +1097,7 @@ impl State {
         // what is left is saved as a new recording; there is nothing to save while nothing
         // is cut out and nothing is drawn
         let changed = sh.changed();
-        let pill = Rect::from_min_max(pos2((history.left() - 13.0 - 110.0).max(tools.right() + 8.0), row_y - 17.0), pos2(history.left() - 13.0, row_y + 17.0));
+        let pill = Rect::from_min_max(pos2((history.left() - 13.0 - 110.0).max(tools_right + 8.0), row_y - 17.0), pos2(history.left() - 13.0, row_y + 17.0));
         if pill.width() > 60.0 {
             if saving {
                 if pill_button(ui, pill, Id::new("video-save-stop"), tr("Cancel"), None, BTN, BTN_HOVER, 17.0).clicked() {
@@ -1041,7 +1157,7 @@ impl State {
                 sh.step(redo);
             }
             if save && changed && sh.saving.is_none() {
-                event = Self::save(sh, &ctx).or(event);
+                event = Self::save(sh, &ctx, None).or(event);
             }
         }
         if let Some(player) = &sh.player {
@@ -1414,5 +1530,38 @@ mod tests {
         assert_eq!(step_for(560.0 / 3600.0), 600.0);
         assert_eq!(step_for(2000.0), 0.1);
         assert_eq!(step_for(0.001), 3600.0);
+    }
+
+    #[test]
+    fn a_gif_or_a_copy_is_offered_in_the_size_of_the_recording_and_smaller() {
+        let (mut state, _) = window(5);
+        let size = state.showing.as_ref().unwrap().size;
+        let sizes = state.export_sizes();
+        assert_eq!(sizes.len(), 4);
+        assert_eq!(sizes[0], [size[0] as usize & !1, size[1] as usize & !1]);
+        assert!(sizes.windows(2).all(|pair| pair[1][0] < pair[0][0] && pair[1][1] < pair[0][1]));
+        assert!(sizes.iter().all(|s| s[0] % 2 == 0 && s[1] % 2 == 0));
+        // a recording too small to be made smaller is offered once
+        state.showing.as_mut().unwrap().size = [2, 2];
+        assert_eq!(state.export_sizes(), [[2, 2]]);
+        // a window that only shows what it looks like makes nothing, and none makes nothing
+        let ctx = egui::Context::default();
+        assert!(state.export(&ctx, Export::Gif([2, 2])).is_none() && state.export(&ctx, Export::Frame).is_none());
+        assert!(state.showing.as_ref().unwrap().saving.is_none());
+        state.close();
+        assert!(state.export_sizes().is_empty() && state.export(&ctx, Export::Copy([2, 2])).is_none());
+    }
+
+    #[test]
+    fn what_is_made_of_a_recording_gets_a_name_that_is_free() {
+        let dir = std::env::temp_dir().join(format!("skrinchik-export-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(free_file(&dir, "Recording 14-05-09", "gif"), dir.join("Recording 14-05-09.gif"));
+        std::fs::write(dir.join("Recording 14-05-09.gif"), b"").unwrap();
+        assert_eq!(free_file(&dir, "Recording 14-05-09", "gif"), dir.join("Recording 14-05-09 (2).gif"));
+        std::fs::write(dir.join("Recording 14-05-09 (2).gif"), b"").unwrap();
+        assert_eq!(free_file(&dir, "Recording 14-05-09", "gif"), dir.join("Recording 14-05-09 (3).gif"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
