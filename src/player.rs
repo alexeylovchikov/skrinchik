@@ -48,8 +48,6 @@ struct State {
     seek: Option<u64>,
     /// How many pixels wide and high the place is that the picture is shown in.
     view: (usize, usize),
-    /// The place has changed so much that the picture shown must be painted again.
-    repaint: bool,
     /// The newest picture, until the window takes it.
     frame: Option<Frame>,
     /// What the clock goes by while playing: at that moment the recording stood at that time.
@@ -59,6 +57,8 @@ struct State {
     /// Playing came to the end of the recording.
     ended: bool,
     failed: Option<String>,
+    /// The part of the recording that playing keeps to, from and to, in units of the track.
+    part: Option<(u64, u64)>,
 }
 
 struct Shared {
@@ -115,27 +115,74 @@ impl Player {
     }
 
     /// The length of the recording in thousandths of a second.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn length(&self) -> u64 {
         self.movie.millis(self.movie.length())
     }
 
     /// Where the recording stands, in thousandths of a second.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn position(&self) -> u64 {
         self.movie.millis(self.units(&self.shared.lock()))
     }
 
     fn units(&self, s: &State) -> u64 {
         match s.clock {
-            Some((since, from)) => (from + (since.elapsed().as_secs_f64() * self.movie.track.timescale as f64) as u64).min(self.movie.length()),
+            Some((since, from)) => (from + (since.elapsed().as_secs_f64() * self.movie.track.timescale as f64) as u64).min(self.stop(s)),
             None => s.at,
         }
+    }
+
+    /// Where playing stops: at the end of the part it keeps to, or of the recording.
+    fn stop(&self, s: &State) -> u64 {
+        s.part.map_or(self.movie.length(), |p| p.1.min(self.movie.length()))
+    }
+
+    /// Keeps playing to a part of the recording, given in units of the track: it starts at
+    /// the beginning of the part whenever it stands outside it and stops at its end. The
+    /// pictures outside the part can still be gone to. `None` plays the whole recording again.
+    pub fn play_only(&self, part: Option<(u64, u64)>) {
+        let mut s = self.shared.lock();
+        if s.part != part {
+            s.part = part;
+            self.shared.changed.notify_all();
+        }
+    }
+
+    /// How many units of the track make a second. Thousandths of a second are too coarse to
+    /// say where one picture ends and the next begins; the units are what the file counts in.
+    pub fn scale(&self) -> u64 {
+        self.movie.track.timescale.max(1) as u64
+    }
+
+    /// The length of the recording, in units of the track.
+    pub fn whole(&self) -> u64 {
+        self.movie.length()
+    }
+
+    /// Where the recording stands, in units of the track.
+    pub fn place(&self) -> u64 {
+        self.units(&self.shared.lock())
+    }
+
+    /// When the picture that is shown at a time came, and when the next one takes its place.
+    pub fn picture(&self, units: u64) -> (u64, u64) {
+        let i = self.movie.at_time(units.min(self.movie.length()));
+        (self.movie.pictures[i].time, self.movie.pictures.get(i + 1).map_or(self.movie.length(), |p| p.time))
+    }
+
+    /// Goes to a time in units of the track; playing goes on from there if it was on.
+    pub fn go_to(&self, units: u64) {
+        let mut s = self.shared.lock();
+        self.go(&mut s, units);
+        self.shared.changed.notify_all();
     }
 
     pub fn playing(&self) -> bool {
         self.shared.lock().playing
     }
 
-    /// Playing came to the end of the recording and stopped there.
+    /// Playing came to the end of the recording, or of the part it keeps to, and stopped there.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn ended(&self) -> bool {
         self.shared.lock().ended
@@ -146,11 +193,13 @@ impl Player {
         self.shared.lock().failed.take()
     }
 
-    /// Plays on from where the recording stands, or from the start if it stands at its end.
+    /// Plays on from where the recording stands, or from the start if it stands at its end
+    /// (the start and the end of the part playing keeps to, if there is one).
     pub fn play(&self) {
         let mut s = self.shared.lock();
-        if s.ended || s.at >= self.movie.length() {
-            self.go(&mut s, 0);
+        let from = s.part.map_or(0, |p| p.0);
+        if s.ended || s.at >= self.stop(&s) || s.at < from {
+            self.go(&mut s, from);
         }
         s.playing = true;
         self.shared.changed.notify_all();
@@ -164,6 +213,7 @@ impl Player {
     }
 
     /// Goes to a time in thousandths of a second; playing goes on from there if it was on.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn seek(&self, millis: u64) {
         let mut s = self.shared.lock();
         self.go(&mut s, self.movie.units(millis));
@@ -192,10 +242,11 @@ impl Player {
             return;
         }
         let (w, h) = (self.movie.track.width as usize, self.movie.track.height as usize);
-        let changes = s.view.0 != usize::MAX && Planes::scale_for(w, h, wide, high) != Planes::scale_for(w, h, s.view.0, s.view.1);
+        // the thread sees for itself whether the picture on the screen must be painted
+        // again: it only has to be woken when that may be so
+        let changes = Planes::scale_for(w, h, wide, high) != Planes::scale_for(w, h, s.view.0, s.view.1);
         s.view = (wide, high);
         if changes {
-            s.repaint = true;
             self.shared.changed.notify_all();
         }
     }
@@ -223,6 +274,10 @@ fn run(movie: &Movie, mut file: File, mut decoder: Decoder, shared: &Shared, wak
     // the picture the decoder decoded last, the one painted last, the one a wish asks for
     let (mut have, mut shown, mut want): (Option<usize>, Option<usize>, Option<usize>) = (None, None, None);
     let (mut data, mut painted) = (Vec::new(), Instant::now());
+    // how many times smaller than it is the picture on the screen was painted, or was last
+    // tried to be: the place it is shown in may change while it is on its way there
+    let by_for = |view: (usize, usize)| Planes::scale_for(movie.track.width as usize, movie.track.height as usize, view.0, view.1);
+    let mut sized = 1;
     // when the way to the wanted picture began, and whether pictures may be shown on the way
     let (mut began, mut on_the_way) = (Instant::now(), true);
     loop {
@@ -240,9 +295,9 @@ fn run(movie: &Movie, mut file: File, mut decoder: Decoder, shared: &Shared, wak
                     }
                     (want, on_the_way) = (Some(movie.at_time(to)), true);
                 }
-                if std::mem::take(&mut s.repaint) && !s.playing && want.is_none() {
+                if !s.playing && want.is_none() && shown.is_some() && by_for(s.view) != sized {
                     // the picture on the screen once more, in its new size, and no other
-                    (want, have, on_the_way) = (shown, None, false);
+                    (want, have, on_the_way, sized) = (shown, None, false, by_for(s.view));
                 }
                 if let Some(w) = want {
                     match toward(movie, have, w) {
@@ -262,11 +317,12 @@ fn run(movie: &Movie, mut file: File, mut decoder: Decoder, shared: &Shared, wak
                 let (since, from) = *s.clock.get_or_insert((now, at));
                 let next = have.map_or(0, |h| h + 1);
                 let due = |units: u64| since + span(units.saturating_sub(from));
-                let Some(p) = pictures.get(next) else {
+                let stop = s.part.map_or(movie.length(), |p| p.1.min(movie.length()));
+                let Some(p) = pictures.get(next).filter(|p| p.time < stop) else {
                     // the last picture stays for its time, then playing is over
-                    let end = due(movie.length());
+                    let end = due(stop);
                     if now >= end {
-                        (s.playing, s.clock, s.at, s.ended) = (false, None, movie.length(), true);
+                        (s.playing, s.clock, s.at, s.ended) = (false, None, stop, true);
                         drop(s);
                         wake();
                         s = shared.lock();
@@ -307,7 +363,7 @@ fn run(movie: &Movie, mut file: File, mut decoder: Decoder, shared: &Shared, wak
             Ok(frame) => {
                 have = Some(i);
                 if let Some(frame) = frame {
-                    (shown, painted) = (Some(i), Instant::now());
+                    (shown, painted, sized) = (Some(i), Instant::now(), by_for(view));
                     shared.lock().frame = Some(frame);
                     wake();
                 }
@@ -326,7 +382,7 @@ fn run(movie: &Movie, mut file: File, mut decoder: Decoder, shared: &Shared, wak
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::codec::{Encoder, Yuv, convert};
     use crate::mp4::{Track, Writer};
@@ -335,12 +391,12 @@ mod tests {
 
     /// When each picture of the test recording is shown, in thirtieths of a second: the
     /// fourth and the ninth stay for a second, as on a screen that stands still.
-    const TICKS: [u64; 14] = [0, 1, 2, 3, 33, 34, 35, 36, 37, 67, 68, 69, 70, 71];
-    const END: u64 = 75;
-    const KEY_EVERY: usize = 5;
+    pub(crate) const TICKS: [u64; 14] = [0, 1, 2, 3, 33, 34, 35, 36, 37, 67, 68, 69, 70, 71];
+    pub(crate) const END: u64 = 75;
+    pub(crate) const KEY_EVERY: usize = 5;
 
     /// The grey that picture `i` is filled with.
-    fn grey(i: usize) -> u8 {
+    pub(crate) fn grey(i: usize) -> u8 {
         30 + i as u8 * 15
     }
 
@@ -367,7 +423,7 @@ mod tests {
         assert_eq!(toward(&m, Some(0), 0), None);
     }
 
-    fn temp(name: &str) -> PathBuf {
+    pub(crate) fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("skrinchik-player-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -376,7 +432,7 @@ mod tests {
 
     /// Records the test recording: `w` by `h`, each picture with a square of its own grey in
     /// the middle of the same stripes.
-    fn record(path: &Path, w: usize, h: usize) {
+    pub(crate) fn record(path: &Path, w: usize, h: usize) {
         let mut enc = Encoder::new(w, h, 30.0).unwrap();
         let (mut yuv, mut writer) = (Yuv::default(), None);
         for (i, tick) in TICKS.into_iter().enumerate() {
@@ -528,6 +584,56 @@ mod tests {
         let closing = Instant::now();
         drop(w);
         assert!(closing.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    #[ignore]
+    fn playing_keeps_to_a_part_of_the_recording() {
+        let w = open("part", 320, 240);
+        w.settles_on(0);
+        // from inside the second for which the fourth picture stays to the middle of the
+        // time of the eleventh: the pictures before and after are not played
+        w.player.play_only(Some((18_000, 68_400)));
+        assert_eq!((w.player.scale(), w.player.whole(), w.player.picture(18_000), w.player.picture(75_000)), (30_000, 75_000, (3000, 33_000), (71_000, 75_000)));
+        let played = |from_start: bool| {
+            let started = Instant::now();
+            w.player.play();
+            let mut seen = Vec::new();
+            while !w.player.ended() {
+                match w.player.take_frame() {
+                    Some(f) => seen.push(f.index),
+                    None => w.woken.recv_timeout(Duration::from_secs(3)).expect("playing goes on"),
+                }
+            }
+            seen.extend(w.player.take_frame().map(|f| f.index));
+            let took = started.elapsed().as_secs_f64();
+            assert!(!w.player.playing());
+            assert_eq!(w.player.position(), 2280);
+            if from_start {
+                assert_eq!((seen.first(), seen.last()), (Some(&3), Some(&10)), "{seen:?}");
+                assert!((1.63..1.95).contains(&took), "1.68 seconds took {took:.2}");
+            }
+            assert!(seen.windows(2).all(|p| p[0] < p[1]) && seen.iter().all(|i| (3..=10).contains(i)), "{seen:?}");
+        };
+        // from the start of the part when the recording stands before it, at its end, and
+        // after it
+        played(true);
+        played(true);
+        w.player.seek(2400);
+        w.settles_on(13);
+        played(true);
+        // and on from where it stands inside the part
+        w.player.seek(2200);
+        w.settles_on(8);
+        played(false);
+        // the pictures outside the part can be gone to, and the whole is played again
+        w.player.seek(100);
+        w.settles_on(3);
+        w.player.play_only(None);
+        w.player.seek(2300);
+        w.settles_on(11);
+        w.player.play();
+        assert_eq!(w.next(3.0).map(|f| f.index), Some(12));
     }
 
     #[test]

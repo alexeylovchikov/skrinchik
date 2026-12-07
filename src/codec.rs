@@ -381,6 +381,22 @@ impl<'a> Planes<'a> {
         (holds(y, stride, width, height) && holds(u, stride_c, cw, ch) && holds(v, stride_c, cw, ch)).then_some(Planes { width, height, y, u, v, stride, stride_c })
     }
 
+    /// Copies the picture into `out` as the encoder takes it, rows no longer than the picture.
+    pub fn copy_to(&self, out: &mut Yuv) {
+        let (w, h) = (self.width & !1, self.height & !1);
+        (out.width, out.height) = (w, h);
+        out.data.clear();
+        out.data.reserve(w * h * 3 / 2);
+        for row in 0..h {
+            out.data.extend_from_slice(&self.y[row * self.stride..][..w]);
+        }
+        for plane in [self.u, self.v] {
+            for row in 0..h / 2 {
+                out.data.extend_from_slice(&plane[row * self.stride_c..][..w / 2]);
+            }
+        }
+    }
+
     /// By how much the picture is made smaller (1, 2 or 4 times each way) to be shown in a
     /// place `wide` by `high` pixels without losing anything that could be seen there.
     pub fn scale_for(width: usize, height: usize, wide: usize, high: usize) -> usize {
@@ -655,6 +671,18 @@ mod tests {
         let p = Planes::new(63, 47, (&wide, 80), (&c, &c, 32)).unwrap();
         let mut out = Vec::new();
         assert_eq!((p.paint(1, &mut out), p.paint(2, &mut out), p.paint(4, &mut out)), ((63, 47), (31, 23), (15, 11)));
+    }
+
+    #[test]
+    fn a_decoded_picture_is_handed_to_the_encoder_without_its_spare_bytes() {
+        // rows of 12 bytes for a picture 8 wide, each plane filled with its own number
+        let (y, u, v) = (vec![1u8; 12 * 6], vec![2u8; 6 * 3], vec![3u8; 6 * 3]);
+        let mut out = Yuv::default();
+        Planes::new(8, 6, (&y, 12), (&u, &v, 6)).unwrap().copy_to(&mut out);
+        assert_eq!((out.width, out.height, out.data.len()), (8, 6, 48 + 12 + 12));
+        assert!(out.data[..48].iter().all(|b| *b == 1) && out.data[48..60].iter().all(|b| *b == 2) && out.data[60..].iter().all(|b| *b == 3));
+        let back = out.as_planes().unwrap();
+        assert_eq!((back.width, back.height), (8, 6));
     }
 
     #[test]

@@ -45,8 +45,10 @@ The name is the Russian diminutive of "screenshot".
   panel ends the recording too. A recording cut short by a crash still plays up to its last
   two seconds. **Play** opens the recording in the program itself, and so does opening or
   dropping its file: play and stop with Space, go along the time line with the mouse, a
-  picture at a time with ← and →, five seconds with Shift. See
-  [Screen recording](#screen-recording).
+  picture at a time with ← and →, five seconds with Shift. The scissors cut the start and
+  the end off: drag the two ends of the frame on the time line (or press I and O at the
+  picture to start and to end with), and **Save** writes what is kept to a new file beside
+  the recording, which itself stays as it is. See [Screen recording](#screen-recording).
 - **Backgrounds** — none, a solid colour, a gradient (linear, radial or conic) or an image,
   with presets for gradients and images.
 - **Framing** — padding, corner radius, shadow, rotation, auto balance and fixed aspect
@@ -327,6 +329,13 @@ video: a file is opened only if it is laid out as the recordings are, with one H
 track, no sound and the pictures stored in the order they are shown. A recording is shown
 no larger than it was recorded, and a large one no larger than the window has room for; on
 a computer too slow for it, it plays slower rather than in jumps.
+
+Cutting the ends off a recording copies the pictures that are kept as they are, so nothing
+is lost and it takes a moment. A picture can only be shown with the ones before it, back to
+the last picture that is whole in itself (there is one about every two seconds), so a recording
+that is to start between two of those has its first pictures, up to the next whole one,
+encoded anew — about two seconds of it at most; the rest is still a copy. The new recording starts
+and ends at the very pictures that were chosen.
 
 ## Keyboard shortcuts
 

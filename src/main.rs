@@ -36,6 +36,8 @@ mod record_view;
 mod render;
 mod sample;
 mod snippet;
+#[cfg(target_os = "linux")]
+mod trim;
 mod update;
 mod update_view;
 // the window a recording is watched in; where recordings cannot be played yet, its stand-in
