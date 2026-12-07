@@ -405,6 +405,9 @@ pub struct App {
     countdown: Option<Countdown>,
     /// Recording the screen: its windows and the recording that is going on.
     rec: crate::record_view::State,
+    /// The window a recording is watched in, and a recording that is to be opened in it.
+    video: crate::video_view::State,
+    to_watch: Option<PathBuf>,
     /// Running in the background, as last read or set; `None` where it is not supported.
     bg_prefs: Option<background::Prefs>,
     prefs: preferences::Preferences,
@@ -547,6 +550,8 @@ impl App {
             capture_only,
             countdown: None,
             rec: Default::default(),
+            video: Default::default(),
+            to_watch: None,
             bg_prefs: background::supported().then(background::Prefs::load),
             prefs: preferences::Preferences::load(),
             prefs_win: preferences::Window::default(),
@@ -727,6 +732,8 @@ impl App {
                 // recording the screen: the question about the codec, a recording going on
                 // and what became of it ("record-ask", "record-going", "record-saved"...)
                 s if s.starts_with("record-") => self.rec.show_as(&s["record-".len()..]),
+                // a recording being watched ("video"), and being played ("video-playing")
+                s if s.starts_with("video") => self.video.show_as(s.strip_prefix("video-").unwrap_or("")),
                 "menu" => {
                     self.pop = Some((Pop::Menu, pos2(126.0, 46.0)));
                 }
@@ -839,6 +846,12 @@ impl App {
     }
 
     fn open_path(&mut self, p: &std::path::Path) {
+        // a recording is watched, not edited; it is opened when the window is next drawn
+        if crate::video_view::AVAILABLE && is_recording(p) {
+            self.to_watch = Some(p.to_path_buf());
+            return;
+        }
+        self.video.close();
         match image::open(p) {
             Ok(img) => {
                 let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| tr("Image").into());
@@ -1584,7 +1597,7 @@ impl App {
     /// Whether a download or a recognition is running.
     fn busy(&self) -> bool {
         // a countdown is waited for to its end, but not the long one that only shows itself
-        self.countdown.as_ref().is_some_and(|c| c.at.saturating_duration_since(std::time::Instant::now()).as_secs() < 60) || self.rec.busy() || !self.downloads.is_empty() || self.ocr_rx.is_some() || self.demo_ocr.as_ref().is_some_and(|d| !d.started)
+        self.countdown.as_ref().is_some_and(|c| c.at.saturating_duration_since(std::time::Instant::now()).as_secs() < 60) || self.rec.busy() || self.video.busy() || self.to_watch.is_some() || !self.downloads.is_empty() || self.ocr_rx.is_some() || self.demo_ocr.as_ref().is_some_and(|d| !d.started)
     }
 
     fn demo_ocr_step(&mut self, ctx: &egui::Context) {
@@ -1670,7 +1683,7 @@ impl App {
 
     /// Records the screen into a video file, named by the time it was started at.
     fn start_recording(&mut self, ctx: &egui::Context) {
-        if self.countdown.is_some() || self.capture_rx.is_some() || self.picker.is_some() {
+        if self.countdown.is_some() || self.capture_rx.is_some() || self.picker.is_some() || self.video.open() {
             return;
         }
         self.pop = None;
@@ -1684,6 +1697,7 @@ impl App {
         use crate::record_view::Event;
         match event {
             Event::Toast(t) => self.show_toast(t),
+            Event::Play(path) => self.to_watch = Some(path),
             // a run that takes a picture of the window keeps it where it is, unless it is
             // told to check just this (`SKRINCHIK_STEP_ASIDE`)
             Event::StepAside if self.shot.is_none() || std::env::var_os("SKRINCHIK_STEP_ASIDE").is_some() => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
@@ -1696,8 +1710,19 @@ impl App {
         }
     }
 
+    /// What the window of a recording being watched asks for.
+    fn video_event(&mut self, event: Option<crate::video_view::Event>) {
+        use crate::video_view::Event;
+        match event {
+            Some(Event::Toast(t)) => self.show_toast(t),
+            // the question about the codec; the recording is opened when it is answered
+            Some(Event::NeedsCodec) => self.rec.ask_for_codec(),
+            None => {}
+        }
+    }
+
     fn start_capture(&mut self, ctx: &egui::Context) {
-        if self.countdown.is_some() || self.rec.open() {
+        if self.countdown.is_some() || self.rec.open() || self.video.open() {
             return;
         }
         let near = self.window_middle(ctx);
@@ -1709,7 +1734,7 @@ impl App {
     /// left: it goes out of the picture only when the time has come, as for a screenshot
     /// taken at once.
     fn start_countdown(&mut self, ctx: &egui::Context, secs: u64) {
-        if self.capture_rx.is_some() || self.picker.is_some() || self.countdown.is_some() || self.rec.open() {
+        if self.capture_rx.is_some() || self.picker.is_some() || self.countdown.is_some() || self.rec.open() || self.video.open() {
             return;
         }
         self.pop = None;
@@ -1949,7 +1974,12 @@ impl App {
     }
 
     fn open_dialog(&mut self) {
-        let mut dlg = rfd::FileDialog::new().add_filter(tr("Images"), &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "ico", "avif"]);
+        let images = ["png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "ico", "avif"];
+        let mut dlg = if crate::video_view::AVAILABLE {
+            rfd::FileDialog::new().add_filter(tr("Images and Recordings"), &[&images[..], &["mp4"]].concat())
+        } else {
+            rfd::FileDialog::new().add_filter(tr("Images"), &images)
+        };
         if let Some(d) = &self.file_dir {
             dlg = dlg.set_directory(d);
         }
@@ -2078,7 +2108,7 @@ impl App {
             return;
         }
         // the windows of a recording take the keys they need themselves
-        if self.rec.open() {
+        if self.rec.open() || self.video.open() {
             return;
         }
         let typing = ctx.text_edit_focused();
@@ -2335,6 +2365,11 @@ impl App {
     }
 }
 
+/// Whether a file is a recording of the screen, by its name.
+fn is_recording(p: &std::path::Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+}
+
 /// Whether the window runs under Wayland (where it can only be minimised, not hidden).
 pub fn is_wayland() -> bool {
     cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
@@ -2370,6 +2405,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // a recording that is going on is ended and its file put in order
         self.rec.finish_now();
+        self.video.close();
         self.finish_text();
         self.save_project();
         if let Some(s) = &self.saver {
@@ -2449,6 +2485,12 @@ impl eframe::App for App {
         for event in self.rec.poll(ctx) {
             self.record_event(ctx, event);
         }
+        if let Some(path) = self.to_watch.take() {
+            let event = self.video.show(ctx, &path);
+            self.video_event(event);
+        }
+        let event = self.video.poll(ctx, self.rec.open());
+        self.video_event(event);
         if self.countdown.as_ref().is_some_and(|c| std::time::Instant::now() >= c.at) {
             let near = self.countdown.as_ref().and_then(|c| c.near);
             self.cancel_countdown();
@@ -2610,6 +2652,8 @@ impl eframe::App for App {
         self.models_ui(ui, full);
         self.history_ui(ui, full);
         self.dialogs(ui, full);
+        let event = self.video.ui(ui, full);
+        self.video_event(event);
         self.countdown_ui(ui, full);
         if let Some(event) = self.rec.ui(ui, full) {
             self.record_event(ui.ctx(), event);

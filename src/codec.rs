@@ -285,6 +285,188 @@ fn strip_start_code(nal: &[u8]) -> &[u8] {
     }
 }
 
+// ------------------------------------------------------------ decoding
+
+/// What marks the start of a NAL unit in a stream.
+const START: [u8; 4] = [0, 0, 0, 1];
+
+/// Adds NAL units that come with their lengths in four bytes to `out` as a stream; false if
+/// the lengths do not add up to the bytes there are.
+fn to_stream(mut data: &[u8], out: &mut Vec<u8>) -> bool {
+    while !data.is_empty() {
+        let Some((len, rest)) = data.split_first_chunk::<4>() else { return false };
+        let Some((nal, rest)) = rest.split_at_checked(u32::from_be_bytes(*len) as usize) else { return false };
+        out.extend_from_slice(&START);
+        out.extend_from_slice(nal);
+        data = rest;
+    }
+    true
+}
+
+/// Decodes the pictures of a recording, one after another.
+pub struct Decoder {
+    inner: openh264::decoder::Decoder,
+    /// The two parameter sets as a stream: they go in front of every key picture.
+    sets: Vec<u8>,
+    stream: Vec<u8>,
+}
+
+impl Decoder {
+    /// A decoder for a stream with these parameter sets. Fails if the library is not
+    /// installed, or is not the one that was downloaded.
+    pub fn new(sps: &[u8], pps: &[u8]) -> Result<Decoder, String> {
+        let path = path().filter(|p| p.is_file()).ok_or_else(|| crate::i18n::tr("The H.264 codec is not installed").to_string())?;
+        let api = openh264::OpenH264API::from_blob_path(&path).map_err(|e| e.to_string())?;
+        let inner = openh264::decoder::Decoder::with_api_config(api, openh264::decoder::DecoderConfig::new()).map_err(|e| e.to_string())?;
+        let sets = [&START[..], sps, &START[..], pps].concat();
+        Ok(Decoder { inner, sets, stream: Vec::new() })
+    }
+
+    /// Decodes the next picture: its NAL units, each with its length in four bytes. Decoding
+    /// may start, or start again somewhere else, at any picture that is a `key` one. `None`
+    /// if the library gave no picture for these bytes.
+    pub fn decode(&mut self, data: &[u8], key: bool) -> Result<Option<Decoded<'_>>, String> {
+        self.stream.clear();
+        if key {
+            self.stream.extend_from_slice(&self.sets);
+        }
+        if !to_stream(data, &mut self.stream) {
+            return Err("a picture with wrong lengths".into());
+        }
+        Ok(self.inner.decode(&self.stream).map_err(|e| e.to_string())?.map(Decoded))
+    }
+}
+
+/// A decoded picture, there until the next one is decoded.
+pub struct Decoded<'a>(openh264::decoder::DecodedYUV<'a>);
+
+impl Decoded<'_> {
+    /// Its three planes, if the library described them rightly.
+    pub fn planes(&self) -> Option<Planes<'_>> {
+        use openh264::formats::YUVSource;
+        let ((width, height), (stride, stride_c, _)) = (self.0.dimensions(), self.0.strides());
+        Planes::new(width, height, (self.0.y(), stride), (self.0.u(), self.0.v(), stride_c))
+    }
+}
+
+/// A picture as the decoder gives it: brightness for every pixel and two colour planes at
+/// half the size each way, in rows that may be longer than the picture.
+#[derive(Clone, Copy)]
+pub struct Planes<'a> {
+    pub width: usize,
+    pub height: usize,
+    y: &'a [u8],
+    u: &'a [u8],
+    v: &'a [u8],
+    stride: usize,
+    stride_c: usize,
+}
+
+/// One pixel from the narrow range of HD video (BT.709) to the colours of the screen.
+#[inline(always)]
+fn rgb(y: i32, u: i32, v: i32) -> egui::Color32 {
+    let c = (y - 16) * 76309 + 32768;
+    let (d, e) = (u - 128, v - 128);
+    let r = (c + 117489 * e) >> 16;
+    let g = (c - 13975 * d - 34925 * e) >> 16;
+    let b = (c + 138438 * d) >> 16;
+    egui::Color32::from_rgb(r.clamp(0, 255) as u8, g.clamp(0, 255) as u8, b.clamp(0, 255) as u8)
+}
+
+impl<'a> Planes<'a> {
+    /// `None` unless every plane holds all the rows it is said to hold.
+    pub fn new(width: usize, height: usize, (y, stride): (&'a [u8], usize), (u, v, stride_c): (&'a [u8], &'a [u8], usize)) -> Option<Planes<'a>> {
+        let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+        let holds = |plane: &[u8], stride: usize, w: usize, h: usize| stride >= w && h > 0 && w > 0 && plane.len() >= stride * (h - 1) + w;
+        (holds(y, stride, width, height) && holds(u, stride_c, cw, ch) && holds(v, stride_c, cw, ch)).then_some(Planes { width, height, y, u, v, stride, stride_c })
+    }
+
+    /// By how much the picture is made smaller (1, 2 or 4 times each way) to be shown in a
+    /// place `wide` by `high` pixels without losing anything that could be seen there.
+    pub fn scale_for(width: usize, height: usize, wide: usize, high: usize) -> usize {
+        [4, 2].into_iter().find(|by| width / by >= wide && height / by >= high).unwrap_or(1)
+    }
+
+    /// Paints the picture, made `by` times smaller each way (1, 2 or 4), into `out` in the
+    /// colours of the screen; the size of what is painted.
+    pub fn paint(&self, by: usize, out: &mut Vec<egui::Color32>) -> (usize, usize) {
+        let by = if matches!(by, 2 | 4) { by } else { 1 };
+        let (w, h) = (self.width / by, self.height / by);
+        out.clear();
+        out.resize(w * h, egui::Color32::BLACK);
+        if w == 0 || h == 0 {
+            return (w, h);
+        }
+        // a large picture is painted by a few threads, each its own band of rows
+        let threads = (w * h / 500_000).clamp(1, 4).min(std::thread::available_parallelism().map_or(1, |n| n.get()));
+        let band = h.div_ceil(threads);
+        std::thread::scope(|scope| {
+            let mut bands = out.chunks_mut(band * w).enumerate();
+            let first = bands.next();
+            for (i, rows) in bands {
+                scope.spawn(move || self.paint_rows(by, i * band, w, rows));
+            }
+            if let Some((_, rows)) = first {
+                self.paint_rows(by, 0, w, rows);
+            }
+        });
+        (w, h)
+    }
+
+    /// Paints the rows of the smaller picture from `first` on that `out` has room for.
+    fn paint_rows(&self, by: usize, first: usize, w: usize, out: &mut [egui::Color32]) {
+        for (row, line) in out.chunks_exact_mut(w).enumerate() {
+            let row = first + row;
+            match by {
+                1 => {
+                    let y = &self.y[row * self.stride..][..w];
+                    let u = &self.u[row / 2 * self.stride_c..][..w.div_ceil(2)];
+                    let v = &self.v[row / 2 * self.stride_c..][..w.div_ceil(2)];
+                    for (x, px) in line.iter_mut().enumerate() {
+                        *px = rgb(y[x] as i32, u[x / 2] as i32, v[x / 2] as i32);
+                    }
+                }
+                2 => {
+                    // four pixels of brightness share one of colour: their mean and that one
+                    let a = &self.y[row * 2 * self.stride..][..w * 2];
+                    let b = &self.y[(row * 2 + 1) * self.stride..][..w * 2];
+                    let u = &self.u[row * self.stride_c..][..w];
+                    let v = &self.v[row * self.stride_c..][..w];
+                    for (x, px) in line.iter_mut().enumerate() {
+                        let y = (a[x * 2] as i32 + a[x * 2 + 1] as i32 + b[x * 2] as i32 + b[x * 2 + 1] as i32 + 2) >> 2;
+                        *px = rgb(y, u[x] as i32, v[x] as i32);
+                    }
+                }
+                _ => {
+                    for (x, px) in line.iter_mut().enumerate() {
+                        let mut y = 8;
+                        for r in 0..4 {
+                            let l = &self.y[(row * 4 + r) * self.stride + x * 4..][..4];
+                            y += l[0] as i32 + l[1] as i32 + l[2] as i32 + l[3] as i32;
+                        }
+                        let (mut u, mut v) = (2, 2);
+                        for r in 0..2 {
+                            let at = (row * 2 + r) * self.stride_c + x * 2;
+                            u += self.u[at] as i32 + self.u[at + 1] as i32;
+                            v += self.v[at] as i32 + self.v[at + 1] as i32;
+                        }
+                        *px = rgb(y >> 4, u >> 2, v >> 2);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl Yuv {
+    /// The picture as the decoder would give it.
+    pub fn as_planes(&self) -> Option<Planes<'_>> {
+        let (y, u, v) = self.planes();
+        Planes::new(self.width, self.height, (y, self.width), (u, v, self.width / 2))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,5 +593,141 @@ mod tests {
         assert_eq!(keys, 2);
         let (sps, pps) = enc.parameter_sets().unwrap();
         assert_eq!((sps[0] & 0x1f, pps[0] & 0x1f), (7, 8));
+    }
+
+    #[test]
+    fn lengths_in_front_of_nal_units_become_start_codes() {
+        let mut out = vec![9];
+        assert!(to_stream(&[0, 0, 0, 2, 0x65, 1, 0, 0, 0, 1, 0x41], &mut out));
+        assert_eq!(out, [9, 0, 0, 0, 1, 0x65, 1, 0, 0, 0, 1, 0x41]);
+        // a length that runs past the end, and a length that is not whole
+        assert!(!to_stream(&[0, 0, 0, 3, 0x65, 1], &mut Vec::new()));
+        assert!(!to_stream(&[0, 0, 0, 1, 0x65, 0, 0], &mut Vec::new()));
+        assert!(to_stream(&[], &mut Vec::new()));
+    }
+
+    #[test]
+    fn a_picture_comes_back_in_the_colours_it_was_recorded_in() {
+        let near = |a: egui::Color32, b: [u8; 3]| a.to_array()[..3].iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 2);
+        for bgr in [[0u8, 0, 0], [255, 255, 255], [0x2b, 0x6f, 0xd6], [0xf6, 0xd3, 0x40], [30, 200, 90], [128, 128, 128]] {
+            let mut yuv = Yuv::default();
+            convert(&solid(64, 48, [bgr[0], bgr[1], bgr[2], 255]), 64, 48, 256, true, (64, 48, 1), &mut yuv);
+            let planes = yuv.as_planes().unwrap();
+            let mut out = Vec::new();
+            for (by, size) in [(1, (64, 48)), (2, (32, 24)), (4, (16, 12))] {
+                assert_eq!(planes.paint(by, &mut out), size);
+                assert_eq!(out.len(), size.0 * size.1);
+                assert!(out.iter().all(|c| near(*c, [bgr[2], bgr[1], bgr[0]]) && c.a() == 255), "{bgr:?} by {by}: {:?}", out[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_smaller_picture_is_the_mean_of_the_pixels_it_stands_for() {
+        // black and white columns one pixel wide: grey when halved
+        let mut data = solid(64, 48, [0, 0, 0, 255]);
+        for px in data.chunks_exact_mut(4).step_by(2) {
+            px.copy_from_slice(&[255, 255, 255, 255]);
+        }
+        let mut yuv = Yuv::default();
+        convert(&data, 64, 48, 256, true, (64, 48, 1), &mut yuv);
+        let mut out = Vec::new();
+        let planes = yuv.as_planes().unwrap();
+        planes.paint(1, &mut out);
+        assert!(out[0].r() > 250 && out[1].r() < 5);
+        for by in [2, 4] {
+            planes.paint(by, &mut out);
+            assert!(out.iter().all(|c| c.r().abs_diff(128) <= 3 && c.g().abs_diff(128) <= 3), "by {by}: {:?}", out[0]);
+        }
+    }
+
+    #[test]
+    fn planes_that_are_shorter_than_they_say_are_refused() {
+        let (y, c) = (vec![0u8; 64 * 48], vec![0u8; 32 * 24]);
+        assert!(Planes::new(64, 48, (&y, 64), (&c, &c, 32)).is_some());
+        assert!(Planes::new(64, 48, (&y[..64 * 48 - 1], 64), (&c, &c, 32)).is_none());
+        assert!(Planes::new(64, 50, (&y, 64), (&c, &c, 32)).is_none());
+        assert!(Planes::new(64, 48, (&y, 64), (&c[..32 * 23], &c, 32)).is_none());
+        assert!(Planes::new(64, 48, (&y, 60), (&c, &c, 32)).is_none());
+        assert!(Planes::new(0, 0, (&y, 64), (&c, &c, 32)).is_none());
+        // rows longer than the picture, and a picture with odd sides
+        let wide = vec![0u8; 80 * 48];
+        let p = Planes::new(63, 47, (&wide, 80), (&c, &c, 32)).unwrap();
+        let mut out = Vec::new();
+        assert_eq!((p.paint(1, &mut out), p.paint(2, &mut out), p.paint(4, &mut out)), ((63, 47), (31, 23), (15, 11)));
+    }
+
+    #[test]
+    fn a_picture_is_made_smaller_only_when_nothing_is_lost() {
+        assert_eq!(Planes::scale_for(3840, 2160, 1920, 1080), 2);
+        assert_eq!(Planes::scale_for(3840, 2160, 960, 540), 4);
+        assert_eq!(Planes::scale_for(3840, 2160, 1921, 1080), 1);
+        assert_eq!(Planes::scale_for(1280, 800, 1280, 800), 1);
+        assert_eq!(Planes::scale_for(640, 360, 0, 0), 4);
+    }
+
+    /// A picture of `w` by `h` with stripes that move with `n` and a block of noise.
+    fn moving(w: usize, h: usize, n: usize, noise: bool) -> Vec<u8> {
+        let mut data = vec![0u8; w * h * 4];
+        let mut seed = (n as u32).wrapping_mul(2654435761).wrapping_add(1);
+        for y in 0..h {
+            for x in 0..w {
+                let px = if noise && y < h / 2 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    [(seed >> 24) as u8, (seed >> 16) as u8, (seed >> 8) as u8, 255]
+                } else if (x + n * 8) / 64 % 2 == 0 {
+                    [0xd6, 0x6f, 0x2b, 255]
+                } else {
+                    [(y * 255 / h) as u8, 0xd3, 0xf6, 255]
+                };
+                data[(y * w + x) * 4..][..4].copy_from_slice(&px);
+            }
+        }
+        data
+    }
+
+    /// Decodes with the real library what it encoded, and says how long each step takes:
+    /// `SKRINCHIK_DATA_DIR=<folder with codecs/> cargo test codec -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn the_library_decodes_what_it_encoded() {
+        for (w, h, noise) in [(640, 360, false), (1920, 1080, false), (1920, 1080, true), (3840, 2160, false), (3840, 2160, true)] {
+            let mut enc = Encoder::new(w, h, 30.0).unwrap();
+            let (mut yuv, mut packets) = (Yuv::default(), Vec::new());
+            for n in 0..12 {
+                convert(&moving(w, h, n, noise), w, h, w * 4, true, (w, h, 1), &mut yuv);
+                packets.push(enc.encode(&yuv, n as u64 * 33, n == 6).unwrap().expect("a picture"));
+            }
+            let (sps, pps) = enc.parameter_sets().unwrap();
+            let mut dec = Decoder::new(sps, pps).unwrap();
+            let (mut out, mut decode, mut paint) = (Vec::new(), std::time::Duration::ZERO, [std::time::Duration::ZERO; 3]);
+            // every picture given comes out at once, and the first one of the second half too
+            // when decoding starts there
+            for (n, p) in packets.iter().enumerate().chain(packets.iter().enumerate().skip(6)) {
+                let t = std::time::Instant::now();
+                let picture = dec.decode(&p.data, p.key).unwrap().unwrap_or_else(|| panic!("no picture {n}"));
+                decode += t.elapsed();
+                let planes = picture.planes().unwrap();
+                assert_eq!((planes.width, planes.height), (w, h));
+                for (i, by) in [1, 2, 4].into_iter().enumerate() {
+                    let t = std::time::Instant::now();
+                    planes.paint(by, &mut out);
+                    paint[i] += t.elapsed();
+                }
+                // the stripes are where they were drawn: the picture is the one that was asked for
+                planes.paint(1, &mut out);
+                let source = moving(w, h, n, noise);
+                for x in [10, w / 3, w / 2 + 7, w - 20] {
+                    let (got, want) = (out[(h - 10) * w + x], &source[((h - 10) * w + x) * 4..][..3]);
+                    let near = |a: u8, b: u8| a.abs_diff(b) <= 24;
+                    // not at the edge of a stripe, where the encoder smears
+                    if (x + n * 8) % 64 >= 6 && (x + n * 8) % 64 < 58 {
+                        assert!(near(got.r(), want[2]) && near(got.g(), want[1]) && near(got.b(), want[0]), "{w}x{h} picture {n} at {x}: {got:?} for {want:?}");
+                    }
+                }
+            }
+            let per = |d: std::time::Duration| d.as_secs_f64() * 1000.0 / 18.0;
+            println!("{w}x{h}{}: decode {:.1} ms, paint {:.1} / {:.1} / {:.1} ms a picture", if noise { " noise" } else { "" }, per(decode), per(paint[0]), per(paint[1]), per(paint[2]));
+        }
     }
 }

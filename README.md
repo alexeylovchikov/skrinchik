@@ -43,7 +43,10 @@ The name is the Russian diminutive of "screenshot".
   for videos. The system asks what to share; the window then gets out of the way and, when
   it is opened again, shows the time and a Stop button. Stopping the sharing in the system's
   panel ends the recording too. A recording cut short by a crash still plays up to its last
-  two seconds. See [Screen recording](#screen-recording).
+  two seconds. **Play** opens the recording in the program itself, and so does opening or
+  dropping its file: play and stop with Space, go along the time line with the mouse, a
+  picture at a time with ← and →, five seconds with Shift. See
+  [Screen recording](#screen-recording).
 - **Backgrounds** — none, a solid colour, a gradient (linear, radial or conic) or an image,
   with presets for gradients and images.
 - **Framing** — padding, corner radius, shadow, rotation, auto balance and fixed aspect
@@ -318,6 +321,10 @@ OpenH264 Video Codec provided by Cisco Systems, Inc.
 
 While it goes on, a recording is written in pieces that each play on their own, and is put
 into the usual layout when it ends, so a file left by a crash or a power cut is not lost.
+
+The program plays its own recordings, with the same library; other video files are not
+opened, and neither are recordings with sound or pictures out of order, which it does not
+make. A large recording is shown no larger than the window has room for.
 
 ## Keyboard shortcuts
 

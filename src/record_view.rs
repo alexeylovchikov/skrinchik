@@ -49,6 +49,8 @@ enum View {
 
 /// What the recording asks of the program.
 pub enum Event {
+    /// The recording is to be opened and watched.
+    Play(PathBuf),
     Toast(String),
     /// The recording has started: the window gets out of the picture.
     StepAside,
@@ -272,7 +274,7 @@ impl State {
                     View::Nothing => {}
                     View::Ask | View::DownloadFailed(_) => {
                         let mut close = header(ui, tr("Video Codec for Recordings")) || esc;
-                        say(ui, &trf("To record the screen, Skrinchik needs the H.264 video codec. It is not part of the program: it is downloaded from Cisco ({}) and kept on this computer. You can remove it again in Preferences.", &[&human_size(codec::download_size())]), 14.0, TEXT);
+                        say(ui, &trf("To record the screen and to play recordings, Skrinchik needs the H.264 video codec. It is not part of the program: it is downloaded from Cisco ({}) and kept on this computer. You can remove it again in Preferences.", &[&human_size(codec::download_size())]), 14.0, TEXT);
                         ui.add_space(4.0);
                         // the words Cisco's licence asks for, as they are
                         say(ui, codec::NOTICE, 13.0, DIM);
@@ -338,8 +340,9 @@ impl State {
                         }
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            if button(ui, tr("Play"), true) && !crate::app::open_with_system(path) {
-                                event = Some(Event::Toast(tr("Couldn't open the recording").into()));
+                            if button(ui, tr("Play"), true) {
+                                event = Some(Event::Play(path.clone()));
+                                close = true;
                             }
                             if button(ui, tr("Show in Folder"), false) {
                                 if let Some(dir) = path.parent() {

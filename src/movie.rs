@@ -1,0 +1,536 @@
+//! Reading a recording back: what its track is, where each picture lies in the file and when
+//! it is shown.
+//!
+//! Only files written by [`crate::mp4`] are read, in both of their layouts: the plain one of
+//! a finished recording and the fragments of one that was cut short. Anything else is refused
+//! as a whole, never half understood. The file may be any file the user dropped on the
+//! window, so every length and count in it is checked against what is really there.
+
+use crate::mp4::Track;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
+
+/// One picture of a recording.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Picture {
+    /// Where its bytes start in the file: NAL units, each with its length in four bytes.
+    pub at: u64,
+    pub size: u32,
+    /// When it is shown, in units of the track from the start of the recording.
+    pub time: u64,
+    /// How long it is shown.
+    pub duration: u32,
+    /// Whether it can be decoded without the pictures before it.
+    pub key: bool,
+}
+
+/// A recording that can be played.
+pub struct Movie {
+    pub track: Track,
+    /// The pictures in the order they are shown, the first one a key picture.
+    pub pictures: Vec<Picture>,
+}
+
+/// Why a file cannot be played.
+#[derive(Debug)]
+pub enum Unreadable {
+    Io(io::Error),
+    /// Not a recording of this program; the words say what gave it away, for the log.
+    Foreign(&'static str),
+    /// A recording that was cut short before its first pictures were written.
+    Empty,
+}
+
+impl From<io::Error> for Unreadable {
+    fn from(e: io::Error) -> Self {
+        Unreadable::Io(e)
+    }
+}
+
+/// The table of contents and the heading of a fragment are small; a box that claims more than
+/// this is not ours (ten hours of pictures take about 20 MB of tables).
+const MAX_HEAD: u64 = 256 << 20;
+/// More pictures than a day of recording has.
+const MAX_PICTURES: usize = 4_000_000;
+/// The largest picture the program records or shows.
+const MAX_SIDE: u32 = 8192;
+
+impl Movie {
+    /// Reads what a recording holds. The file is left open for reading the pictures.
+    pub fn open(path: &Path) -> Result<(Movie, File), Unreadable> {
+        let mut file = File::open(path)?;
+        let len = file.metadata()?.len();
+        let (mut track, mut pictures, mut at, mut first) = (None, Vec::new(), 0u64, true);
+        while at + 8 <= len {
+            let mut head = [0u8; 16];
+            file.seek(SeekFrom::Start(at))?;
+            file.read_exact(&mut head[..8])?;
+            let (mut start, mut size) = (8u64, u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as u64);
+            let name = [head[4], head[5], head[6], head[7]];
+            if size == 1 {
+                if at + 16 > len {
+                    break;
+                }
+                file.read_exact(&mut head[8..])?;
+                (start, size) = (16, u64::from_be_bytes(head[8..].try_into().unwrap_or([0; 8])));
+            } else if size == 0 {
+                size = len - at;
+            }
+            if std::mem::take(&mut first) && &name != b"ftyp" {
+                return Err(Unreadable::Foreign("the file does not start as an MP4 file"));
+            }
+            let end = at.checked_add(size).filter(|_| size >= start).ok_or(Unreadable::Foreign("a box with a wrong length"))?;
+            if matches!(&name, b"moov" | b"moof") {
+                // a heading that is not whole: the recording was cut short while it was written
+                if end > len {
+                    break;
+                }
+                if size > MAX_HEAD {
+                    return Err(Unreadable::Foreign("a heading too large"));
+                }
+                let mut body = vec![0u8; (size - start) as usize];
+                file.read_exact(&mut body)?;
+                if &name == b"moov" {
+                    if track.is_some() {
+                        return Err(Unreadable::Foreign("two tables of contents"));
+                    }
+                    track = Some(moov(&body, &mut pictures).ok_or(Unreadable::Foreign("not a recording of this program"))?);
+                } else {
+                    moof(&body, at, &mut pictures).ok_or(Unreadable::Foreign("a fragment that is not of this program"))?;
+                }
+                if pictures.len() > MAX_PICTURES {
+                    return Err(Unreadable::Foreign("too many pictures"));
+                }
+            }
+            if end > len {
+                break;
+            }
+            at = end;
+        }
+        let track = track.ok_or(Unreadable::Foreign("no table of contents"))?;
+        // a picture whose bytes are not all there, and all that follow it, were never finished
+        let whole = pictures.iter().position(|p| p.at.checked_add(p.size as u64).is_none_or(|end| end > len)).unwrap_or(pictures.len());
+        pictures.truncate(whole);
+        if pictures.is_empty() {
+            return Err(Unreadable::Empty);
+        }
+        if !pictures[0].key || pictures.windows(2).any(|w| w[1].time < w[0].time + w[0].duration as u64) {
+            return Err(Unreadable::Foreign("pictures out of order"));
+        }
+        Ok((Movie { track, pictures }, file))
+    }
+
+    /// The length of the recording in units of the track.
+    pub fn length(&self) -> u64 {
+        self.pictures.last().map_or(0, |p| p.time + p.duration as u64)
+    }
+
+    /// Units of the track as thousandths of a second.
+    pub fn millis(&self, units: u64) -> u64 {
+        (units as u128 * 1000 / self.track.timescale.max(1) as u128) as u64
+    }
+
+    /// Thousandths of a second as units of the track.
+    pub fn units(&self, millis: u64) -> u64 {
+        (millis as u128 * self.track.timescale as u128 / 1000) as u64
+    }
+
+    /// The picture on the screen at `time`: the last one that starts no later.
+    pub fn at_time(&self, time: u64) -> usize {
+        self.pictures.partition_point(|p| p.time <= time).saturating_sub(1)
+    }
+
+    /// The key picture that decoding must start from to show picture `i`.
+    pub fn key_before(&self, i: usize) -> usize {
+        let i = i.min(self.pictures.len().saturating_sub(1));
+        (0..=i).rev().find(|&k| self.pictures[k].key).unwrap_or(0)
+    }
+}
+
+// ------------------------------------------------------------ boxes
+
+/// Bytes read one after another, every step checked against what is left.
+struct Cur<'a> {
+    d: &'a [u8],
+}
+
+impl<'a> Cur<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let (head, rest) = self.d.split_at_checked(n)?;
+        self.d = rest;
+        Some(head)
+    }
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1).map(|b| b[0])
+    }
+    fn u16(&mut self) -> Option<u16> {
+        self.take(2).map(|b| u16::from_be_bytes([b[0], b[1]]))
+    }
+    fn u32(&mut self) -> Option<u32> {
+        self.take(4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        Some((self.u32()? as u64) << 32 | self.u32()? as u64)
+    }
+    /// A count of things of `each` bytes that the bytes left really hold.
+    fn count(&mut self, each: usize) -> Option<usize> {
+        let n = self.u32()? as usize;
+        (n.checked_mul(each)? <= self.d.len()).then_some(n)
+    }
+}
+
+/// The boxes that `d` is made of, each with its name and contents.
+fn boxes(d: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
+    let (mut c, mut out) = (Cur { d }, Vec::new());
+    while !c.d.is_empty() {
+        let all = c.d.len();
+        let size = c.u32()? as usize;
+        let name = c.take(4)?;
+        let size = match size {
+            0 => all,
+            1 => usize::try_from(c.u64()?).ok()?,
+            n => n,
+        };
+        let head = all - c.d.len();
+        out.push((name, c.take(size.checked_sub(head)?)?));
+    }
+    Some(out)
+}
+
+/// The one box named `name` among `list`; none or two of them is not what this program writes.
+fn one<'a>(list: &[(&'a [u8], &'a [u8])], name: &[u8; 4]) -> Option<&'a [u8]> {
+    let mut found = list.iter().filter(|b| b.0 == name);
+    let first = found.next()?;
+    found.next().is_none().then_some(first.1)
+}
+
+/// The contents of a box that starts with a version and flags.
+fn full(d: &[u8]) -> Option<(u8, u32, Cur<'_>)> {
+    let mut c = Cur { d };
+    let v = c.u32()?;
+    Some(((v >> 24) as u8, v & 0xff_ffff, c))
+}
+
+/// Reads the table of contents: the track, and its pictures if they are listed here.
+fn moov(d: &[u8], pictures: &mut Vec<Picture>) -> Option<Track> {
+    let top = boxes(d)?;
+    let trak = boxes(one(&top, b"trak")?)?;
+    let mdia = boxes(one(&trak, b"mdia")?)?;
+    let (v, _, mut mdhd) = full(one(&mdia, b"mdhd")?)?;
+    let created = if v == 1 { mdhd.u64()? } else { mdhd.u32()? as u64 };
+    mdhd.take(if v == 1 { 8 } else { 4 })?;
+    let timescale = mdhd.u32()?;
+    let stbl = boxes(one(&boxes(one(&mdia, b"minf")?)?, b"stbl")?)?;
+    // pictures shown in another order than they are stored: this program writes none
+    if stbl.iter().any(|b| b.0 == b"ctts") {
+        return None;
+    }
+
+    let (_, _, mut stsd) = full(one(&stbl, b"stsd")?)?;
+    if stsd.u32()? != 1 {
+        return None;
+    }
+    let entry = boxes(stsd.d)?;
+    let mut avc1 = Cur { d: one(&entry, b"avc1")? };
+    avc1.take(24)?;
+    let (width, height) = (avc1.u16()? as u32, avc1.u16()? as u32);
+    avc1.take(50)?;
+    let mut avcc = Cur { d: one(&boxes(avc1.d)?, b"avcC")? };
+    let head = avcc.take(6)?;
+    // one parameter set of each kind, lengths of NAL units in four bytes
+    if head[0] != 1 || head[4] & 3 != 3 || head[5] & 0x1f != 1 {
+        return None;
+    }
+    let n = avcc.u16()? as usize;
+    let sps = avcc.take(n)?.to_vec();
+    if avcc.u8()? != 1 {
+        return None;
+    }
+    let n = avcc.u16()? as usize;
+    let pps = avcc.take(n)?.to_vec();
+    let sides = 2..=MAX_SIDE;
+    if timescale == 0 || !sides.contains(&width) || !sides.contains(&height) || sps.is_empty() || pps.is_empty() {
+        return None;
+    }
+
+    // the plain layout: how long each picture is shown, how many bytes it has, which are key
+    // ones, and where the chunks they lie in start
+    let (_, _, mut stsz) = full(one(&stbl, b"stsz")?)?;
+    let same = stsz.u32()?;
+    let total = stsz.u32()? as usize;
+    if total > MAX_PICTURES || (same == 0 && total * 4 > stsz.d.len()) {
+        return None;
+    }
+    let mut sizes = Vec::with_capacity(total);
+    for _ in 0..total {
+        sizes.push(if same == 0 { stsz.u32()? } else { same });
+    }
+    let (_, _, mut stts) = full(one(&stbl, b"stts")?)?;
+    let mut durations = Vec::with_capacity(total);
+    for _ in 0..stts.count(8)? {
+        let (n, d) = (stts.u32()? as usize, stts.u32()?);
+        if n > total - durations.len() {
+            return None;
+        }
+        durations.resize(durations.len() + n, d);
+    }
+    if durations.len() != total {
+        return None;
+    }
+    let mut keys = match one(&stbl, b"stss") {
+        Some(d) => {
+            let (_, _, mut stss) = full(d)?;
+            let mut keys = vec![false; total];
+            for _ in 0..stss.count(4)? {
+                *keys.get_mut((stss.u32()? as usize).checked_sub(1)?)? = true;
+            }
+            keys
+        }
+        // no list of key pictures: every picture is one
+        None if stbl.iter().any(|b| b.0 == b"stss") => return None,
+        None => vec![true; total],
+    };
+    let mut chunks: Vec<u64> = Vec::new();
+    match (one(&stbl, b"stco"), one(&stbl, b"co64")) {
+        (Some(d), None) => {
+            let (_, _, mut c) = full(d)?;
+            for _ in 0..c.count(4)? {
+                chunks.push(c.u32()? as u64);
+            }
+        }
+        (None, Some(d)) => {
+            let (_, _, mut c) = full(d)?;
+            for _ in 0..c.count(8)? {
+                chunks.push(c.u64()?);
+            }
+        }
+        _ => return None,
+    }
+    // which chunks hold how many pictures: runs of chunks that hold the same number
+    let (_, _, mut stsc) = full(one(&stbl, b"stsc")?)?;
+    let mut runs = Vec::new();
+    for _ in 0..stsc.count(12)? {
+        let (first, per, _) = (stsc.u32()? as usize, stsc.u32()? as usize, stsc.u32()?);
+        runs.push((first.checked_sub(1)?, per));
+    }
+    let (mut i, mut time) = (0usize, 0u64);
+    for (r, &(first, per)) in runs.iter().enumerate() {
+        let until = runs.get(r + 1).map_or(chunks.len(), |next| next.0);
+        for &start in chunks.get(first..until)? {
+            let mut at = start;
+            for _ in 0..per {
+                let (size, duration) = (*sizes.get(i)?, durations[i]);
+                pictures.push(Picture { at, size, time, duration, key: std::mem::take(&mut keys[i]) });
+                at = at.checked_add(size as u64)?;
+                time = time.checked_add(duration as u64)?;
+                i += 1;
+            }
+        }
+    }
+    (i == total).then_some(Track { width, height, timescale, sps, pps, created: created.saturating_sub(2_082_844_800) })
+}
+
+/// Reads the heading of a fragment that starts at `start` in the file, and adds its pictures.
+fn moof(d: &[u8], start: u64, pictures: &mut Vec<Picture>) -> Option<()> {
+    let traf = boxes(one(&boxes(d)?, b"traf")?)?;
+    let (_, flags, mut tfhd) = full(one(&traf, b"tfhd")?)?;
+    tfhd.u32()?;
+    // where the bytes of the pictures are counted from: this program counts from the heading
+    let base = if flags & 1 != 0 { tfhd.u64()? } else { start };
+    if flags & 2 != 0 {
+        tfhd.u32()?;
+    }
+    let each_duration = if flags & 8 != 0 { Some(tfhd.u32()?) } else { None };
+    let each_size = if flags & 0x10 != 0 { Some(tfhd.u32()?) } else { None };
+    let each_flags = if flags & 0x20 != 0 { Some(tfhd.u32()?) } else { None };
+    let (v, _, mut tfdt) = full(one(&traf, b"tfdt")?)?;
+    let mut time = if v == 1 { tfdt.u64()? } else { tfdt.u32()? as u64 };
+    let (_, flags, mut trun) = full(one(&traf, b"trun")?)?;
+    // pictures shown in another order than they are stored: this program writes none
+    if flags & 0x800 != 0 {
+        return None;
+    }
+    let each = [0x100, 0x200, 0x400].iter().filter(|f| flags & **f != 0).count() * 4;
+    let n = trun.u32()? as usize;
+    let offset = if flags & 1 != 0 { trun.u32()? as i32 as i64 } else { 0 };
+    let first_flags = if flags & 4 != 0 { Some(trun.u32()?) } else { None };
+    if n.checked_mul(each.max(1))? > trun.d.len().max(MAX_PICTURES) || (each > 0 && n * each > trun.d.len()) {
+        return None;
+    }
+    let mut at = base.checked_add_signed(offset)?;
+    for i in 0..n {
+        let duration = if flags & 0x100 != 0 { trun.u32()? } else { each_duration? };
+        let size = if flags & 0x200 != 0 { trun.u32()? } else { each_size? };
+        let of_this = if flags & 0x400 != 0 { Some(trun.u32()?) } else { None };
+        let sample = of_this.or(first_flags.filter(|_| i == 0)).or(each_flags)?;
+        pictures.push(Picture { at, size, time, duration, key: sample & 0x1_0000 == 0 });
+        at = at.checked_add(size as u64)?;
+        time = time.checked_add(duration as u64)?;
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mp4::Writer;
+    use std::path::PathBuf;
+
+    fn track() -> Track {
+        Track { width: 640, height: 360, timescale: 30000, sps: vec![0x67, 66, 0xc0, 31, 1, 2, 3], pps: vec![0x68, 1, 2], created: 1_800_000_000 }
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("skrinchik-movie-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("recording.mp4")
+    }
+
+    fn tidy(path: &Path) {
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Seven pictures, key ones the first, fourth and seventh, each filled with its number;
+    /// the third stays on the screen three times as long as the others.
+    fn record(path: &Path) -> Writer {
+        let mut w = Writer::create(path, track()).unwrap();
+        for (i, (time, key)) in [(0, true), (1000, false), (2000, false), (5000, true), (6000, false), (7000, false), (8000, true)].into_iter().enumerate() {
+            w.push(&vec![i as u8 + 1; 100 + i], time, key).unwrap();
+        }
+        w
+    }
+
+    fn bytes_of(file: &mut File, p: &Picture) -> Vec<u8> {
+        let mut data = vec![0; p.size as usize];
+        file.seek(SeekFrom::Start(p.at)).unwrap();
+        file.read_exact(&mut data).unwrap();
+        data
+    }
+
+    #[test]
+    fn a_finished_recording_is_read_back_as_it_was_written() {
+        let path = temp("plain");
+        record(&path).finish(9500).unwrap();
+        let (movie, mut file) = Movie::open(&path).unwrap();
+        let t = &movie.track;
+        assert_eq!((t.width, t.height, t.timescale, t.created), (640, 360, 30000, 1_800_000_000));
+        assert_eq!((t.sps.clone(), t.pps.clone()), (track().sps, track().pps));
+        let p = &movie.pictures;
+        assert_eq!(p.iter().map(|p| p.time).collect::<Vec<_>>(), [0, 1000, 2000, 5000, 6000, 7000, 8000]);
+        assert_eq!(p.iter().map(|p| p.duration).collect::<Vec<_>>(), [1000, 1000, 3000, 1000, 1000, 1000, 1500]);
+        assert_eq!(p.iter().map(|p| p.key).collect::<Vec<_>>(), [true, false, false, true, false, false, true]);
+        for (i, picture) in p.iter().enumerate() {
+            assert_eq!(bytes_of(&mut file, picture), vec![i as u8 + 1; 100 + i]);
+        }
+        assert_eq!((movie.length(), movie.millis(movie.length())), (9500, 316));
+        tidy(&path);
+    }
+
+    #[test]
+    fn a_recording_cut_short_is_read_up_to_its_last_whole_fragment() {
+        let path = temp("fragments");
+        // the program stops: the last picture and the fragment being gathered are lost
+        drop(record(&path));
+        let (movie, mut file) = Movie::open(&path).unwrap();
+        let p = &movie.pictures;
+        assert_eq!(p.iter().map(|p| p.time).collect::<Vec<_>>(), [0, 1000, 2000, 5000, 6000, 7000]);
+        assert_eq!(p.iter().map(|p| p.duration).collect::<Vec<_>>(), [1000, 1000, 3000, 1000, 1000, 1000]);
+        assert_eq!(p.iter().map(|p| p.key).collect::<Vec<_>>(), [true, false, false, true, false, false]);
+        for (i, picture) in p.iter().enumerate() {
+            assert_eq!(bytes_of(&mut file, picture), vec![i as u8 + 1; 100 + i]);
+        }
+        tidy(&path);
+    }
+
+    #[test]
+    fn a_file_cut_anywhere_is_read_or_refused_but_never_trusted() {
+        for (name, finish) in [("cut-plain", true), ("cut-fragments", false)] {
+            let path = temp(name);
+            let w = record(&path);
+            if finish {
+                w.finish(9500).unwrap();
+            } else {
+                drop(w);
+            }
+            let whole = std::fs::read(&path).unwrap();
+            let all = Movie::open(&path).unwrap().0.pictures.len();
+            let mut most = 0;
+            for n in 0..whole.len() {
+                std::fs::write(&path, &whole[..n]).unwrap();
+                let Ok((movie, mut file)) = Movie::open(&path) else { continue };
+                // what is read is really there
+                for (i, p) in movie.pictures.iter().enumerate() {
+                    assert_eq!(bytes_of(&mut file, p), vec![i as u8 + 1; 100 + i], "{name} cut at {n}");
+                }
+                assert!(movie.pictures.len() >= most && movie.pictures.len() <= all, "{name} cut at {n}");
+                most = movie.pictures.len();
+            }
+            // a recording in fragments loses only its end; a plain one cut short has pictures too
+            assert!(most > 0, "{name}");
+            tidy(&path);
+        }
+    }
+
+    #[test]
+    fn bytes_changed_anywhere_in_the_headings_never_break_the_program() {
+        let path = temp("changed");
+        record(&path).finish(9500).unwrap();
+        let whole = std::fs::read(&path).unwrap();
+        let head = whole.windows(4).position(|w| w == b"mdat").unwrap();
+        for at in 0..head {
+            for value in [0u8, 1, 0x7f, 0xff] {
+                let mut changed = whole.clone();
+                changed[at] = value;
+                std::fs::write(&path, &changed).unwrap();
+                if let Ok((movie, _)) = Movie::open(&path) {
+                    for p in &movie.pictures {
+                        assert!(p.at + p.size as u64 <= changed.len() as u64, "byte {at} as {value}");
+                    }
+                }
+            }
+        }
+        tidy(&path);
+    }
+
+    #[test]
+    fn other_files_are_refused() {
+        let path = temp("foreign");
+        for data in [&b""[..], b"\x89PNG\r\n\x1a\n0000IHDR", b"\0\0\0\x08ftyp", b"\0\0\0\x08ftyp\0\0\0\x08moov", &[0xffu8; 64]] {
+            std::fs::write(&path, data).unwrap();
+            assert!(matches!(Movie::open(&path), Err(Unreadable::Foreign(_))), "{data:?}");
+        }
+        // a recording stopped before its first fragment
+        drop(Writer::create(&path, track()).unwrap());
+        assert!(matches!(Movie::open(&path), Err(Unreadable::Empty)));
+        assert!(matches!(Movie::open(&path.with_file_name("none.mp4")), Err(Unreadable::Io(_))));
+        tidy(&path);
+    }
+
+    #[test]
+    fn the_picture_on_the_screen_at_a_time_is_found() {
+        let path = temp("times");
+        record(&path).finish(9500).unwrap();
+        let (movie, _) = Movie::open(&path).unwrap();
+        // the third picture stays from 2000 to 5000
+        let shown: Vec<usize> = [0, 999, 1000, 2000, 4999, 5000, 8000, 9499, 9500, 1 << 40].iter().map(|t| movie.at_time(*t)).collect();
+        assert_eq!(shown, [0, 0, 1, 2, 2, 3, 6, 6, 6, 6]);
+        assert_eq!([0, 2, 3, 5, 6, 99].map(|i| movie.key_before(i)), [0, 0, 3, 3, 6, 6]);
+        assert_eq!((movie.units(1000), movie.millis(30000)), (30000, 1000));
+        tidy(&path);
+    }
+
+    /// Lists the pictures of the file named by `SKRINCHIK_TEST_MOVIE`, to be set against what
+    /// another program reads from it: `time size key` on each line.
+    #[test]
+    #[ignore]
+    fn lists_the_pictures_of_a_file() {
+        let path = std::env::var("SKRINCHIK_TEST_MOVIE").expect("SKRINCHIK_TEST_MOVIE names a recording");
+        let (movie, _) = Movie::open(Path::new(&path)).unwrap();
+        println!("track {}x{} timescale {} length {}", movie.track.width, movie.track.height, movie.track.timescale, movie.length());
+        for p in &movie.pictures {
+            println!("picture {} {} {} {}", p.time, p.duration, p.size, if p.key { "K" } else { "_" });
+        }
+    }
+}

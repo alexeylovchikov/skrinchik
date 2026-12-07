@@ -167,12 +167,12 @@ jobs:
       - name: Take the pictures
         run: |
           mkdir -p shots
-          for state in welcome solid gradient image snippet shortcuts changelog update update-msi update-install update-none update-error crop crop-wider crop-wider-done cut cut-gap cut-torn cut-zigzag cut-wave cut-frayed cut-columns cut-cross cut-end rotate context menu shapes text-box text-turned shapes-turned insert insert-crop insert-cropped models prefs prefs-help shot-menu record-ask record-starting record-going record-saved record-saved-short record-failed record-license; do
+          for state in welcome solid gradient image snippet shortcuts changelog update update-msi update-install update-none update-error crop crop-wider crop-wider-done cut cut-gap cut-torn cut-zigzag cut-wave cut-frayed cut-columns cut-cross cut-end rotate context menu shapes text-box text-turned shapes-turned insert insert-crop insert-cropped models prefs prefs-help shot-menu record-ask record-starting record-going record-saved record-saved-short record-failed record-license video video-playing; do
             SKRINCHIK_LANG=en SKRINCHIK_STATE=$state timeout 120 xvfb-run -a ./target/debug/skrinchik --screenshot "shots/$state.png" || echo "no picture for $state"
           done
           # the windows with the most text, in the other languages of the interface
           for lang in ru kk; do
-            for state in welcome solid menu context shortcuts prefs prefs-help models snippet update-msi update-error crop record-ask record-going record-saved; do
+            for state in welcome solid menu context shortcuts prefs prefs-help models snippet update-msi update-error crop record-ask record-going record-saved video; do
               SKRINCHIK_LANG=$lang SKRINCHIK_STATE=$state timeout 120 xvfb-run -a ./target/debug/skrinchik --screenshot "shots/$lang-$state.png" || echo "no picture for $state in $lang"
             done
           done

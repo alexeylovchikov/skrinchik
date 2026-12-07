@@ -15,11 +15,15 @@ mod i18n_text;
 mod json;
 mod models;
 #[cfg(target_os = "linux")]
+mod movie;
+#[cfg(target_os = "linux")]
 mod mp4;
 mod ocr;
 mod picker;
 #[cfg(target_os = "linux")]
 mod pipewire;
+#[cfg(target_os = "linux")]
+mod player;
 mod preferences;
 #[cfg(target_os = "linux")]
 mod record;
@@ -34,6 +38,12 @@ mod sample;
 mod snippet;
 mod update;
 mod update_view;
+// the window a recording is watched in; where recordings cannot be played yet, its stand-in
+#[cfg(not(target_os = "linux"))]
+#[path = "video_none.rs"]
+mod video_view;
+#[cfg(target_os = "linux")]
+mod video_view;
 mod widgets;
 
 use std::sync::Arc;
