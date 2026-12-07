@@ -7,6 +7,7 @@ use egui_phosphor::regular as ic;
 use image::RgbaImage;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 const SIDEBAR_W: f32 = 300.0;
@@ -89,9 +90,21 @@ enum Drag {
     Pan,
 }
 
+/// A screenshot that is taken later.
+struct Countdown {
+    at: std::time::Instant,
+    /// The middle of the window when it was asked for: by the time it is taken the window
+    /// may be anywhere.
+    near: Option<(i32, i32)>,
+    /// Set when the screenshot is taken or called off: the thread that wakes the window stops.
+    off: Arc<AtomicBool>,
+}
+
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 enum Pop {
     Menu,
+    /// The ways to take a screenshot: at once or after some seconds.
+    Shot,
     Aspect,
     FillPick(FillTarget),
     TextFont,
@@ -388,6 +401,8 @@ pub struct App {
     show_pointer: bool,
     /// Started with `--capture` for one screenshot: closes if the user cancels it.
     capture_only: bool,
+    /// A screenshot asked for with a delay, while its seconds are counted down.
+    countdown: Option<Countdown>,
     /// Running in the background, as last read or set; `None` where it is not supported.
     bg_prefs: Option<background::Prefs>,
     prefs: preferences::Preferences,
@@ -400,6 +415,7 @@ pub struct App {
     shot: Option<Shot>,
     frame_no: u64,
     demo_capture: bool,
+    demo_countdown: bool,
 
     /// Where the language models are kept, if the system has a place for them.
     tessdata: Option<PathBuf>,
@@ -527,6 +543,7 @@ impl App {
             uncloak: None,
             show_pointer: false,
             capture_only,
+            countdown: None,
             bg_prefs: background::supported().then(background::Prefs::load),
             prefs: preferences::Preferences::load(),
             prefs_win: preferences::Window::default(),
@@ -547,6 +564,7 @@ impl App {
             shot: None,
             frame_no: 0,
             demo_capture: false,
+            demo_countdown: false,
             tessdata: models::tessdata_dir(),
             installed: Vec::new(),
             ocr_langs: models::load_languages(),
@@ -698,6 +716,11 @@ impl App {
                     self.apply_obj_crop();
                 }
                 "capture" => self.demo_capture = true,
+                "shot-menu" => {
+                    self.pop = Some((Pop::Shot, pos2(27.0, 45.0)));
+                }
+                // the seconds to a screenshot being counted down: long enough for the picture
+                "countdown" => self.demo_countdown = true,
                 "menu" => {
                     self.pop = Some((Pop::Menu, pos2(126.0, 46.0)));
                 }
@@ -1554,7 +1577,8 @@ impl App {
 
     /// Whether a download or a recognition is running.
     fn busy(&self) -> bool {
-        !self.downloads.is_empty() || self.ocr_rx.is_some() || self.demo_ocr.as_ref().is_some_and(|d| !d.started)
+        // a countdown is waited for to its end, but not the long one that only shows itself
+        self.countdown.as_ref().is_some_and(|c| c.at.saturating_duration_since(std::time::Instant::now()).as_secs() < 60) || !self.downloads.is_empty() || self.ocr_rx.is_some() || self.demo_ocr.as_ref().is_some_and(|d| !d.started)
     }
 
     fn demo_ocr_step(&mut self, ctx: &egui::Context) {
@@ -1625,17 +1649,60 @@ impl App {
         }
     }
 
-    fn start_capture(&mut self, ctx: &egui::Context) {
-        if self.capture_rx.is_some() || self.picker.is_some() {
-            return;
+    /// The middle of the window in physical pixels of the screen: the picker starts on the
+    /// monitor it is on. A window that was never shown leaves it to the mouse pointer.
+    fn window_middle(&self, ctx: &egui::Context) -> Option<(i32, i32)> {
+        if self.capture_only {
+            return None;
         }
-        // the picker starts on the monitor the window is on; a window that was never shown
-        // leaves it to the mouse pointer
-        let near = if self.capture_only { None } else { ctx.input(|i| {
+        ctx.input(|i| {
             let v = i.viewport();
             let ppp = v.native_pixels_per_point.unwrap_or(1.0);
             v.outer_rect.map(|r| ((r.center().x * ppp) as i32, (r.center().y * ppp) as i32))
-        }) };
+        })
+    }
+
+    fn start_capture(&mut self, ctx: &egui::Context) {
+        if self.countdown.is_some() {
+            return;
+        }
+        let near = self.window_middle(ctx);
+        self.capture_near(ctx, near);
+    }
+
+    /// Takes the screenshot after `secs` seconds, to give time to open a menu or to point at
+    /// something in another window. The window stays as it is meanwhile and shows the seconds
+    /// left: it goes out of the picture only when the time has come, as for a screenshot
+    /// taken at once.
+    fn start_countdown(&mut self, ctx: &egui::Context, secs: u64) {
+        if self.capture_rx.is_some() || self.picker.is_some() || self.countdown.is_some() {
+            return;
+        }
+        self.pop = None;
+        let at = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        let off = Arc::new(AtomicBool::new(false));
+        self.countdown = Some(Countdown { at, near: self.window_middle(ctx), off: off.clone() });
+        // The window is woken to count the seconds and when the time has come: by then it
+        // is likely behind another window, where nothing else would make it look at the clock.
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            while !off.load(Ordering::Relaxed) {
+                ctx.request_repaint();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        });
+    }
+
+    fn cancel_countdown(&mut self) {
+        if let Some(c) = self.countdown.take() {
+            c.off.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn capture_near(&mut self, ctx: &egui::Context, near: Option<(i32, i32)>) {
+        if self.capture_rx.is_some() || self.picker.is_some() {
+            return;
+        }
         // a window that was never shown has nothing to wait for; the system leaves a shown
         // one out of the picture and hides it at once where it can, so a short wait is enough
         let settle = if self.capture_only {
@@ -1969,6 +2036,13 @@ impl App {
     // ------------------------------------------------------------ input
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        // while the seconds to a screenshot are counted, the keys do nothing but call it off
+        if self.countdown.is_some() {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.cancel_countdown();
+            }
+            return;
+        }
         let typing = ctx.text_edit_focused();
         let events = ctx.input(|i| i.events.clone());
         let mut pasted = false;
@@ -2331,6 +2405,11 @@ impl eframe::App for App {
     /// Runs every frame, and also while the window is hidden during a screen capture,
     /// so the finished capture can bring the window back.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.countdown.as_ref().is_some_and(|c| std::time::Instant::now() >= c.at) {
+            let near = self.countdown.as_ref().and_then(|c| c.near);
+            self.cancel_countdown();
+            self.capture_near(ctx, near);
+        }
         let Some(rx) = &self.capture_rx else { return };
         match rx.try_recv() {
             Ok(r) => {
@@ -2456,6 +2535,10 @@ impl eframe::App for App {
             self.demo_capture = false;
             self.start_capture(&ctx);
         }
+        if self.demo_countdown && self.frame_no == 5 {
+            self.demo_countdown = false;
+            self.start_countdown(&ctx, 600);
+        }
         if self.capture_hidden && is_wayland() {
             // draw nothing: the window is see-through while the screen is captured
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -2483,6 +2566,7 @@ impl eframe::App for App {
         self.models_ui(ui, full);
         self.history_ui(ui, full);
         self.dialogs(ui, full);
+        self.countdown_ui(ui, full);
         // a run that takes a picture of the window asks GitHub nothing
         let quiet = self.shot.is_some() || cfg!(test);
         if let Some(notice) = self.update.tick(ui.ctx(), quiet, self.prefs.check_updates) {
@@ -2663,6 +2747,15 @@ impl App {
         if pill_button(ui, b1, Id::new("w-shot"), tr("Take a Screenshot…"), Some(ic::SELECTION_PLUS), ACCENT, ACCENT_HOVER, 22.0).clicked() {
             self.start_capture(&ctx);
         }
+        // the same with a delay: the menu the button of the side panel opens
+        let later = Rect::from_center_size(pos2(b1.right() + 30.0, b1.center().y), vec2(44.0, 44.0));
+        let lresp = pill_button(ui, later, Id::new("w-shot-later"), "", Some(ic::TIMER), BTN, BTN_HOVER, 22.0);
+        if lresp.clicked() {
+            self.toggle_pop(Pop::Shot, later.left_bottom() + vec2(0.0, 6.0));
+        }
+        if self.pop.is_none() {
+            lresp.on_hover_text(tr("Take a Screenshot with a Delay"));
+        }
         let b2 = Rect::from_center_size(c + vec2(0.0, 124.0), vec2(240.0, 44.0));
         if pill_button(ui, b2, Id::new("w-open"), tr("Open Image…"), Some(ic::FOLDER_OPEN), BTN, BTN_HOVER, 22.0).clicked() {
             self.open_dialog();
@@ -2697,7 +2790,6 @@ impl App {
     // ------------------------------------------------------------ sidebar
 
     fn sidebar_ui(&mut self, ui: &mut Ui, rect: Rect) {
-        let ctx = ui.ctx().clone();
         ui.painter().rect_filled(rect, CornerRadius::ZERO, SIDEBAR);
         ui.painter().vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0, Color32::from_rgb(0x1d, 0x1d, 0x22)));
         // header
@@ -2708,11 +2800,12 @@ impl App {
         {
             self.open_dialog();
         }
-        if round_icon_button(ui, Rect::from_center_size(rect.min + vec2(62.0, 22.0), vec2(34.0, 34.0)), Id::new("h-shot"), ic::SELECTION_PLUS, 18.0, false, None, true)
-            .on_hover_text(tr("Take a Screenshot (Ctrl+A)"))
-            .clicked()
-        {
-            self.start_capture(&ctx);
+        let shot = round_icon_button(ui, Rect::from_center_size(rect.min + vec2(62.0, 22.0), vec2(34.0, 34.0)), Id::new("h-shot"), ic::SELECTION_PLUS, 18.0, self.pop.map(|p| p.0) == Some(Pop::Shot), None, true);
+        if shot.clicked() {
+            self.toggle_pop(Pop::Shot, shot.rect.left_bottom() + vec2(-18.0, 6.0));
+        }
+        if self.pop.is_none() {
+            shot.on_hover_text(tr("Take a Screenshot (Ctrl+A)"));
         }
         ui.painter().text(pos2(rect.left() + 150.0, rect.top() + 22.0), Align2::CENTER_CENTER, APP_NAME, bold(15.0), TEXT);
         let mresp = round_icon_button(ui, Rect::from_center_size(rect.min + vec2(276.0, 22.0), vec2(34.0, 34.0)), Id::new("h-menu"), ic::LIST, 19.0, false, None, true);
@@ -4593,6 +4686,24 @@ impl App {
                             }
                         }
                     }
+                    Pop::Shot => {
+                        let items: [(&str, &str, u64); 4] = [
+                            (tr("Take a Screenshot"), "Ctrl+A", 0),
+                            (tr("With a 3-Second Delay"), "", 3),
+                            (tr("With a 5-Second Delay"), "", 5),
+                            (tr("With a 10-Second Delay"), "", 10),
+                        ];
+                        ui.set_width(menu_width(ui, items.iter().map(|(label, key, _)| (*label, *key)), 0.0, 220.0));
+                        for (label, key, secs) in items {
+                            if menu_item(ui, label, key) {
+                                close = true;
+                                match secs {
+                                    0 => self.start_capture(&ctx),
+                                    _ => self.start_countdown(&ctx, secs),
+                                }
+                            }
+                        }
+                    }
                     Pop::Aspect => {
                         ui.set_width(130.0);
                         for (i, (name, _)) in ASPECTS.iter().enumerate() {
@@ -5548,6 +5659,32 @@ impl App {
                 self.settings.mode = BgMode::Gradient;
             }
             self.dirty = true;
+        }
+    }
+
+    /// The seconds left to a screenshot asked for with a delay, over the whole window, and the
+    /// button that calls it off.
+    fn countdown_ui(&mut self, ui: &mut Ui, full: Rect) {
+        let Some(c) = &self.countdown else { return };
+        let left = c.at.saturating_duration_since(std::time::Instant::now()).as_secs_f32().ceil().max(1.0) as u32;
+        let ctx = ui.ctx().clone();
+        modal_shade(&ctx, "countdown-shade", full, 130);
+        let size = vec2((full.width() - 40.0).min(460.0), 250.0);
+        let rect = Rect::from_center_size(full.center(), size);
+        let mut cancel = false;
+        egui::Area::new(Id::new("countdown")).order(egui::Order::Foreground).fixed_pos(rect.min).show(&ctx, |ui| {
+            let (r, _) = ui.allocate_exact_size(size, Sense::click());
+            let painter = ui.painter().clone();
+            painter.rect_filled(r, CornerRadius::same(14), Color32::from_rgb(0x24, 0x24, 0x28));
+            painter.rect_stroke(r, CornerRadius::same(14), Stroke::new(1.0, Color32::from_rgb(0x44, 0x44, 0x48)), StrokeKind::Inside);
+            painter.text(pos2(r.center().x, r.top() + 66.0), Align2::CENTER_CENTER, left.to_string(), bold(80.0), TEXT);
+            painter.text(pos2(r.center().x, r.top() + 132.0), Align2::CENTER_CENTER, tr("The screenshot is about to be taken"), bold(16.0), TEXT);
+            painter.text(pos2(r.center().x, r.top() + 158.0), Align2::CENTER_CENTER, tr("Switch to the window you need: this one will get out of the way"), regular(13.0), DIM);
+            let b = Rect::from_center_size(pos2(r.center().x, r.top() + 208.0), vec2(150.0, 38.0));
+            cancel = pill_button(ui, b, Id::new("countdown-cancel"), tr("Cancel"), None, BTN, BTN_HOVER, 19.0).clicked();
+        });
+        if cancel {
+            self.cancel_countdown();
         }
     }
 
