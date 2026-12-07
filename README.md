@@ -33,8 +33,9 @@ The name is the Russian diminutive of "screenshot".
 ## What it does
 
 - **Sources** — open a file, paste from the clipboard, drag and drop, or take a screenshot.
-- **A screenshot with a delay** — the screenshot button opens a menu: at once, or after 3, 5
-  or 10 seconds, to have time to open a menu or to point at something in another window.
+- **A screenshot with a delay** — the small arrow beside the screenshot button opens a menu:
+  after 3, 5 or 10 seconds, to have time to open a menu or to point at something in another
+  window.
   The window counts the seconds down and gets out of the picture by itself; Esc or Cancel
   calls the screenshot off.
 - **Backgrounds** — none, a solid colour, a gradient (linear, radial or conic) or an image,

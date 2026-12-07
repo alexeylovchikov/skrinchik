@@ -2790,22 +2790,29 @@ impl App {
     // ------------------------------------------------------------ sidebar
 
     fn sidebar_ui(&mut self, ui: &mut Ui, rect: Rect) {
+        let ctx = ui.ctx().clone();
         ui.painter().rect_filled(rect, CornerRadius::ZERO, SIDEBAR);
         ui.painter().vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0, Color32::from_rgb(0x1d, 0x1d, 0x22)));
         // header
-        self.drag_region(ui, Rect::from_min_max(pos2(rect.left() + 82.0, rect.top()), pos2(rect.right() - 46.0, rect.top() + HEADER_H)), "side-drag");
+        self.drag_region(ui, Rect::from_min_max(pos2(rect.left() + 102.0, rect.top()), pos2(rect.right() - 46.0, rect.top() + HEADER_H)), "side-drag");
         if round_icon_button(ui, Rect::from_center_size(rect.min + vec2(22.0, 22.0), vec2(34.0, 34.0)), Id::new("h-open"), ic::FOLDER_OPEN, 18.0, false, None, true)
             .on_hover_text(tr("Open Image (Ctrl+O)"))
             .clicked()
         {
             self.open_dialog();
         }
-        let shot = round_icon_button(ui, Rect::from_center_size(rect.min + vec2(62.0, 22.0), vec2(34.0, 34.0)), Id::new("h-shot"), ic::SELECTION_PLUS, 18.0, self.pop.map(|p| p.0) == Some(Pop::Shot), None, true);
+        let shot = round_icon_button(ui, Rect::from_center_size(rect.min + vec2(62.0, 22.0), vec2(34.0, 34.0)), Id::new("h-shot"), ic::SELECTION_PLUS, 18.0, false, None, true);
         if shot.clicked() {
+            self.start_capture(&ctx);
+        }
+        // the small arrow beside it: the same with a delay
+        let later = round_icon_button(ui, Rect::from_center_size(rect.min + vec2(90.0, 22.0), vec2(20.0, 20.0)), Id::new("h-shot-later"), ic::CARET_DOWN, 12.0, self.pop.map(|p| p.0) == Some(Pop::Shot), None, true);
+        if later.clicked() {
             self.toggle_pop(Pop::Shot, shot.rect.left_bottom() + vec2(-18.0, 6.0));
         }
         if self.pop.is_none() {
             shot.on_hover_text(tr("Take a Screenshot (Ctrl+A)"));
+            later.on_hover_text(tr("Take a Screenshot with a Delay"));
         }
         ui.painter().text(pos2(rect.left() + 150.0, rect.top() + 22.0), Align2::CENTER_CENTER, APP_NAME, bold(15.0), TEXT);
         let mresp = round_icon_button(ui, Rect::from_center_size(rect.min + vec2(276.0, 22.0), vec2(34.0, 34.0)), Id::new("h-menu"), ic::LIST, 19.0, false, None, true);
