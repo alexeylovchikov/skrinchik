@@ -1,6 +1,12 @@
 # Changelog
 
-<!-- last-commit: 55a41132b2dcccb57f9892da8578f298c1a86dce -->
+<!-- last-commit: cc7c03e578c2b765125afe0363214e5bb629906d -->
+
+## 0.9.0 — 2026-12-07
+
+### New
+- **A screenshot with a delay**: the small arrow beside the screenshot button opens a menu to take the screenshot after 3, 5 or 10 seconds, to have time to open a menu or to point at something in another window. The window counts the seconds down and gets out of the picture by itself when the time has come; `Esc` or **Cancel** calls the screenshot off. A click on the button itself and `Ctrl+A` take the screenshot at once, as before.
+- The start screen has a button with a timer next to **Take a Screenshot…** that opens the same menu.
 
 ## 0.8.0 — 2026-12-07
 
