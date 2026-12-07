@@ -38,6 +38,12 @@ The name is the Russian diminutive of "screenshot".
   window.
   The window counts the seconds down and gets out of the picture by itself; Esc or Cancel
   calls the screenshot off.
+- **Screen recording** (Linux) — **Record the Screen…** in the same menu records a screen or
+  a window into an MP4 file (H.264, up to 30 pictures a second, without sound) in the folder
+  for videos. The system asks what to share; the window then gets out of the way and, when
+  it is opened again, shows the time and a Stop button. Stopping the sharing in the system's
+  panel ends the recording too. A recording cut short by a crash still plays up to its last
+  two seconds. See [Screen recording](#screen-recording).
 - **Backgrounds** — none, a solid colour, a gradient (linear, radial or conic) or an image,
   with presets for gradients and images.
 - **Framing** — padding, corner radius, shadow, rotation, auto balance and fixed aspect
@@ -131,7 +137,9 @@ The name is the Russian diminutive of "screenshot".
 
 - Linux (X11 or Wayland), 64-bit — the program is developed and tested here. Screenshots go
   through the desktop portal, falling back to `gnome-screenshot`, `spectacle`, `grim` or
-  `scrot` if one is installed.
+  `scrot` if one is installed. Recording the screen needs the screen-sharing portal and
+  PipeWire (GNOME, KDE and most Wayland desktops have both); the program loads PipeWire
+  when a recording starts and runs without it otherwise.
 - Windows 10 / 11, 64-bit — the program is built and its tests, text recognition included,
   are run by CI, and it is used on Windows 11. A screenshot opens the program's own picker
   over all the monitors, frozen: drag out an area, or choose one screen or a window, then
@@ -288,6 +296,29 @@ first time you extract text with no model on the computer, that window opens by 
 - The ticked languages are remembered between runs. Tick only the languages a picture is
   written in: every extra one makes reading slower and a little less exact.
 
+## Screen recording
+
+Linux only for now. The screen is recorded as H.264 video in an MP4 file, which plays
+everywhere. The pictures come from the system through the screen-sharing portal and
+PipeWire, so it works on Wayland; the mouse pointer is in the picture where the system can
+draw it there. A screen larger than 3840×2160 is recorded at half its size. Sound is not
+recorded.
+
+**The codec is not part of Skrinchik.** H.264 is covered by patents, and whoever hands out
+an encoder answers for them. So the program has no encoder of its own: on the first recording
+it asks to download the OpenH264 library from Cisco's server (about 0.6 MB), checks it
+against the checksum Cisco published and keeps it in `codecs` in its data folder
+(`~/.local/share/skrinchik`). Cisco pays the patent fees for the library it hands out
+itself, on the terms of its licence, which the program shows before the download and in
+**Preferences → Screen Recording**; the same place turns the codec off (removes it) and on
+again. Those terms cover personal use and other uses without remuneration: read them before
+using recordings commercially.
+
+OpenH264 Video Codec provided by Cisco Systems, Inc.
+
+While it goes on, a recording is written in pieces that each play on their own, and is put
+into the usual layout when it ends, so a file left by a crash or a power cut is not lost.
+
 ## Keyboard shortcuts
 
 | Action | Shortcut |
@@ -377,6 +408,10 @@ The program file also contains open-source libraries and fonts under their own l
   program through the [`tesseract-rs`](https://github.com/cafercangundogdu/tesseract-rs) crate.
   The language models are not part of the program; they are downloaded on request from
   [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast) (Apache License 2.0).
+- The H.264 codec for screen recordings is not part of the program either: it is
+  [OpenH264](https://www.openh264.org/), downloaded from Cisco on request under
+  [Cisco's licence for it](assets/licenses/OpenH264-BINARY-LICENSE.txt). OpenH264 Video
+  Codec provided by Cisco Systems, Inc.
 
 The full list with the licence texts is in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md);
 the Windows packages carry it and `LICENSE` next to the program.
