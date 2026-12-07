@@ -23,6 +23,10 @@ pub fn times(rate: u32) -> String {
     format!("{}×", rate as f32 / 100.0)
 }
 
+pub fn first_picture(_path: &Path) -> Option<image::RgbaImage> {
+    None
+}
+
 pub enum Event {
     Toast(String),
     NeedsCodec,
@@ -115,6 +119,26 @@ impl State {
     }
 
     pub fn export(&mut self, _ctx: &egui::Context, _what: Export) -> Option<Event> {
+        None
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        None
+    }
+
+    pub fn kept(&mut self) -> Option<String> {
+        None
+    }
+
+    pub fn parting(&mut self) -> Option<(u64, String)> {
+        None
+    }
+
+    pub fn restore(&mut self, _manifest: &str) -> bool {
+        false
+    }
+
+    pub fn small(&self) -> Option<image::RgbaImage> {
         None
     }
 

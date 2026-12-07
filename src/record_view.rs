@@ -51,6 +51,8 @@ enum View {
 pub enum Event {
     /// The recording is to be opened and watched.
     Play(PathBuf),
+    /// A recording has been made and is in this file.
+    Made(PathBuf),
     Toast(String),
     /// The recording has started: the window gets out of the picture.
     StepAside,
@@ -207,6 +209,9 @@ impl State {
             Err(mpsc::TryRecvError::Disconnected) => Outcome::Failed(tr("The recording stopped unexpectedly").into()),
         };
         self.recording = None;
+        if let Outcome::Saved { path, .. } = &outcome {
+            events.push(Event::Made(path.clone()));
+        }
         self.view = match outcome {
             Outcome::Saved { path, millis, bytes, problem } => View::Saved { path, millis, bytes, problem },
             Outcome::Cancelled => View::Nothing,

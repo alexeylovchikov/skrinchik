@@ -75,6 +75,25 @@ impl Notes {
         Notes { length, least: least.clamp(1, length.max(1)), next: 1, list: Vec::new() }
     }
 
+    /// The notes as they were written down, in the order they lie over each other: for each
+    /// when it is seen, its row, which of them it was cut off from (itself, or one before
+    /// it) and its shape. None if they are not notes a recording this long can have.
+    pub fn kept(length: u64, least: u64, notes: Vec<(Part, usize, usize, Shape)>) -> Option<Notes> {
+        let mut out = Notes::new(length, least);
+        for (i, (span, row, origin, shape)) in notes.into_iter().enumerate() {
+            let fits = span.1 <= length && span.1 >= span.0.saturating_add(out.least) && origin <= i && row < 64;
+            let free = out.list.iter().all(|n| n.row != row || n.span.1 <= span.0 || span.1 <= n.span.0);
+            if !fits || !free {
+                return None;
+            }
+            let id = out.next;
+            out.next += 1;
+            let origin = out.list.get(origin).map_or(id, |o| o.origin);
+            out.list.push(Note { id, origin, span, row, shape });
+        }
+        Some(out)
+    }
+
     pub fn list(&self) -> &[Note] {
         &self.list
     }
@@ -623,6 +642,25 @@ mod tests {
         // the unseen mark draws nothing
         let drawn = crate::render::annotate(&[unseen()], [0, 0, 64, 64], Color32::TRANSPARENT);
         assert!(drawn.data().iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn notes_that_were_written_down_are_taken_back_only_if_they_can_be() {
+        let taken = |notes: Vec<(Part, usize, usize, Shape)>| Notes::kept(100, 5, notes);
+        // two halves of one mark and a line over them: the halves are one mark still
+        let notes = taken(vec![((0, 30), 0, 0, mark(1.0)), ((30, 60), 0, 0, mark(1.0)), ((10, 50), 1, 2, line(1.0))]).unwrap();
+        let of = |n: &Note| (n.id, n.origin, n.span, n.row);
+        assert_eq!(notes.list().iter().map(of).collect::<Vec<_>>(), [(1, 1, (0, 30), 0), (2, 1, (30, 60), 0), (3, 3, (10, 50), 1)]);
+        // and a new one gets a number none of them has
+        let mut more = notes.clone();
+        assert_eq!(more.put((70, 90), 0, line(2.0)), 4);
+        // past the end, too short, cut off from one that comes later, two in one row at once
+        assert!(taken(vec![((0, 101), 0, 0, line(1.0))]).is_none());
+        assert!(taken(vec![((0, 4), 0, 0, line(1.0))]).is_none());
+        assert!(taken(vec![((40, 30), 0, 0, line(1.0))]).is_none());
+        assert!(taken(vec![((0, 30), 0, 1, line(1.0)), ((30, 60), 0, 1, line(1.0))]).is_none());
+        assert!(taken(vec![((0, 30), 0, 0, line(1.0)), ((20, 60), 0, 1, line(1.0))]).is_none());
+        assert_eq!(taken(Vec::new()), Some(Notes::new(100, 5)));
     }
 
     #[test]

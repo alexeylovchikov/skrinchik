@@ -9,10 +9,16 @@
 //! frame the two are brought together (`exchange`): what the editor changed goes into the
 //! note that is shown at that time, and when another note comes on the screen, the editor is
 //! given the shapes of that one.
+//!
+//! What is done to a recording is kept with it in the history (`kept`, `parting`), so that
+//! the recording can be opened again as it was left (`restore`); the file of the recording
+//! is never changed.
 
 use crate::codec;
 use crate::cuts::{Part, Parts, RATES, Steps};
+use crate::history;
 use crate::i18n::{tr, trf};
+use crate::json::Json;
 use crate::movie::Unreadable;
 use crate::notes::{Held, Notes};
 use crate::overlay::Layer;
@@ -33,9 +39,6 @@ pub const AVAILABLE: bool = true;
 /// How large, in hundredths of the recording's size each way, a GIF or a smaller copy of it
 /// may be made.
 const EXPORT_SIZES: [usize; 4] = [100, 75, 50, 33];
-/// For how long, after it was said that a picture for the editor gives up what is not saved,
-/// asking for the picture again is taken for an answer.
-const SAID: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What is made of a recording besides a recording of what is left of it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,6 +57,9 @@ pub struct State {
     showing: Option<Showing>,
     /// A recording to open as soon as the codec is on this computer.
     waiting: Option<PathBuf>,
+    /// What was done to the recording that has just left the window and was not handed over
+    /// to be kept yet: which recording it was, and its `project.json`.
+    parting: Option<(u64, String)>,
 }
 
 /// What is done to a recording: the parts of it that are kept and how fast each is played,
@@ -72,6 +78,56 @@ impl Edit {
     /// the same frame.
     fn same(&self, other: &Edit) -> bool {
         self.parts == other.parts && self.notes == other.notes && self.crop == other.crop
+    }
+
+    /// What is done to a recording with pictures `size` large that is `length` long, as its
+    /// project keeps it.
+    fn text(&self, size: [u32; 2], length: u64) -> String {
+        let parts: Vec<String> = self.parts.list().iter().enumerate().map(|(i, p)| format!("[{},{},{}]", p.0, p.1, self.parts.rate(i))).collect();
+        // a picture laid on the sheet has no place over a recording, and none in its project
+        let notes: Vec<&crate::notes::Note> = self.notes.list().iter().filter(|n| !matches!(n.shape, Shape::Image { .. })).collect();
+        let notes: Vec<String> = notes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                // the halves of a mark that was cut in two say which of them came first
+                let origin = notes[..i].iter().position(|o| o.origin == n.origin).unwrap_or(i);
+                format!("{{\"span\":[{},{}],\"row\":{},\"origin\":{origin},\"shape\":{}}}", n.span.0, n.span.1, n.row, history::shape_text(&n.shape, &[]))
+            })
+            .collect();
+        let crop = self.crop.map_or("null".to_string(), |c| format!("[{},{},{},{}]", c[0], c[1], c[2], c[3]));
+        format!("{{\"size\":[{},{}],\"length\":{length},\"parts\":[{}],\"crop\":{crop},\n\"notes\":[\n{}\n]}}", size[0], size[1], parts.join(","), notes.join(",\n"))
+    }
+
+    /// What a project says was done to its recording, if that is a recording with pictures
+    /// `size` large that is `length` long, and if all of it can be: a file that was changed
+    /// since, or a project that is damaged, gives nothing.
+    fn read(j: &Json, size: [u32; 2], length: u64, least: u64) -> Option<Edit> {
+        let whole = |j: Option<&Json>| match j? {
+            Json::Num(n) if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 => Some(*n as u64),
+            _ => None,
+        };
+        let list = |j: Option<&Json>, n: usize| -> Option<Vec<u64>> {
+            let items = j?.items();
+            if items.len() == n { items.iter().map(|v| whole(Some(v))).collect() } else { None }
+        };
+        if list(j.get("size"), 2)? != [size[0] as u64, size[1] as u64] || whole(j.get("length"))? != length {
+            return None;
+        }
+        let parts: Vec<(u64, u64, u32)> = j.get("parts")?.items().iter().map(|p| list(Some(p), 3).map(|p| (p[0], p[1], p[2] as u32))).collect::<Option<_>>()?;
+        let notes = j.get("notes")?.items().iter().map(|n| {
+            let span = list(n.get("span"), 2)?;
+            let shape = history::shape_of(n.get("shape")?, &Default::default())?;
+            Some(((span[0], span[1]), whole(n.get("row"))? as usize, whole(n.get("origin"))? as usize, shape))
+        });
+        let crop = match j.get("crop") {
+            None | Some(Json::Null) => None,
+            given => {
+                let c = list(given, 4)?.iter().map(|v| i32::try_from(*v).ok()).collect::<Option<Vec<i32>>>()?;
+                framed(Some([c[0], c[1], c[2], c[3]]), size)
+            }
+        };
+        Some(Edit { parts: Parts::kept(length, least, &parts)?, notes: Notes::kept(length, least, notes.collect::<Option<_>>()?)?, crop })
     }
 }
 
@@ -151,8 +207,9 @@ struct Showing {
     /// forgotten.
     follow: u8,
     saving: Option<Saving>,
-    /// When it was said that a picture for the editor gives up what is not saved.
-    said: Option<std::time::Instant>,
+    /// What was done to the recording when it was last handed over to be kept in the
+    /// history; None while nothing was.
+    stored: Option<Edit>,
     /// The frame the editor was last given to show of its sheet: another one is its own.
     framed: Option<[i32; 4]>,
     /// The editor is setting the frame: the keys and most of the buttons wait for it.
@@ -275,6 +332,12 @@ fn free_file(dir: &Path, name: &str, kind: &str) -> PathBuf {
     path
 }
 
+/// The first picture of the recording in the file `path`, for its small picture in the
+/// history; None if it cannot be had (no codec, no recording of this program).
+pub fn first_picture(path: &Path) -> Option<image::RgbaImage> {
+    crate::export::picture(path, 0, None, None).ok()
+}
+
 /// The path with `.mp4` after its name, whatever the name ends in.
 fn with_kind(path: PathBuf) -> PathBuf {
     let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
@@ -334,7 +397,7 @@ impl Showing {
         // no part and no note is shorter than a tenth of a second, or than one picture
         let least = (scale / 10).max(grid);
         let edit = Edit { parts: Parts::whole(length, least), notes: Notes::new(length, least), crop: None };
-        Showing { serial: serial(), path, size, player, texture: None, pixels: None, hold: None, sent: None, pretend, grid, edit, steps: Steps::default(), picked: None, out: Vec::new(), stale: true, begun: None, chosen: None, follow: 0, saving: None, said: None, menu: false, framed: None, framing: false, ask: None }
+        Showing { serial: serial(), path, size, player, texture: None, pixels: None, hold: None, sent: None, pretend, grid, edit, steps: Steps::default(), picked: None, out: Vec::new(), stale: true, begun: None, chosen: None, follow: 0, saving: None, stored: None, menu: false, framed: None, framing: false, ask: None }
     }
 
     /// Where the recording stands, how long it is, whether it plays, and how many units of
@@ -411,6 +474,12 @@ impl Showing {
             Some(Pick::Part(i)) => Some(i),
             _ => self.edit.parts.at(self.seen()),
         }
+    }
+
+    /// `project.json` of the recording as it is now.
+    fn manifest(&self) -> String {
+        let name = self.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        history::reel_manifest(&name, &self.path, &self.edit.text(self.size, self.times().1))
     }
 
     /// How the pictures and their times are changed on the way to a file: the frame, the
@@ -619,8 +688,75 @@ impl State {
         image.pixels().get(at(down, h) * w + at(across, w)).copied()
     }
 
+    /// The file of the recording that is on the screen; None while the window only shows
+    /// what it looks like.
+    pub fn path(&self) -> Option<&Path> {
+        self.showing.as_ref().filter(|s| s.player.is_some()).map(|s| s.path.as_path())
+    }
+
+    /// `project.json` of the recording, if what is done to it is not what was last given
+    /// out here: the first time, and after every change. Nothing while the pointer holds
+    /// something on the time line, which is one change when it is let go.
+    pub fn kept(&mut self) -> Option<String> {
+        let sh = self.showing.as_mut()?;
+        if sh.hold.is_some() || sh.stored.as_ref().is_some_and(|stored| stored.same(&sh.edit)) {
+            return None;
+        }
+        sh.stored = Some(sh.edit.clone());
+        let manifest = sh.manifest();
+        // what is written must be what `restore` takes back, or it is lost the next time
+        if cfg!(debug_assertions) {
+            let (length, least) = (sh.times().1, (sh.times().3 / 10).max(sh.grid));
+            if crate::json::parse(&manifest).and_then(|j| Edit::read(j.get("recording")?, sh.size, length, least)).is_none() {
+                eprintln!("the project of {} does not read back:\n{manifest}", sh.path.display());
+            }
+        }
+        Some(manifest)
+    }
+
+    /// What `kept` would have given of the recording that has just left the window: which
+    /// recording it was, and its `project.json`.
+    pub fn parting(&mut self) -> Option<(u64, String)> {
+        self.parting.take()
+    }
+
+    /// Does to the recording on the screen what its project says was done to it, and says
+    /// whether that could be: a project of a file that has another length or other pictures
+    /// now is not taken.
+    pub fn restore(&mut self, manifest: &str) -> bool {
+        let Some(sh) = self.showing.as_mut() else { return false };
+        let (length, scale) = (sh.times().1, sh.times().3);
+        let least = (scale / 10).max(sh.grid);
+        let Some(edit) = crate::json::parse(manifest).and_then(|j| Edit::read(j.get("recording")?, sh.size, length, least)) else { return false };
+        (sh.edit, sh.stored) = (edit.clone(), Some(edit));
+        // nothing to go back on, nothing chosen, and the editor is given what is drawn
+        (sh.steps, sh.begun, sh.stale) = (Steps::default(), None, true);
+        sh.pick(None);
+        true
+    }
+
+    /// The picture on the screen, for the small picture of the recording in the history.
+    pub fn small(&self) -> Option<image::RgbaImage> {
+        let image = self.showing.as_ref()?.pixels.as_ref()?;
+        let [w, h] = image.size();
+        image::RgbaImage::from_raw(w as u32, h as u32, image.pixels().iter().flat_map(|c| c.to_array()).collect())
+    }
+
+    /// The recording leaves the window: what was done to it since it was last handed over
+    /// to be kept is left for `parting`.
+    fn leave(&mut self) {
+        if let Some(sh) = self.showing.take() {
+            if sh.stored.as_ref().is_some_and(|stored| !stored.same(&sh.edit)) {
+                self.parting = Some((sh.serial, sh.manifest()));
+            }
+        }
+    }
+
     /// Opens a recording to watch it.
     pub fn show(&mut self, ctx: &egui::Context, path: &Path) -> Option<Event> {
+        // the whole way to the file: the history finds the recording by it the next time
+        let whole = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let path = whole.as_path();
         let wake = {
             let ctx = ctx.clone();
             move || ctx.request_repaint()
@@ -634,6 +770,7 @@ impl State {
                     }
                 });
                 let (size, grid, scale) = (player.size(), player.grid(), player.scale());
+                self.leave();
                 self.showing = Some(Showing::new(path.to_path_buf(), Some(player), [size.0, size.1], (0, 0, false), grid, scale));
                 return None;
             }
@@ -653,7 +790,7 @@ impl State {
     }
 
     pub fn close(&mut self) {
-        self.showing = None;
+        self.leave();
     }
 
     /// Opens the recording that waited for the codec, once the question about the codec
@@ -808,14 +945,10 @@ impl State {
     }
 
     /// The picture on the screen as a picture for the editor, with the notes that are on it
-    /// drawn into it. It takes the place of the recording: where something was cut or drawn
-    /// and not saved, that is said first, and the picture is given when it is asked for again.
+    /// drawn into it. It takes the place of the recording, which is in the history with
+    /// what was done to it.
     fn frame(sh: &mut Showing) -> Option<Event> {
         sh.player.as_ref()?.pause();
-        if sh.changed() && !sh.said.is_some_and(|at| at.elapsed() < SAID) {
-            sh.said = Some(std::time::Instant::now());
-            return Some(Event::Toast(tr("The changes to the recording are not saved: choose the frame again to give them up").into()));
-        }
         let (time, [w, h]) = (sh.seen(), sh.size);
         let note = sh.edit.notes.flat().into_iter().find(|(span, _)| span.0 <= time && time < span.1).and_then(|(_, shapes)| {
             let drawn = crate::render::annotate(&shapes, [0, 0, w as i32, h as i32], Color32::TRANSPARENT);
@@ -1395,7 +1528,7 @@ impl State {
             sh.pretend.0 = to;
         }
         if close {
-            self.showing = None;
+            self.leave();
         }
         event
     }
@@ -1664,6 +1797,87 @@ mod tests {
         // and in what is drawn on the pictures of the file
         let flat = showing(&mut state).edit.notes.flat();
         assert_eq!(flat.iter().map(|(span, shapes)| (span.0 / PRETEND_SCALE, span.1 / PRETEND_SCALE, shapes.len())).collect::<Vec<_>>(), [(0, 2, 2), (2, 3, 2), (3, 5, 2)]);
+    }
+
+    #[test]
+    fn what_is_done_to_a_recording_is_kept_and_done_to_it_again() {
+        let (mut state, mut sheet) = window(0);
+        // as it was opened it is written once, and not again while nothing is done
+        let first = state.kept().expect("a recording that was not kept yet");
+        assert!(state.kept().is_none());
+        // two marks, the first cut in two; a part cut out and one played faster; a frame
+        sheet.draw(&mut state, mark(1.0));
+        go(&mut state, 2);
+        sheet.frame(&mut state, false);
+        sheet.draw(&mut state, mark(2.0));
+        sheet.draw(&mut state, text("say \"it\""));
+        let sh = showing(&mut state);
+        let halved = sh.edit.notes.list()[0].id;
+        assert!(sh.edit.notes.split(halved, PRETEND_SCALE));
+        for at in [20, 30, 50] {
+            assert!(sh.edit.parts.split(at * PRETEND_SCALE));
+        }
+        assert!(sh.edit.parts.remove(1) && sh.edit.parts.set_rate(1, 200));
+        sh.edit.crop = framed(Some([10, 20, 301, 201]), sh.size);
+        let before = sh.edit.clone();
+        // nothing while the pointer holds something on the time line
+        sh.hold = Some(Hold::Place { playing: false });
+        assert!(state.kept().is_none());
+        showing(&mut state).hold = None;
+        let kept = state.kept().expect("what was done since");
+        assert!(kept != first && state.kept().is_none());
+
+        // the same recording, opened anew, is as it was left: nothing to go back on,
+        // nothing to keep, and the editor is given what is drawn
+        let (mut again, mut sheet) = window(0);
+        assert!(again.restore(&kept));
+        let sh = showing(&mut again);
+        assert!(sh.edit.parts == before.parts && sh.edit.crop == before.crop && !sh.steps.can_undo() && sh.changed());
+        let of = |e: &Edit| e.notes.list().iter().map(|n| (n.span, n.row, n.shape.clone())).collect::<Vec<_>>();
+        assert_eq!(of(&sh.edit), of(&before));
+        // the halves of the first mark are one mark still: the second is the second
+        let origins = |e: &Edit| e.notes.list().iter().map(|n| n.origin == e.notes.list()[0].origin).collect::<Vec<_>>();
+        assert_eq!(origins(&sh.edit), origins(&before));
+        assert!(again.kept().is_none());
+        assert!(sheet.frame(&mut again, false) && !sheet.shapes.is_empty());
+
+        // a project that is damaged, or of a recording of another length or with other
+        // pictures, leaves the recording as it was opened
+        let (mut other, _) = window(0);
+        for damaged in [kept.replace("\"length\":", "\"length\":1"), kept.replace("\"size\":[", "\"size\":[1"), kept.replace("\"parts\":[[0,", "\"parts\":[[7,7,100],[0,"), kept.replace("\"t\":\"text\"", "\"t\":\"none\""), kept[..kept.len() / 2].to_string(), String::new()] {
+            assert!(!other.restore(&damaged), "{damaged}");
+            assert!(!showing(&mut other).changed());
+        }
+    }
+
+    #[test]
+    fn a_recording_that_leaves_the_window_leaves_what_was_not_kept_yet() {
+        // nothing of a recording nobody keeps
+        let (mut state, mut sheet) = window(0);
+        sheet.draw(&mut state, line(1.0));
+        state.close();
+        assert!(state.parting().is_none());
+        // nothing of one that was kept as it is
+        let (mut state, mut sheet) = window(0);
+        sheet.draw(&mut state, line(1.0));
+        let serial = state.serial();
+        let kept = state.kept().unwrap();
+        state.close();
+        assert!(state.parting().is_none());
+        // and what was done since of one that was changed after it was kept
+        let (mut state, mut sheet) = window(0);
+        let serial_now = state.serial();
+        assert!(state.restore(&kept) && serial_now != serial);
+        sheet.frame(&mut state, false);
+        go(&mut state, 5);
+        sheet.frame(&mut state, false);
+        sheet.draw(&mut state, line(2.0));
+        state.close();
+        let (of, left) = state.parting().expect("what was drawn last");
+        assert!(of == serial_now && left != kept && state.parting().is_none());
+        let (mut again, _) = window(0);
+        assert!(again.restore(&left));
+        assert_eq!(showing(&mut again).edit.notes.list().len(), 2);
     }
 
     #[test]

@@ -3,6 +3,11 @@
 //! changed. A project is its pictures (PNG files, each written once), `project.json` with
 //! everything drawn over them and the settings of the background, and `thumb.png` for the list.
 //!
+//! A recording of the screen is a project too, of another kind: its folder holds no pictures
+//! but `project.json`, which says where the file of the recording lies and what was done to
+//! it (the parts that are kept, what is drawn over it, the frame of its pictures), and
+//! `thumb.png`. The recording itself stays where it is and is never copied or deleted here.
+//!
 //! Each window is a process of its own and they share the folder, so there is no list file
 //! for them to overwrite each other's: the list is what folders there are.
 
@@ -205,10 +210,10 @@ pub fn clear(root: &Path) {
     }
 }
 
-/// Deletes the oldest projects beyond the `keep` newest, but never `open`, the one this
-/// window shows.
-pub fn prune(root: &Path, keep: usize, open: Option<&str>) {
-    for e in list(root).iter().skip(keep).filter(|e| Some(e.id.as_str()) != open) {
+/// Deletes the oldest projects beyond the `keep` newest, but never those in `open`, which
+/// this window shows or has put aside.
+pub fn prune(root: &Path, keep: usize, open: &[&str]) {
+    for e in list(root).iter().skip(keep).filter(|e| !open.contains(&e.id.as_str())) {
         remove(root, &e.id);
     }
 }
@@ -224,6 +229,67 @@ pub fn name(root: &Path, id: &str) -> Option<String> {
     created_of(id)?;
     let j = json::parse(&std::fs::read_to_string(root.join(id).join(MANIFEST)).ok()?)?;
     Some(j.get("name")?.str().to_string())
+}
+
+// ---------------------------------------------------------------- a recording
+
+/// What `project.json` says a project is when it is a recording.
+const RECORDING: &str = "recording";
+
+/// `project.json` of a recording named `name` whose file is `path`. `what` is what was done
+/// to it, as the window of a recording writes and reads it.
+pub fn reel_manifest(name: &str, path: &Path, what: &str) -> String {
+    format!("{{\"version\":1,\"kind\":\"{RECORDING}\",\"name\":{},\"path\":{},\n\"recording\":{what}}}\n", quote(name), quote(&path.to_string_lossy()))
+}
+
+/// The file of the recording a project is of, and its `project.json`; None for a picture.
+pub fn recording(root: &Path, id: &str) -> Option<(PathBuf, String)> {
+    created_of(id)?;
+    let text = std::fs::read_to_string(root.join(id).join(MANIFEST)).ok()?;
+    let j = json::parse(&text)?;
+    if j.get("kind").map(|k| k.str()) != Some(RECORDING) {
+        return None;
+    }
+    let path = PathBuf::from(j.get("path")?.str());
+    path.is_absolute().then_some((path, text))
+}
+
+/// The newest project of the recording in the file `path`, if it has one.
+pub fn recording_of(root: &Path, path: &Path) -> Option<String> {
+    list(root).into_iter().find(|e| recording(root, &e.id).is_some_and(|(of, _)| of == path)).map(|e| e.id)
+}
+
+/// A picture made to fit the small picture of a project.
+pub fn small_of(img: &RgbaImage) -> RgbaImage {
+    let k = (THUMB as f32 / img.width().max(img.height()).max(1) as f32).min(1.0);
+    image::imageops::thumbnail(img, ((img.width() as f32 * k).round() as u32).max(1), ((img.height() as f32 * k).round() as u32).max(1))
+}
+
+/// One writing of a recording's project: `project.json`, when it has changed, and the small
+/// picture, when there is one to give it.
+pub struct Reel {
+    pub dir: PathBuf,
+    pub id: String,
+    pub manifest: Option<String>,
+    pub thumb: Option<RgbaImage>,
+}
+
+/// Writes the project of a recording into its folder.
+pub fn write_reel(reel: &Reel) -> Result<(), String> {
+    let err = |e: std::io::Error| e.to_string();
+    std::fs::create_dir_all(&reel.dir).map_err(err)?;
+    if let Some(manifest) = &reel.manifest {
+        write_whole(&reel.dir.join(MANIFEST), manifest.as_bytes()).map_err(err)?;
+    }
+    if let Some(bytes) = reel.thumb.as_ref().and_then(|img| png(img).ok()) {
+        let _ = write_whole(&reel.dir.join(THUMB_FILE), &bytes);
+    }
+    Ok(())
+}
+
+/// The small picture of the project is in its folder.
+pub fn has_thumb(root: &Path, id: &str) -> bool {
+    created_of(id).is_some() && root.join(id).join(THUMB_FILE).is_file()
 }
 
 // ---------------------------------------------------------------- a project
@@ -277,7 +343,7 @@ fn plain(file: &str) -> bool {
     !stem.is_empty() && stem.len() <= 32 && stem.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-fn quote(s: &str) -> String {
+pub(crate) fn quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -344,7 +410,7 @@ fn file_of<'a>(names: &'a [Named], pic: &Arc<Picture>) -> &'a str {
     names.iter().find(|n| matches!(&n.blob, Blob::Pic(p) if Arc::ptr_eq(p, pic))).map(|n| n.file.as_str()).unwrap_or("")
 }
 
-fn shape_text(s: &Shape, names: &[Named]) -> String {
+pub(crate) fn shape_text(s: &Shape, names: &[Named]) -> String {
     match s {
         Shape::Pen { pts: p, color, width } => format!(r#"{{"t":"pen","pts":{},"color":{},"width":{}}}"#, pts(p), col(*color), num(*width)),
         Shape::Highlight { pts: p, color, width } => format!(r#"{{"t":"highlight","pts":{},"color":{},"width":{}}}"#, pts(p), col(*color), num(*width)),
@@ -476,7 +542,7 @@ fn points_of(j: Option<&Json>) -> Option<Vec<P>> {
     v.chunks_exact(2).map(|c| Some([f32_of(c.first())?, f32_of(c.get(1))?])).collect()
 }
 
-fn shape_of(j: &Json, pics: &HashMap<String, Arc<Picture>>) -> Option<Shape> {
+pub(crate) fn shape_of(j: &Json, pics: &HashMap<String, Arc<Picture>>) -> Option<Shape> {
     let g = |k: &str| j.get(k);
     Some(match g("t")?.str() {
         "pen" => Shape::Pen { pts: points_of(g("pts"))?, color: color_of(g("color"))?, width: f32_of(g("width"))? },
@@ -523,6 +589,9 @@ pub fn load(root: &Path, id: &str, settings: &Settings) -> Result<Loaded, String
     let text = std::fs::read_to_string(dir.join(MANIFEST)).map_err(|e| e.to_string())?;
     let j = json::parse(&text).ok_or("project.json is damaged")?;
     let damaged = || "project.json is damaged".to_string();
+    if j.get("kind").is_some_and(|k| k.str() == RECORDING) {
+        return Err("it is a recording, not a picture".into());
+    }
 
     let mut pics: HashMap<String, Arc<Picture>> = HashMap::new();
     let mut names = Vec::new();
@@ -683,6 +752,7 @@ pub fn write(job: &Job) -> Result<(), String> {
 
 enum Msg {
     Save(Box<Job>),
+    Keep(Box<Reel>),
     Flush(mpsc::Sender<()>),
 }
 
@@ -704,6 +774,10 @@ impl Saver {
                         let _ = done_tx.send((job.id.clone(), write(&job)));
                         wake();
                     }
+                    Msg::Keep(reel) => {
+                        let _ = done_tx.send((reel.id.clone(), write_reel(&reel)));
+                        wake();
+                    }
                     Msg::Flush(ack) => {
                         let _ = ack.send(());
                     }
@@ -715,6 +789,11 @@ impl Saver {
 
     pub fn save(&self, job: Job) {
         let _ = self.tx.send(Msg::Save(Box::new(job)));
+    }
+
+    /// Hands the project of a recording over to be written.
+    pub fn keep(&self, reel: Reel) {
+        let _ = self.tx.send(Msg::Keep(Box::new(reel)));
     }
 
     /// Waits until everything handed over so far is written.
@@ -943,7 +1022,7 @@ mod tests {
         assert_eq!(ids(&root), ["1765000300-7-2", "1765000300-7-1", "1765000200-9-0", "1765000100-7-0"]);
         assert_eq!(list(&root)[2].created, 1_765_000_200);
         // the oldest go, but not the one that is open
-        prune(&root, 2, Some("1765000100-7-0"));
+        prune(&root, 2, &["1765000100-7-0"]);
         assert_eq!(ids(&root), ["1765000300-7-2", "1765000300-7-1", "1765000100-7-0"]);
         remove(&root, "1765000300-7-1");
         remove(&root, "../notes");
@@ -987,6 +1066,38 @@ mod tests {
         assert_eq!(stamp(ago(366), now, offset), "06.12.2025 08:17");
         assert_eq!(civil_from_days(days_from_civil(2024, 2, 29)), (2024, 2, 29));
         assert_eq!(civil_from_days(0), (1970, 1, 1));
+    }
+
+    #[test]
+    fn a_recording_is_a_project_that_says_where_its_file_lies() {
+        let root = temp("reel");
+        let film = PathBuf::from(if cfg!(windows) { "C:\\films\\Запись \"1\".mp4" } else { "/films/Запись \"1\".mp4" });
+        let id = "1765000200-7-0";
+        let said = reel_manifest("Запись \"1\"", &film, "{\"length\":5}");
+        write_reel(&Reel { dir: root.join(id), id: id.into(), manifest: Some(said.clone()), thumb: None }).unwrap();
+        // in the list with the pictures, under its name, without a small picture yet
+        assert_eq!(list(&root), [Entry { id: id.into(), created: 1765000200 }]);
+        assert_eq!(name(&root, id).as_deref(), Some("Запись \"1\""));
+        assert!(!has_thumb(&root, id) && thumb(&root, id).is_none());
+        assert_eq!(recording(&root, id), Some((film.clone(), said.clone())));
+        assert_eq!(json::parse(&said).unwrap().get("recording").and_then(|r| r.get("length")), Some(&Json::Num(5.0)));
+        // the small picture comes later, and leaves what the project says as it is
+        let seen = RgbaImage::from_pixel(1200, 600, Rgba([9, 9, 9, 255]));
+        write_reel(&Reel { dir: root.join(id), id: id.into(), manifest: None, thumb: Some(small_of(&seen)) }).unwrap();
+        assert_eq!(thumb(&root, id).map(|t| t.dimensions()), Some((360, 180)));
+        assert_eq!(recording(&root, id), Some((film.clone(), said)));
+        // the newest project of a file is the one to open the file with
+        let newer = "1765000300-7-0";
+        write_reel(&Reel { dir: root.join(newer), id: newer.into(), manifest: Some(reel_manifest("x", &film, "{}")), thumb: None }).unwrap();
+        assert_eq!(recording_of(&root, &film).as_deref(), Some(newer));
+        assert_eq!(recording_of(&root, &film.with_file_name("other.mp4")), None);
+        // it is no picture: the editor is not given a sheet of it, and a picture is no recording
+        assert!(load(&root, id, &Settings::default()).is_err());
+        let doc = Doc { name: "p".into(), location: String::new(), dir: None, created: 1765000400, base: [4, 4], crop: None, sheet: Color32::WHITE, shapes: vec![Shape::Line { a: [0.0, 0.0], b: [1.0, 1.0], color: Color32::RED, width: 1.0 }], settings: Settings::default() };
+        let picture = "1765000400-7-0";
+        write(&Job { dir: root.join(picture), id: picture.into(), manifest: manifest(&doc, &[], &Bg::Keep), names: Vec::new(), doc }).unwrap();
+        assert_eq!(recording(&root, picture), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

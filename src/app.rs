@@ -283,10 +283,22 @@ struct Project {
     saved: String,
 }
 
+/// The recording on the screen as a project of the history: what is done to it is written
+/// there as it is done, and the file of the recording is left as it is.
+struct Film {
+    id: String,
+    /// Which recording of this window it is.
+    serial: u64,
+    /// Its small picture is in its folder.
+    thumbed: bool,
+}
+
 /// A project as the list shows it.
 struct Card {
     name: String,
     tex: Option<TextureHandle>,
+    /// It is a recording, not a picture.
+    film: bool,
 }
 
 /// What the History window asks before it deletes.
@@ -428,6 +440,10 @@ pub struct App {
     /// The window a recording is watched in, and a recording that is to be opened in it.
     video: crate::video_view::State,
     to_watch: Option<PathBuf>,
+    /// The recording on the screen as a project of the history, if the history is kept.
+    film: Option<Film>,
+    /// The project a recording is being opened from: its file, and the project.
+    film_wanted: Option<(PathBuf, String)>,
     /// The picture put aside for the recording on the screen, and which recording that is.
     video_doc: Option<(u64, Aside)>,
     /// Running in the background, as last read or set; `None` where it is not supported.
@@ -574,6 +590,8 @@ impl App {
             rec: Default::default(),
             video: Default::default(),
             to_watch: None,
+            film: None,
+            film_wanted: None,
             video_doc: None,
             bg_prefs: background::supported().then(background::Prefs::load),
             prefs: preferences::Preferences::load(),
@@ -1320,7 +1338,7 @@ impl App {
     /// Opens a project of the history in place of the open picture.
     fn open_project(&mut self, id: &str) {
         let Some(root) = self.history_root.clone() else { return };
-        if self.project.as_ref().is_some_and(|p| p.id == id) {
+        if self.open_ids().contains(&id) {
             return;
         }
         // what is on its way to the folder gets there first: it may be this very project
@@ -1328,6 +1346,21 @@ impl App {
         self.save_project();
         if let Some(s) = &self.saver {
             s.flush();
+        }
+        // a recording is opened from its file, and what was done to it is done to it again
+        // once it is on the screen
+        if let Some((path, _)) = history::recording(&root, id) {
+            if !crate::video_view::AVAILABLE {
+                self.show_toast(tr("Recordings cannot be opened in this version of the program"));
+            } else if !path.is_file() {
+                // its name is enough: the whole way to it does not fit in a line
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.show_toast(trf("The recording is not where it was: {}", &[&name]));
+            } else {
+                self.film_wanted = Some((path.clone(), id.to_string()));
+                self.to_watch = Some(path);
+            }
+            return;
         }
         let history::Loaded { doc, names, bg, next } = match history::load(&root, id, &self.settings) {
             Ok(l) => l,
@@ -1371,12 +1404,75 @@ impl App {
         }
     }
 
+    /// The projects this window has open: the picture, or the recording and the picture that
+    /// was put aside for it.
+    fn open_ids(&self) -> Vec<&str> {
+        let aside = self.video_doc.as_ref().and_then(|d| d.1.project.as_ref());
+        [self.project.as_ref().map(|p| p.id.as_str()), self.film.as_ref().map(|f| f.id.as_str()), aside.map(|p| p.id.as_str())].into_iter().flatten().collect()
+    }
+
+    /// The recording that has come on the screen is a project of the history: the one it
+    /// was opened from, or the one its file has already, or a new one. What the project says
+    /// was done to the recording is done to it again.
+    fn film_attach(&mut self) {
+        self.film = None;
+        let wanted = self.film_wanted.take();
+        let (Some(root), Some(path)) = (self.history_root.clone(), self.video.path().map(|p| p.to_path_buf())) else { return };
+        let known = wanted.filter(|(of, _)| *of == path).map(|(_, id)| id).or_else(|| history::recording_of(&root, &path));
+        let id = match known {
+            Some(id) => {
+                if let Some((_, manifest)) = history::recording(&root, &id) {
+                    self.video.restore(&manifest);
+                }
+                id
+            }
+            None => history::new_id(history::now()),
+        };
+        let thumbed = history::has_thumb(&root, &id);
+        self.film = Some(Film { id, serial: self.video.serial(), thumbed });
+    }
+
+    /// A recording that has just been made is in the history at once, as a picture that is
+    /// taken is: its project says where the file lies and nothing else yet.
+    fn film_made(&mut self, path: &std::path::Path) {
+        let (Some(root), Some(saver)) = (self.history_root.as_ref(), self.saver.as_ref()) else { return };
+        if history::recording_of(root, path).is_some() {
+            return;
+        }
+        let id = history::new_id(history::now());
+        let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let thumb = crate::video_view::first_picture(path).map(|img| history::small_of(&img));
+        saver.keep(history::Reel { dir: root.join(&id), id, manifest: Some(history::reel_manifest(&name, path, "null")), thumb });
+    }
+
+    /// Hands what was done to the recording over to be written to its project: what has
+    /// changed (`ready`: nothing is being changed just now), and what the recording that
+    /// has just left the window had not handed over yet.
+    fn film_keep(&mut self, ready: bool) {
+        let parting = self.video.parting();
+        let (Some(film), Some(root), Some(saver)) = (self.film.as_mut(), self.history_root.as_ref(), self.saver.as_ref()) else { return };
+        let reel = |manifest, thumb| history::Reel { dir: root.join(&film.id), id: film.id.clone(), manifest, thumb };
+        if let Some((_, manifest)) = parting.filter(|(serial, _)| *serial == film.serial) {
+            saver.keep(reel(Some(manifest), None));
+        }
+        if !ready || self.video.serial() != film.serial {
+            return;
+        }
+        let manifest = self.video.kept();
+        // the small picture is the first picture of the recording that comes
+        let thumb = if film.thumbed { None } else { self.video.small().map(|img| history::small_of(&img)) };
+        if manifest.is_some() || thumb.is_some() {
+            saver.keep(reel(manifest, thumb.clone()));
+            film.thumbed |= thumb.is_some();
+        }
+    }
+
     /// Reads the list of the history anew; the oldest projects beyond those kept are deleted.
     fn refresh_history(&mut self) {
         let Some(root) = &self.history_root else { return };
         let mut list = history::list(root);
         if list.len() > history::KEEP {
-            history::prune(root, history::KEEP, self.project.as_ref().map(|p| p.id.as_str()));
+            history::prune(root, history::KEEP, &self.open_ids());
             list = history::list(root);
         }
         self.cards.retain(|id, _| list.iter().any(|e| &e.id == id));
@@ -1396,6 +1492,8 @@ impl App {
                 ctx.request_repaint_after(WAIT.saturating_sub(t.elapsed()).max(std::time::Duration::from_millis(50)));
             }
         }
+        // what is done to a recording is written as soon as the pointer has let go of it
+        self.film_keep(self.drag.is_none() && !ctx.input(|i| i.pointer.any_down()));
         // other windows write to the history too: coming back to this one shows what they did
         let focused = ctx.input(|i| i.focused);
         let back = focused && !self.was_focused;
@@ -1427,6 +1525,9 @@ impl App {
         if id.is_none_or(|id| self.project.as_ref().is_some_and(|p| p.id == id)) {
             self.project = None;
             self.changed_at = None;
+        }
+        if id.is_none_or(|id| self.film.as_ref().is_some_and(|f| f.id == id)) {
+            self.film = None;
         }
         // what is on its way to the folder gets there first, or it would come back
         if let Some(s) = &self.saver {
@@ -1461,7 +1562,7 @@ impl App {
     }
 
     /// The name and the small picture of a project, read the first time it is shown.
-    fn history_card(&mut self, ctx: &egui::Context, id: &str) -> (String, Option<(egui::TextureId, Vec2)>) {
+    fn history_card(&mut self, ctx: &egui::Context, id: &str) -> (String, Option<(egui::TextureId, Vec2)>, bool) {
         if !self.cards.contains_key(id) {
             let Some(root) = &self.history_root else { return Default::default() };
             let name = history::name(root, id).unwrap_or_default();
@@ -1469,10 +1570,11 @@ impl App {
                 let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
                 ctx.load_texture(format!("history-{id}"), ci, egui::TextureOptions::LINEAR)
             });
-            self.cards.insert(id.to_string(), Card { name, tex });
+            let film = history::recording(root, id).is_some();
+            self.cards.insert(id.to_string(), Card { name, tex, film });
         }
         let card = &self.cards[id];
-        (card.name.clone(), card.tex.as_ref().map(|t| (t.id(), t.resolution_vec2())))
+        (card.name.clone(), card.tex.as_ref().map(|t| (t.id(), t.resolution_vec2())), card.film)
     }
 
     // ------------------------------------------------------------ text extraction
@@ -1768,6 +1870,9 @@ impl App {
     /// when the recording has gone on to it.
     fn video_frame(&mut self) {
         if !self.video.open() {
+            // what was done to it last gets to its project first
+            self.film_keep(false);
+            self.film = None;
             self.video_left();
             return;
         }
@@ -1801,6 +1906,10 @@ impl App {
             }
             self.dirty = true;
             self.video_doc = Some((serial, aside));
+            // the recording before this one is written as it was left, and this one is as
+            // its project in the history says
+            self.film_keep(false);
+            self.film_attach();
         }
         if self.video.leaving() {
             // what is begun is finished on the note it was begun on
@@ -1945,6 +2054,7 @@ impl App {
         match event {
             Event::Toast(t) => self.show_toast(t),
             Event::Play(path) => self.to_watch = Some(path),
+            Event::Made(path) => self.film_made(&path),
             // a run that takes a picture of the window keeps it where it is, unless it is
             // told to check just this (`SKRINCHIK_STEP_ASIDE`)
             Event::StepAside if self.shot.is_none() || std::env::var_os("SKRINCHIK_STEP_ASIDE").is_some() => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
@@ -2704,6 +2814,7 @@ impl eframe::App for App {
         // a recording that is going on is ended and its file put in order
         self.rec.finish_now();
         self.video.close();
+        self.film_keep(false);
         self.video_left();
         self.finish_text();
         self.save_project();
@@ -3892,8 +4003,8 @@ impl App {
             if !ui.is_rect_visible(*row) {
                 continue;
             }
-            let current = self.project.as_ref().is_some_and(|p| p.id == e.id);
-            let (name, tex) = self.history_card(&ctx, &e.id);
+            let current = self.open_ids().first() == Some(&e.id.as_str());
+            let (name, tex, film) = self.history_card(&ctx, &e.id);
             let resp = ui.interact(*row, Id::new(("history-row", &e.id)), if current { Sense::hover() } else { Sense::click() });
             let lit = row.shrink2(vec2(4.0, 4.0));
             if current {
@@ -3903,8 +4014,11 @@ impl App {
             }
             let pic = Rect::from_min_size(pos2(row.left() + 10.0, row.center().y - 19.0), vec2(58.0, 38.0));
             paint_thumb(ui, pic, tex, 6);
+            if film {
+                film_mark(ui, pic, 8.0);
+            }
             let x = pic.right() + 10.0;
-            let name = fit_tail(ui, if current { &self.file_name } else { &name }, regular(13.5), row.right() - 12.0 - x);
+            let name = fit_tail(ui, if current && !film { &self.file_name } else { &name }, regular(13.5), row.right() - 12.0 - x);
             ui.painter().text(pos2(x, row.center().y - 9.0), Align2::LEFT_CENTER, name, regular(13.5), TEXT);
             ui.painter().text(pos2(x, row.center().y + 10.0), Align2::LEFT_CENTER, history::stamp(e.created, now, offset), regular(11.5), if current { Color32::from_gray(0xd0) } else { DIM });
             if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -3936,7 +4050,7 @@ impl App {
         let rect = Rect::from_center_size(full.center(), vec2(w, h));
         let (now, offset) = (history::now(), history::local_offset());
         let entries = self.history.clone();
-        let current = self.project.as_ref().map(|p| p.id.clone());
+        let current = self.open_ids().first().map(|id| id.to_string());
         let mut close = false;
         let mut open: Option<String> = None;
         let mut ask: Option<Confirm> = None;
@@ -3986,11 +4100,14 @@ impl App {
                             let card = Rect::from_min_size(pos2(row.left() + k as f32 * (card_w + gap), row.top()), vec2(card_w, card_h));
                             let pic = Rect::from_min_size(card.min, vec2(card_w, pic_h));
                             let is_current = current.as_deref() == Some(e.id.as_str());
-                            let (name, tex) = self.history_card(&ctx, &e.id);
-                            let name = if is_current { self.file_name.clone() } else { name };
+                            let (name, tex, film) = self.history_card(&ctx, &e.id);
+                            let name = if is_current && !film { self.file_name.clone() } else { name };
                             let resp = ui.interact(card, Id::new(("history-card", &e.id)), Sense::click());
                             let over = ui.rect_contains_pointer(card);
                             paint_thumb(ui, pic, tex, 10);
+                            if film {
+                                film_mark(ui, pic, 13.0);
+                            }
                             if is_current {
                                 ui.painter().rect_stroke(pic, CornerRadius::same(10), Stroke::new(2.0, ACCENT), StrokeKind::Inside);
                             } else if over {
@@ -4022,7 +4139,7 @@ impl App {
                     let (yes_w, no_w) = (wide(ui, yes), wide(ui, no));
                     let question = match c {
                         Confirm::Delete(_, name) => trf("Delete “{}” from the history?", &[name]),
-                        Confirm::Clear => trf("Delete all {} pictures from the history? This cannot be undone.", &[&entries.len()]),
+                        Confirm::Clear => trf("Delete all {} pictures and recordings from the history? This cannot be undone.", &[&entries.len()]),
                     };
                     let galley = ui.painter().layout(question, regular(13.0), TEXT, foot.width() - yes_w - no_w - 26.0);
                     ui.painter().galley(pos2(foot.left(), foot.center().y - galley.size().y / 2.0), galley, TEXT);
@@ -4038,7 +4155,7 @@ impl App {
                 None => {
                     let clear = tr("Clear History");
                     let clear_w = if entries.is_empty() { 0.0 } else { wide(ui, clear) };
-                    let note = trf("The newest {} pictures are kept on this computer, with what is drawn on them.", &[&history::KEEP]);
+                    let note = trf("The newest {} pictures and recordings are kept on this computer, with what is drawn on them. The file of a recording stays where it was saved.", &[&history::KEEP]);
                     let galley = ui.painter().layout(note, regular(11.5), DIM, foot.width() - clear_w - 12.0);
                     ui.painter().galley(pos2(foot.left(), foot.center().y - galley.size().y / 2.0), galley, DIM);
                     if !entries.is_empty() && pill_button(ui, Rect::from_min_max(pos2(foot.right() - clear_w, foot.top()), foot.max), Id::new("history-clear"), clear, None, BTN, BTN_HOVER, 15.0).clicked() {
@@ -6625,6 +6742,13 @@ fn paint_thumb(ui: &Ui, r: Rect, tex: Option<(egui::TextureId, Vec2)>, radius: u
     // rounded as the box is where it reaches the corners of the box
     let round = if fit.width() >= r.width() - 1.0 && fit.height() >= r.height() - 1.0 { radius } else { radius.min(3) };
     ui.painter().add(egui::Shape::Rect(egui::epaint::RectShape::filled(fit, CornerRadius::same(round), Color32::WHITE).with_texture(id, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)))));
+}
+
+/// The sign of a recording in the corner of its small picture.
+fn film_mark(ui: &Ui, pic: Rect, radius: f32) {
+    let c = pos2(pic.left() + radius + 4.0, pic.bottom() - radius - 4.0);
+    ui.painter().circle_filled(c, radius, Color32::from_black_alpha(190));
+    icon(ui, c, ic::PLAY, radius * 1.1, Color32::WHITE);
 }
 
 /// Paint the outside of rounded corners with `bg`, making a rectangle look rounded.

@@ -151,7 +151,12 @@ The name is the Russian diminutive of "screenshot".
   panel shows the last ten to go from one to another with a click; the History window
   (Ctrl+H) has them all, sorted by how long ago they were made, and deletes one or all of
   them. The newest 200 are kept, in `history` in the program's data folder (next to the
-  language models, see below).
+  language models, see below). A recording of the screen is in the history too, marked with
+  a small ▶, from the moment it is made or opened: its project keeps what was done to it —
+  the parts, the notes, the frame, the paces — and where its file lies, so that it opens
+  again as it was left. The file itself stays where it was saved and is not copied; deleting
+  the recording from the history leaves the file alone, and a file that was moved or deleted
+  cannot be opened from the history.
 - **Export** — save as PNG, JPEG or WebP, or copy to the clipboard.
 
 ## Requirements
@@ -404,8 +409,15 @@ recording with its pictures made smaller, named after it and its size; every pic
 encoded anew, which takes longer than saving does. **Frame to
 the Editor** takes the picture on the screen, as large as it was recorded and with the notes
 that are on it drawn in, and opens it as a screenshot; it takes the place of the recording in
-the window, so where something was cut or drawn and not saved it says so first and gives the
-picture when it is asked for again.
+the window, and the recording is one click away in the history, as it was left.
+
+**Save** asks where to and under which name, offering the folder of the recording, and writes
+what is left to that file. The recording stays open as it is, with its steps back, so that
+another file can be made of it after a change. What is done to a recording is not lost when
+it is closed without saving: it is kept with the recording in the history (see History
+above) and is there when the recording is opened again, from the history or from its file.
+The times, the notes and the frame are those of this file: a file of the same name with
+another length or other pictures is opened as it is.
 
 ## Keyboard shortcuts
 

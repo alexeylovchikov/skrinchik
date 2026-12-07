@@ -62,6 +62,20 @@ impl Parts {
         Parts { length, least: least.clamp(1, length.max(1)), list: vec![(0, length)], rates: vec![100] }
     }
 
+    /// The parts as they were written down, each with its pace: None if they are not parts
+    /// a recording this long can have.
+    pub fn kept(length: u64, least: u64, parts: &[(u64, u64, u32)]) -> Option<Parts> {
+        let whole = Parts::whole(length, least);
+        let mut end = 0;
+        for &(a, b, rate) in parts {
+            if a < end || b > length || b < a.saturating_add(whole.least) || !RATES.contains(&rate) {
+                return None;
+            }
+            end = b;
+        }
+        (!parts.is_empty()).then(|| Parts { list: parts.iter().map(|p| (p.0, p.1)).collect(), rates: parts.iter().map(|p| p.2).collect(), ..whole })
+    }
+
     pub fn list(&self) -> &[Part] {
         &self.list
     }
@@ -304,6 +318,24 @@ mod tests {
             back.push(n);
         }
         assert_eq!((back.len(), back[0], back[99]), (100, 249, 150));
+    }
+
+    #[test]
+    fn parts_that_were_written_down_are_taken_back_only_if_they_can_be() {
+        let mut parts = Parts::whole(1000, 10);
+        parts.split(400);
+        parts.split(700);
+        parts.remove(1);
+        parts.set_rate(1, 200);
+        let written: Vec<(u64, u64, u32)> = parts.list().iter().enumerate().map(|(i, p)| (p.0, p.1, parts.rate(i))).collect();
+        assert_eq!(Parts::kept(1000, 10, &written), Some(parts));
+        // none, one over another, past the end, too short, at a pace there is not
+        assert_eq!(Parts::kept(1000, 10, &[]), None);
+        assert_eq!(Parts::kept(1000, 10, &[(0, 500, 100), (400, 900, 100)]), None);
+        assert_eq!(Parts::kept(1000, 10, &[(0, 1001, 100)]), None);
+        assert_eq!(Parts::kept(1000, 10, &[(0, 5, 100)]), None);
+        assert_eq!(Parts::kept(1000, 10, &[(500, 400, 100)]), None);
+        assert_eq!(Parts::kept(1000, 10, &[(0, 1000, 300)]), None);
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub struct State;
 pub enum Event {
     Toast(String),
     Play(std::path::PathBuf),
+    Made(std::path::PathBuf),
     StepAside,
     ComeBack,
 }
