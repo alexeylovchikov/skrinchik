@@ -44,6 +44,35 @@ pub fn paced(pace: &[Paced], from: u64, to: u64) -> u64 {
     ((to - from) as f64 + other).round().max(0.0) as u64
 }
 
+/// What is made of the mouse pointer while a part is played: whether a light is shone on it,
+/// and how many times larger (in hundredths) the picture is shown around it. 100 is the
+/// picture as it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Follow {
+    pub light: bool,
+    pub zoom: u32,
+}
+
+impl Default for Follow {
+    fn default() -> Self {
+        Follow { light: false, zoom: 100 }
+    }
+}
+
+/// How many times larger a part can be shown around the pointer.
+pub const ZOOMS: [u32; 4] = [100, 150, 200, 300];
+
+/// A part in which something is made of the pointer, as those who make the pictures need it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Followed {
+    pub part: Part,
+    pub light: bool,
+    pub zoom: u32,
+    /// Whether the part that is played just before it, and the one just after it, is shown
+    /// larger too: the picture then stays large from one into the other.
+    pub joins: (bool, bool),
+}
+
 /// The parts of one recording, as the time line shows them. Two parts may touch (that is a
 /// recording cut in two with nothing taken out) but never overlap, and none is shorter than
 /// `least`. Each has a pace of its own.
@@ -54,12 +83,14 @@ pub struct Parts {
     list: Vec<Part>,
     /// How fast each part is played, in hundredths.
     rates: Vec<u32>,
+    /// What is made of the pointer in each part.
+    follows: Vec<Follow>,
 }
 
 impl Parts {
     /// The whole recording as one part.
     pub fn whole(length: u64, least: u64) -> Parts {
-        Parts { length, least: least.clamp(1, length.max(1)), list: vec![(0, length)], rates: vec![100] }
+        Parts { length, least: least.clamp(1, length.max(1)), list: vec![(0, length)], rates: vec![100], follows: vec![Follow::default()] }
     }
 
     /// The parts as they were written down, each with its pace: None if they are not parts
@@ -73,7 +104,7 @@ impl Parts {
             }
             end = b;
         }
-        (!parts.is_empty()).then(|| Parts { list: parts.iter().map(|p| (p.0, p.1)).collect(), rates: parts.iter().map(|p| p.2).collect(), ..whole })
+        (!parts.is_empty()).then(|| Parts { list: parts.iter().map(|p| (p.0, p.1)).collect(), rates: parts.iter().map(|p| p.2).collect(), follows: vec![Follow::default(); parts.len()], ..whole })
     }
 
     pub fn list(&self) -> &[Part] {
@@ -104,6 +135,29 @@ impl Parts {
             }
             _ => false,
         }
+    }
+
+    /// What is made of the pointer in part `i`.
+    pub fn follow(&self, i: usize) -> Follow {
+        self.follows.get(i).copied().unwrap_or_default()
+    }
+
+    /// Makes something else of the pointer in part `i`, and says whether it is something else.
+    pub fn set_follow(&mut self, i: usize, follow: Follow) -> bool {
+        match self.follows.get_mut(i) {
+            Some(now) if *now != follow && ZOOMS.contains(&follow.zoom) => {
+                *now = follow;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The parts in which something is made of the pointer.
+    pub fn followed(&self) -> Vec<Followed> {
+        let large = |i: Option<usize>| i.is_some_and(|i| self.follow(i).zoom > 100);
+        let all = self.list.iter().zip(&self.follows).enumerate().filter(|(_, (_, f))| **f != Follow::default());
+        all.map(|(i, (part, f))| Followed { part: *part, light: f.light, zoom: f.zoom, joins: (large(i.checked_sub(1)), large(Some(i + 1))) }).collect()
     }
 
     /// The parts that are not played as they were recorded, each with its pace.
@@ -141,8 +195,9 @@ impl Parts {
         }
         let mut list = self.list.clone();
         list.splice(i..=i, [(from, time), (time, to)]);
-        // both halves go on at the pace of the whole
+        // both halves go on at the pace of the whole, and with the pointer as in the whole
         self.rates.insert(i, self.rates[i]);
+        self.follows.insert(i, self.follows[i]);
         self.change(list)
     }
 
@@ -154,6 +209,7 @@ impl Parts {
         let mut list = self.list.clone();
         list.remove(i);
         self.rates.remove(i);
+        self.follows.remove(i);
         self.change(list)
     }
 
@@ -318,6 +374,27 @@ mod tests {
             back.push(n);
         }
         assert_eq!((back.len(), back[0], back[99]), (100, 249, 150));
+    }
+
+    #[test]
+    fn what_is_made_of_the_pointer_goes_with_its_part() {
+        let mut p = Parts::whole(1000, 10);
+        assert!(p.followed().is_empty());
+        let large = Follow { light: true, zoom: 200 };
+        assert!(p.set_follow(0, large) && !p.set_follow(0, large) && !p.set_follow(3, large));
+        // a size that is not one of those offered is not taken
+        assert!(!p.set_follow(0, Follow { light: true, zoom: 170 }));
+        // both halves of a part that is cut in two keep it, and stay large from one into the other
+        assert!(p.split(400) && p.split(700));
+        assert_eq!(p.followed(), [(0, 400), (400, 700), (700, 1000)].map(|part| Followed { part, light: true, zoom: 200, joins: (part.0 > 0, part.1 < 1000) }));
+        // only a light in the middle one: its neighbours are large up to it and from it on
+        assert!(p.set_follow(1, Follow { light: true, zoom: 100 }));
+        assert_eq!(p.followed().iter().map(|f| (f.zoom, f.joins)).collect::<Vec<_>>(), [(200, (false, false)), (100, (true, true)), (200, (false, false))]);
+        // taken out, the two that are left follow one another
+        assert!(p.remove(1));
+        assert_eq!(p.followed().iter().map(|f| (f.part, f.joins)).collect::<Vec<_>>(), [((0, 400), (false, true)), ((700, 1000), (true, false))]);
+        assert!(p.set_follow(0, Follow::default()));
+        assert_eq!(p.followed().iter().map(|f| (f.part, f.joins)).collect::<Vec<_>>(), [((700, 1000), (false, false))]);
     }
 
     #[test]

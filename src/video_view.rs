@@ -15,7 +15,8 @@
 //! is never changed.
 
 use crate::codec;
-use crate::cuts::{Part, Parts, RATES, Steps};
+use crate::cuts::{Follow, Followed, Part, Parts, RATES, Steps, ZOOMS};
+use crate::follow::{LIGHT, Scene, Trail, light_radius};
 use crate::history;
 use crate::i18n::{tr, trf};
 use crate::json::Json;
@@ -97,7 +98,9 @@ impl Edit {
             })
             .collect();
         let crop = self.crop.map_or("null".to_string(), |c| format!("[{},{},{},{}]", c[0], c[1], c[2], c[3]));
-        format!("{{\"size\":[{},{}],\"length\":{length},\"parts\":[{}],\"crop\":{crop},\n\"notes\":[\n{}\n]}}", size[0], size[1], parts.join(","), notes.join(",\n"))
+        // for each part, whether a light is shone on the pointer and how large it is shown
+        let follow: Vec<String> = (0..self.parts.list().len()).map(|i| self.parts.follow(i)).map(|f| format!("[{},{}]", f.light as u8, f.zoom)).collect();
+        format!("{{\"size\":[{},{}],\"length\":{length},\"parts\":[{}],\"follow\":[{}],\"crop\":{crop},\n\"notes\":[\n{}\n]}}", size[0], size[1], parts.join(","), follow.join(","), notes.join(",\n"))
     }
 
     /// What a project says was done to its recording, if that is a recording with pictures
@@ -128,7 +131,22 @@ impl Edit {
                 framed(Some([c[0], c[1], c[2], c[3]]), size)
             }
         };
-        Some(Edit { parts: Parts::kept(length, least, &parts)?, notes: Notes::kept(length, least, notes.collect::<Option<_>>()?)?, crop })
+        let mut parts = Parts::kept(length, least, &parts)?;
+        // a project written before anything was made of the pointer says nothing of it
+        if let Some(follow) = j.get("follow") {
+            let follow = follow.items();
+            if follow.len() != parts.list().len() {
+                return None;
+            }
+            for (i, f) in follow.iter().enumerate() {
+                let f = list(Some(f), 2)?;
+                if f[0] > 1 || !ZOOMS.iter().any(|z| *z as u64 == f[1]) {
+                    return None;
+                }
+                parts.set_follow(i, Follow { light: f[0] == 1, zoom: f[1] as u32 });
+            }
+        }
+        Some(Edit { parts, notes: Notes::kept(length, least, notes.collect::<Option<_>>()?)?, crop })
     }
 }
 
@@ -157,6 +175,7 @@ fn framed(frame: Option<[i32; 4]>, [width, height]: [u32; 2]) -> Option<[u32; 4]
 enum Ask {
     Crop,
     Speed,
+    Pointer,
 }
 
 /// What is chosen on the time line: a note by its number, or a part by its place.
@@ -176,6 +195,14 @@ struct Showing {
     /// None when the window only shows what it looks like, for the pictures of the program.
     player: Option<Player>,
     texture: Option<TextureHandle>,
+    /// Which picture of the recording that is.
+    shown: Option<usize>,
+    /// The part of the picture that was last painted over the frame, larger than it is,
+    /// and that frame: left, top, width, height in pixels of the picture.
+    large: Option<([f32; 4], [f32; 4])>,
+    /// Where the mouse pointer is in each picture, if the recording says so: what can be
+    /// made of the pointer is made from this.
+    trail: Option<Trail>,
     /// The picture on the screen, kept (not copied: the texture is made of the same one) for
     /// the colour picker to take colours from.
     pixels: Option<std::sync::Arc<egui::ColorImage>>,
@@ -336,7 +363,7 @@ fn free_file(dir: &Path, name: &str, kind: &str) -> PathBuf {
 /// The first picture of the recording in the file `path`, for its small picture in the
 /// history; None if it cannot be had (no codec, no recording of this program).
 pub fn first_picture(path: &Path) -> Option<image::RgbaImage> {
-    crate::export::picture(path, 0, None, None).ok()
+    crate::export::picture(path, 0, None, None, &[]).ok()
 }
 
 /// The path with `.mp4` (or whatever `kind` is) after its name, whatever the name ends in.
@@ -383,6 +410,9 @@ pub enum Event {
     /// The list of the paces a part can be played at is asked for: its bottom left corner
     /// belongs here.
     SpeedMenu(Pos2),
+    /// The list of what can be made of the mouse pointer in a part is asked for: its bottom
+    /// left corner belongs here.
+    PointerMenu(Pos2),
     /// The frame of the pictures is to be set, or, while it is being set, left as it was.
     Crop,
     /// What is left of the recording is to be written to a file, as a recording or as the
@@ -399,7 +429,8 @@ impl Showing {
         // no part and no note is shorter than a tenth of a second, or than one picture
         let least = (scale / 10).max(grid);
         let edit = Edit { parts: Parts::whole(length, least), notes: Notes::new(length, least), crop: None };
-        Showing { serial: serial(), path, size, player, texture: None, pixels: None, hold: None, sent: None, pretend, grid, edit, steps: Steps::default(), picked: None, out: Vec::new(), stale: true, begun: None, chosen: None, follow: 0, saving: None, stored: None, menu: false, framed: None, framing: false, ask: None }
+        let trail = player.as_ref().and_then(|p| p.trail());
+        Showing { serial: serial(), path, size, player, texture: None, shown: None, large: None, trail, pixels: None, hold: None, sent: None, pretend, grid, edit, steps: Steps::default(), picked: None, out: Vec::new(), stale: true, begun: None, chosen: None, follow: 0, saving: None, stored: None, menu: false, framed: None, framing: false, ask: None }
     }
 
     /// Where the recording stands, how long it is, whether it plays, and how many units of
@@ -466,7 +497,13 @@ impl Showing {
     /// Something is cut off or out, played at another pace, drawn over the recording or left
     /// out of its pictures: there is a new recording to save.
     fn changed(&self) -> bool {
-        self.edit.parts.cuts() || !self.edit.parts.pace().is_empty() || !self.edit.notes.is_empty() || self.edit.crop.is_some()
+        self.edit.parts.cuts() || !self.edit.parts.pace().is_empty() || !self.edit.notes.is_empty() || self.edit.crop.is_some() || !self.followed().is_empty()
+    }
+
+    /// The parts in which something is made of the mouse pointer; none in a recording that
+    /// does not say where its pointer is.
+    fn followed(&self) -> Vec<Followed> {
+        if self.trail.is_some() { self.edit.parts.followed() } else { Vec::new() }
     }
 
     /// The part whose pace the button shows and sets: the one that is chosen, or else the
@@ -487,7 +524,7 @@ impl Showing {
     /// How the pictures and their times are changed on the way to a file: the frame, the
     /// pace of the parts, and `size` if they are made smaller.
     fn change(&self, size: Option<[usize; 2]>) -> Change {
-        Change { crop: self.edit.crop.map(|c| c.map(|v| v as usize)), size, pace: self.edit.parts.pace() }
+        Change { crop: self.edit.crop.map(|c| c.map(|v| v as usize)), size, pace: self.edit.parts.pace(), follow: self.followed() }
     }
 }
 
@@ -670,22 +707,99 @@ impl State {
         }
     }
 
-    /// Paints the picture of the recording into `rect`, under what is drawn over it.
+    /// What is made of the pointer in the part that is chosen, or else in the one the
+    /// recording stands in: whether a light is shone on it, and how many times larger (in
+    /// hundredths) the picture is shown around it. None where nothing can be made of it:
+    /// the recording does not say where its pointer is.
+    pub fn pointer(&self) -> Option<(bool, u32)> {
+        let sh = self.showing.as_ref()?;
+        sh.trail.as_ref()?;
+        sh.paced_part().map(|i| sh.edit.parts.follow(i)).map(|f| (f.light, f.zoom))
+    }
+
+    /// How many times larger a part can be shown around the pointer.
+    pub fn zooms(&self) -> &'static [u32] {
+        &ZOOMS
+    }
+
+    /// Makes that of the pointer in that part.
+    pub fn set_pointer(&mut self, light: bool, zoom: u32) {
+        let Some(sh) = self.showing.as_mut() else { return };
+        if sh.saving.is_some() || sh.trail.is_none() {
+            return;
+        }
+        let Some(i) = sh.paced_part() else { return };
+        let before = sh.edit.clone();
+        if sh.edit.parts.set_follow(i, Follow { light, zoom }) {
+            sh.steps.remember(before);
+            sh.begun = None;
+        }
+    }
+
+    /// Paints the picture of the recording into `rect`, under what is drawn over it: the
+    /// whole picture, and over the frame that is kept of it what is shown there when the
+    /// picture is shown larger around the pointer.
     pub fn picture(&mut self, painter: &egui::Painter, rect: Rect, ppp: f32) {
         let Some(sh) = self.showing.as_mut() else { return };
-        if let Some(p) = &sh.player {
-            p.set_view((rect.width() * ppp).round() as usize, (rect.height() * ppp).round() as usize);
+        let (size, followed) = (sh.size.map(|v| v as usize), sh.followed());
+        let frame = sh.edit.crop.map(|c| c.map(|v| v as usize));
+        let mut view = crate::follow::View::default();
+        if let Some(trail) = sh.trail.as_ref().filter(|_| !followed.is_empty()) {
+            let scene = Scene::new(trail, &followed, frame, size, sh.times().3);
+            view = scene.view(sh.seen());
+            // the light falls on the pointer of the picture that is on the screen
+            if let Some(at) = view.light.and(sh.shown).and_then(|i| trail.time_of(i)).and_then(|t| trail.at(t)) {
+                view.light = Some(at);
+            }
         }
-        if let Some(t) = &sh.texture {
-            painter.image(t.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        // while the frame is being set the whole picture is to be seen as it is
+        if sh.framing {
+            view.camera = None;
+        }
+        let [left, top, wide, high] = frame.unwrap_or([0, 0, size[0], size[1]]).map(|v| v as f32);
+        sh.large = view.camera.map(|c| (c, [left, top, wide, high]));
+        // shown larger, it is painted from as many more pixels
+        let by = view.camera.map_or(1.0, |c| wide / c[2].max(1.0));
+        if let Some(p) = &sh.player {
+            p.set_view((rect.width() * ppp * by).round() as usize, (rect.height() * ppp * by).round() as usize);
+        }
+        let Some(t) = &sh.texture else { return };
+        let all = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        painter.image(t.id(), rect, all, Color32::WHITE);
+        // a pixel of the picture on the screen, and a place in the picture there
+        let per = rect.width() / size[0].max(1) as f32;
+        let place = |x: f32, y: f32| pos2(rect.left() + x * per, rect.top() + y * rect.height() / size[1].max(1) as f32);
+        let (colour, radius) = (Color32::from_rgba_unmultiplied(LIGHT[0], LIGHT[1], LIGHT[2], LIGHT[3]), light_radius(size) * per);
+        match view.camera {
+            None => {
+                if let Some([x, y]) = view.light {
+                    painter.circle_filled(place(x, y), radius, colour);
+                }
+            }
+            Some([x, y, w, h]) => {
+                let kept = Rect::from_min_max(place(left, top), place(left + wide, top + high));
+                let painter = painter.with_clip_rect(painter.clip_rect().intersect(kept));
+                let part = Rect::from_min_max(pos2(x / size[0] as f32, y / size[1] as f32), pos2((x + w) / size[0] as f32, (y + h) / size[1] as f32));
+                painter.image(t.id(), kept, part, Color32::WHITE);
+                if let Some([lx, ly]) = view.light {
+                    painter.circle_filled(pos2(kept.left() + (lx - x) * by * per, kept.top() + (ly - y) * kept.height() / h.max(1.0)), radius * by, colour);
+                }
+            }
         }
     }
 
     /// The colour of the picture on the screen at a place in it: how far across and how far
     /// down, the whole being one.
     pub fn colour_at(&self, across: f32, down: f32) -> Option<Color32> {
-        let image = self.showing.as_ref()?.pixels.as_ref()?;
+        let sh = self.showing.as_ref()?;
+        let image = sh.pixels.as_ref()?;
         let [w, h] = image.size();
+        // where the picture is shown larger, the place shows another place of it
+        let [wide, high] = sh.size.map(|v| v.max(1) as f32);
+        let (across, down) = match sh.large {
+            Some((c, f)) if (f[0]..f[0] + f[2]).contains(&(across * wide)) && (f[1]..f[1] + f[3]).contains(&(down * high)) => ((c[0] + (across * wide - f[0]) / f[2] * c[2]) / wide, (c[1] + (down * high - f[1]) / f[3] * c[3]) / high),
+            _ => (across, down),
+        };
         let at = |part: f32, of: usize| ((part * of as f32) as usize).min(of.saturating_sub(1));
         image.pixels().get(at(down, h) * w + at(across, w)).copied()
     }
@@ -818,8 +932,22 @@ impl State {
         sh.ask = match what {
             "crop" => Some(Ask::Crop),
             "speed" => Some(Ask::Speed),
+            "pointer" => Some(Ask::Pointer),
             _ => None,
         };
+        if what == "pointer" {
+            // a pointer that goes across the picture, with a light on it in one part and
+            // the picture twice as large around it
+            let (w, h) = (sample.width() as f32, sample.height() as f32);
+            let spot = |i: u64| Some(((w * (0.25 + 0.5 * (i as f32 / 2490.0))) as i16, (h * (0.62 - 0.3 * (i as f32 / 2490.0))) as i16));
+            sh.trail = Some(Trail::new((0..83 * 30).map(|i| i * second / 30).collect(), (0..83 * 30).map(spot).collect()));
+            for at in [20 * second, 46 * second] {
+                sh.edit.parts.split(at);
+            }
+            sh.edit.parts.set_follow(1, Follow { light: true, zoom: 200 });
+            sh.edit.parts.set_follow(2, Follow { light: true, zoom: 100 });
+            sh.picked = Some(Pick::Part(1));
+        }
         if what == "crop" {
             let (w, h) = (sample.width(), sample.height());
             sh.edit.crop = framed(Some([(w as f32 * 0.42) as i32, (h as f32 * 0.06) as i32, (w as f32 * 0.54) as i32, (h as f32 * 0.72) as i32]), [w, h]);
@@ -977,7 +1105,7 @@ impl State {
             let drawn = crate::render::annotate(&shapes, [0, 0, w as i32, h as i32], Color32::TRANSPARENT);
             Layer::new(drawn.data(), drawn.width() as usize, drawn.height() as usize)
         });
-        match crate::export::picture(&sh.path, time, note.as_ref(), sh.edit.crop.map(|c| c.map(|v| v as usize))) {
+        match crate::export::picture(&sh.path, time, note.as_ref(), sh.edit.crop.map(|c| c.map(|v| v as usize)), &sh.followed()) {
             Ok(image) => {
                 let name = |path: &Path, of: fn(&Path) -> Option<&std::ffi::OsStr>| of(path).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 // named after the recording and the time it is of
@@ -1040,6 +1168,7 @@ impl State {
         if let Some(player) = &sh.player {
             if let Some(frame) = player.take_frame() {
                 let image = std::sync::Arc::new(egui::ColorImage::new(frame.size, frame.pixels));
+                sh.shown = Some(frame.index);
                 sh.pixels = Some(image.clone());
                 match &mut sh.texture {
                     Some(t) => t.set(image, TextureOptions::LINEAR),
@@ -1227,7 +1356,10 @@ impl State {
                 let rate = sh.edit.parts.rate(i);
                 let takes = tenths((part.1 - part.0) * 100 / rate.max(1) as u64, scale);
                 let words = if rate == 100 { takes } else { format!("{} · {takes}", times(rate)) };
-                paint_strip(strip_of(lane, part), if picked { KEPT_PICKED } else { KEPT }, picked, None, words, Color32::from_rgb(0x0c, 0x2a, 0x1c), 7);
+                // and a sign where something is made of the pointer in it
+                let follow = if sh.trail.is_some() { sh.edit.parts.follow(i) } else { Follow::default() };
+                let glyph = if follow.zoom > 100 { Some(ic::MAGNIFYING_GLASS_PLUS) } else if follow.light { Some(ic::CURSOR_CLICK) } else { None };
+                paint_strip(strip_of(lane, part), if picked { KEPT_PICKED } else { KEPT }, picked, glyph, words, Color32::from_rgb(0x0c, 0x2a, 0x1c), 7);
             }
             // where the recording stands
             let head = x_of(at).round();
@@ -1381,7 +1513,7 @@ impl State {
         // while something is written they have nothing to do, and Cancel takes their place
         let mut tools_right = area.left();
         if !saving {
-            let tools = group(ui, area.left() + 12.0, 4);
+            let tools = group(ui, area.left() + 12.0, 5);
             tools_right = tools.right();
             let can_split = !framing && in_note.map_or_else(|| sh.edit.parts.clone().split(cut_at), |id| sh.edit.notes.splits(id, cut_at));
             if button(ui, pos2(tools.left() + 24.0, row_y), "video-split", ic::SCISSORS, can_split, tr("Cut in Two Here (S)")) {
@@ -1409,6 +1541,15 @@ impl State {
             painter.text(pace.center(), Align2::CENTER_CENTER, times(rate), bold(12.5), colour);
             if resp.clicked() || (sh.ask == Some(Ask::Speed) && part.is_some()) {
                 event = Some(Event::SpeedMenu(pos2(tools.left(), tools.top() - 6.0)));
+            }
+            // what is made of the mouse pointer in that part: a light on it, the picture
+            // larger around it. Only a recording that says where its pointer is has this
+            let follow = part.filter(|_| sh.trail.is_some()).map(|i| sh.edit.parts.follow(i));
+            let hint = if sh.trail.is_some() { tr("Pointer: Highlight and Zoom") } else { tr("This recording does not say where the pointer is: only recordings made with this version or a later one do") };
+            let pointer = Rect::from_center_size(pos2(tools.left() + 160.0, row_y), vec2(32.0, 32.0));
+            let on = follow.is_some_and(|f| f != Follow::default());
+            if round_icon_button(ui, pointer, Id::new("video-pointer"), ic::CURSOR_CLICK, 18.0, on, None, follow.is_some() && !framing).on_hover_text(hint).clicked() || (sh.ask == Some(Ask::Pointer) && follow.is_some()) {
+                event = Some(Event::PointerMenu(pos2(tools.left(), tools.top() - 6.0)));
             }
             sh.ask = None;
         }
@@ -1530,7 +1671,8 @@ impl State {
                 // the time line and the clock go on between two pictures of a still screen,
                 // and a note comes and goes at its time
                 let pixels = (area.width() * ctx.pixels_per_point()).max(1.0) as u64;
-                let most = if sh.edit.notes.is_empty() { 100 } else { 33 };
+                // and the picture gets larger and moves with the pointer
+                let most = if sh.edit.notes.is_empty() && sh.followed().is_empty() { 100 } else { 33 };
                 ctx.request_repaint_after(std::time::Duration::from_millis((length * 1000 / scale / pixels).clamp(33, most)));
             }
         } else if let Some(to) = go {
@@ -1828,6 +1970,7 @@ mod tests {
             assert!(sh.edit.parts.split(at * PRETEND_SCALE));
         }
         assert!(sh.edit.parts.remove(1) && sh.edit.parts.set_rate(1, 200));
+        assert!(sh.edit.parts.set_follow(0, Follow { light: true, zoom: 100 }) && sh.edit.parts.set_follow(2, Follow { light: false, zoom: 300 }));
         sh.edit.crop = framed(Some([10, 20, 301, 201]), sh.size);
         let before = sh.edit.clone();
         // nothing while the pointer holds something on the time line
@@ -1854,7 +1997,14 @@ mod tests {
         // a project that is damaged, or of a recording of another length or with other
         // pictures, leaves the recording as it was opened
         let (mut other, _) = window(0);
-        for damaged in [kept.replace("\"length\":", "\"length\":1"), kept.replace("\"size\":[", "\"size\":[1"), kept.replace("\"parts\":[[0,", "\"parts\":[[7,7,100],[0,"), kept.replace("\"t\":\"text\"", "\"t\":\"none\""), kept[..kept.len() / 2].to_string(), String::new()] {
+        // one that was written before anything was made of the pointer says nothing of it
+        let (mut older, _) = window(0);
+        let from = kept.find("\"follow\":").unwrap();
+        let old = format!("{}{}", &kept[..from], &kept[kept[from..].find("\"crop\"").unwrap() + from..]);
+        assert!(older.restore(&old));
+        let sh = showing(&mut older);
+        assert!(sh.edit.parts.list() == before.parts.list() && sh.edit.parts.followed().is_empty() && sh.edit.parts.rate(1) == 200);
+        for damaged in [kept.replace("\"follow\":[[1,100],", "\"follow\":["), kept.replace("\"follow\":[[1,100]", "\"follow\":[[2,100]"), kept.replace("[0,300]", "[0,250]"), kept.replace("\"length\":", "\"length\":1"), kept.replace("\"size\":[", "\"size\":[1"), kept.replace("\"parts\":[[0,", "\"parts\":[[7,7,100],[0,"), kept.replace("\"t\":\"text\"", "\"t\":\"none\""), kept[..kept.len() / 2].to_string(), String::new()] {
             assert!(!other.restore(&damaged), "{damaged}");
             assert!(!showing(&mut other).changed());
         }
@@ -2018,6 +2168,44 @@ mod tests {
         state.set_speed(400);
         assert!(showing(&mut state).edit.parts.pace().is_empty());
         assert_eq!((times(100), times(200), times(50), times(75), times(150), times(400)), ("1×".into(), "2×".into(), "0.5×".into(), "0.75×".into(), "1.5×".into(), "4×".into()));
+    }
+
+    #[test]
+    fn something_is_made_of_the_pointer_only_where_the_recording_says_where_it_is() {
+        let (mut state, _) = window(0);
+        // a recording that says nothing of its pointer: nothing to set, nothing to save
+        assert_eq!(state.pointer(), None);
+        state.set_pointer(true, 200);
+        let sh = showing(&mut state);
+        assert!(!sh.changed() && !sh.steps.can_undo() && sh.followed().is_empty());
+        // even if its project says something was: that is of another file
+        sh.edit.parts.set_follow(0, Follow { light: true, zoom: 200 });
+        assert!(!sh.changed() && sh.change(None).follow.is_empty());
+        sh.edit.parts.set_follow(0, Follow::default());
+        // one that does
+        sh.trail = Some(Trail::new(vec![0], vec![Some((5, 5))]));
+        assert_eq!(state.pointer(), Some((false, 100)));
+        state.set_pointer(true, 200);
+        assert_eq!(state.pointer(), Some((true, 200)));
+        // a size that is not offered is not taken, and what is set again is no step
+        state.set_pointer(true, 170);
+        state.set_pointer(true, 200);
+        let sh = showing(&mut state);
+        assert!(sh.changed() && sh.steps.can_undo());
+        assert_eq!(sh.change(None).follow, [Followed { part: (0, 83 * PRETEND_SCALE), light: true, zoom: 200, joins: (false, false) }]);
+        // it is of the part that is chosen, or of the one the recording stands in
+        assert!(sh.edit.parts.split(40 * PRETEND_SCALE));
+        sh.picked = Some(Pick::Part(1));
+        state.set_pointer(false, 100);
+        assert_eq!(state.pointer(), Some((false, 100)));
+        showing(&mut state).picked = None;
+        assert_eq!(state.pointer(), Some((true, 200)));
+        // one step back for each change
+        let sh = showing(&mut state);
+        assert!(sh.step(false));
+        assert_eq!(sh.followed().len(), 2);
+        assert!(sh.step(false) && !sh.step(false));
+        assert!(sh.followed().is_empty() && !sh.changed());
     }
 
     #[test]

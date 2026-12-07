@@ -22,7 +22,6 @@ pub struct Frame {
     pub size: [usize; 2],
     pub pixels: Vec<Color32>,
     /// Which picture of the recording it is.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub index: usize,
 }
 
@@ -129,6 +128,11 @@ impl Player {
         let (m, s) = (movie.clone(), shared.clone());
         let thread = std::thread::Builder::new().name("player".into()).spawn(move || run(&m, file, decoder, &s, &wake)).map_err(|e| Unopened::Failed(e.to_string()))?;
         Ok(Player { movie, shared, thread: Some(thread) })
+    }
+
+    /// Where the mouse pointer is in each picture, if the recording says so.
+    pub fn trail(&self) -> Option<crate::follow::Trail> {
+        crate::follow::Trail::of(&self.movie)
     }
 
     /// The size of the pictures of the recording.
@@ -495,6 +499,12 @@ pub(crate) mod tests {
     /// Records the test recording: `w` by `h`, each picture with a square of its own grey in
     /// the middle of the same stripes.
     pub(crate) fn record(path: &Path, w: usize, h: usize) {
+        record_with(path, w, h, None);
+    }
+
+    /// The same, the recording saying that the mouse pointer is at `pointer` in every one of
+    /// its pictures, if one is given.
+    pub(crate) fn record_with(path: &Path, w: usize, h: usize, pointer: Option<(i16, i16)>) {
         let mut enc = Encoder::new(w, h, 30.0).unwrap();
         let (mut yuv, mut writer) = (Yuv::default(), None);
         for (i, tick) in TICKS.into_iter().enumerate() {
@@ -511,9 +521,14 @@ pub(crate) mod tests {
             assert_eq!(p.key, i % KEY_EVERY == 0);
             let writer = writer.get_or_insert_with(|| {
                 let (sps, pps) = enc.parameter_sets().unwrap();
-                Writer::create(path, Track { width: w as u32, height: h as u32, timescale: 30000, sps: sps.to_vec(), pps: pps.to_vec(), created: 0 }).unwrap()
+                let mut writer = Writer::create(path, Track { width: w as u32, height: h as u32, timescale: 30000, sps: sps.to_vec(), pps: pps.to_vec(), created: 0 }).unwrap();
+                if pointer.is_some() {
+                    writer.tell_pointer();
+                }
+                writer
             });
             writer.push(&p.data, tick * 1000, p.key).unwrap();
+            writer.pointer(pointer);
         }
         writer.unwrap().finish(END * 1000).unwrap();
     }

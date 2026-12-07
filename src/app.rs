@@ -132,6 +132,8 @@ enum Pop {
     Export,
     /// How fast a part of the recording in the window is played.
     Speed,
+    /// What is made of the mouse pointer in a part of the recording in the window.
+    Pointer,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
@@ -2095,6 +2097,7 @@ impl App {
             Some(Event::NeedsCodec) => self.rec.ask_for_codec(),
             Some(Event::ExportMenu(at)) => self.toggle_pop(Pop::Export, at),
             Some(Event::SpeedMenu(at)) => self.toggle_pop(Pop::Speed, at),
+            Some(Event::PointerMenu(at)) => self.toggle_pop(Pop::Pointer, at),
             // the frame that is kept of the pictures is set with the frame of the sheet
             Some(Event::Crop) => self.toggle_crop(),
             // a picture of the recording takes its place, as a screenshot would
@@ -5235,7 +5238,7 @@ impl App {
         // the list of a button in the bottom row opens above it
         let area = match pop {
             Pop::Export => area.pivot(Align2::RIGHT_BOTTOM),
-            Pop::Speed => area.pivot(Align2::LEFT_BOTTOM),
+            Pop::Speed | Pop::Pointer => area.pivot(Align2::LEFT_BOTTOM),
             _ => area,
         };
         let resp = area.show(&ctx, |ui| {
@@ -5525,6 +5528,25 @@ impl App {
                                 close = true;
                                 self.video.set_speed(*rate);
                             }
+                        }
+                    }
+                    Pop::Pointer => {
+                        // a light on the pointer or not, and how large the picture is shown
+                        // around it: the list stays open, for both can be set
+                        if let Some((light, zoom)) = self.video.pointer() {
+                            let zooms: Vec<(u32, String)> = self.video.zooms().iter().map(|z| (*z, if *z == 100 { tr("No Zoom").to_string() } else { trf("Zoom {}", &[&crate::video_view::times(*z)]) })).collect();
+                            ui.set_width(menu_width(ui, zooms.iter().map(|(_, label)| (label.as_str(), "")).chain([(tr("Highlight the Pointer"), "")]), 26.0, 180.0));
+                            if menu_item_icon(ui, if light { ic::CHECK } else { "" }, tr("Highlight the Pointer"), "") {
+                                self.video.set_pointer(!light, zoom);
+                            }
+                            ui.separator();
+                            for (z, label) in &zooms {
+                                if menu_item_icon(ui, if zoom == *z { ic::CHECK } else { "" }, label, "") {
+                                    self.video.set_pointer(light, *z);
+                                }
+                            }
+                        } else {
+                            close = true;
                         }
                     }
                     Pop::Context => {

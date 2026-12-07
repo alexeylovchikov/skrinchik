@@ -62,7 +62,8 @@ The name is the Russian diminutive of "screenshot".
   asks where to and writes what is left, with the notes drawn into the pictures, to a new
   file; the recording itself stays as it is, and stays open to be worked on further. **Crop**, beside the scissors, sets the frame that
   is kept of the pictures, and the button next to it plays a part faster or slower, from half
-  to four times its pace. **Export**, in the bottom row, makes a GIF of what is left, or a
+  to four times its pace. The button with the pointer shines a light on the mouse pointer in
+  a part, or shows the picture larger around it. **Export**, in the bottom row, makes a GIF of what is left, or a
   smaller copy of it, or hands the picture on the screen to the editor as a screenshot. See
   [Screen recording](#screen-recording).
 - **Backgrounds** — none, a solid colour, a gradient (linear, radial or conic) or an image,
@@ -153,7 +154,7 @@ The name is the Russian diminutive of "screenshot".
   them. The newest 200 are kept, in `history` in the program's data folder (next to the
   language models, see below). A recording of the screen is in the history too, marked with
   a small ▶, from the moment it is made or opened: its project keeps what was done to it —
-  the parts, the notes, the frame, the paces — and where its file lies, so that it opens
+  the parts, the notes, the frame, the paces, what is made of the pointer — and where its file lies, so that it opens
   again as it was left. The file itself stays where it was saved and is not copied; deleting
   the recording from the history leaves the file alone, and a file that was moved or deleted
   cannot be opened from the history.
@@ -326,9 +327,12 @@ first time you extract text with no model on the computer, that window opens by 
 
 Linux only for now. The screen is recorded as H.264 video in an MP4 file, which plays
 everywhere. The pictures come from the system through the screen-sharing portal and
-PipeWire, so it works on Wayland; the mouse pointer is in the picture where the system can
-draw it there. A screen larger than 3840×2160 is recorded at half its size. Sound is not
-recorded.
+PipeWire, so it works on Wayland. Where the system can tell of the mouse pointer beside the
+pictures (GNOME and KDE do), Skrinchik draws the pointer into them itself and writes down
+where it is in every picture, which is what the light on the pointer and the larger picture
+around it are made from afterwards (see below); where it cannot, the system draws the
+pointer into the pictures, and nothing more can be made of it. A screen larger than
+3840×2160 is recorded at half its size. Sound is not recorded.
 
 **The codec is not part of Skrinchik.** H.264 is covered by patents, and whoever hands out
 an encoder answers for them. So the program has no encoder of its own: on the first recording
@@ -396,8 +400,27 @@ and changes nothing else in them, so they are still copied as they are: a part a
 was recorded with thirty pictures a second has a hundred and twenty a second in the file,
 and a player shows as many of them as it has time for.
 
+The button with the **pointer** sets what is made of the mouse pointer in the part that is
+chosen, or else in the one the recording stands in; its list stays open, for both things can
+be set. **Highlight the Pointer** shines a soft yellow light on it. **Zoom** shows the
+picture 1.5, 2 or 3 times larger around it: the picture gets larger over the first half
+second of the part and smaller again over the last, and in between follows the pointer
+without shaking with every move of the hand, never showing anything outside the frame that
+is kept. Two parts in a row that are both shown larger stay large from one into the other.
+Cut the recording in two with the scissors to do this to a stretch of it; the strip of a
+part shows a sign for it. What is drawn over the recording is not made larger: it lies on
+the picture as on a pane of glass. The window shows all of it as it will be saved, and
+**Save**, a GIF, a smaller copy and the frame for the editor come out the same; only the
+pictures of such a part are encoded anew, and a picture that stands still while it gets
+larger is written once for each thirtieth of a second of that. All of this needs a
+recording that says where its pointer is: one made with this version or a later one, on a
+system that tells of the pointer beside the pictures. In any other recording the button is
+grey. Clicks are not shown: the system does not tell of them. A file made by **Save** has
+the pointer and what was made of it in its pictures, and does not say where the pointer is.
+
 **Export** makes other things of the recording as it is in the window, with what is cut out
-left out, the notes drawn in, the pictures cut to the frame and the parts at their pace,
+left out, the notes drawn in, the pictures cut to the frame, the parts at their pace and the
+pointer as it is shown,
 whether or not that was saved; the recording stays open and is not changed. The same list
 opens the file in another program and shows it in its folder. For a GIF or a smaller copy
 it is asked where the file goes, as for **Save**, with a name beside the recording offered. A **GIF** is as large as the

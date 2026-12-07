@@ -13,7 +13,8 @@ use crate::codec::{Decoder, Yuv};
 use crate::cuts::{Part, merged, paced};
 use crate::movie::{Movie, Unreadable};
 use crate::overlay::Layer;
-use crate::trim::{Change, Failed, Job, stretches};
+use crate::follow::{Scene, Trail};
+use crate::trim::{Change, Failed, Job, makes};
 use egui::Color32;
 use std::borrow::Cow;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -113,6 +114,53 @@ pub fn crop(src: &Yuv, [x, y, w, h]: [usize; 4], out: &mut Yuv) {
     }
 }
 
+/// Makes the part `camera` of a picture (left, top, width, height, which need not be whole
+/// pixels) fill its frame `[left, top, width, height]` (all even, inside the picture): what
+/// lies in that part is shown larger, each pixel mixed from the four it falls between. The
+/// rest of the picture stays as it is. `spare` is memory to work in.
+pub fn zoom(yuv: &mut Yuv, camera: [f32; 4], [x, y, w, h]: [usize; 4], spare: &mut Yuv) {
+    let (sw, sh) = (yuv.width, yuv.height);
+    let (y_len, c_len) = (sw * sh, sw / 2 * (sh / 2));
+    if yuv.data.len() < y_len + 2 * c_len || x + w > sw || y + h > sh || w < 2 || h < 2 || camera.iter().any(|v| !v.is_finite()) || camera[2] <= 0.0 || camera[3] <= 0.0 {
+        return;
+    }
+    spare.data.clone_from(&yuv.data);
+    let (ys, cs) = yuv.data.split_at_mut(y_len);
+    zoom_plane(&spare.data[..y_len], (sw, sh), ys, [x, y, w, h], camera);
+    let (us, vs) = cs.split_at_mut(c_len);
+    let half = camera.map(|v| v / 2.0);
+    zoom_plane(&spare.data[y_len..y_len + c_len], (sw / 2, sh / 2), us, [x / 2, y / 2, w / 2, h / 2], half);
+    zoom_plane(&spare.data[y_len + c_len..], (sw / 2, sh / 2), vs, [x / 2, y / 2, w / 2, h / 2], half);
+}
+
+fn zoom_plane(src: &[u8], (sw, sh): (usize, usize), dst: &mut [u8], [x, y, w, h]: [usize; 4], camera: [f32; 4]) {
+    // for each pixel along a side of the frame: the pixel of the picture before the place
+    // it shows, and how far on from that one the place is, of 256
+    let along = |n: usize, from: f32, long: f32, most: usize| -> Vec<(usize, u32)> {
+        (0..n)
+            .map(|i| {
+                let at = (from + (i as f32 + 0.5) * long / n as f32 - 0.5).clamp(0.0, (most - 1) as f32);
+                let before = (at as usize).min(most - 1);
+                (before, ((at - before as f32) * 256.0) as u32)
+            })
+            .collect()
+    };
+    if sw == 0 || sh == 0 {
+        return;
+    }
+    let (across, down) = (along(w, camera[0], camera[2], sw), along(h, camera[1], camera[3], sh));
+    for (row, &(r, g)) in down.iter().enumerate() {
+        let (upper, lower) = (&src[r * sw..][..sw], &src[(r + 1).min(sh - 1) * sw..][..sw]);
+        let out = &mut dst[(y + row) * sw + x..][..w];
+        for (o, &(c, f)) in out.iter_mut().zip(&across) {
+            let next = (c + 1).min(sw - 1);
+            let top = upper[c] as u32 * (256 - f) + upper[next] as u32 * f;
+            let bottom = lower[c] as u32 * (256 - f) + lower[next] as u32 * f;
+            *o = ((top * (256 - g) + bottom * g + (1 << 15)) >> 16) as u8;
+        }
+    }
+}
+
 // ------------------------------------------------------------ the pictures of a recording
 
 fn unreadable(e: Unreadable) -> Failed {
@@ -169,11 +217,16 @@ impl Reel {
 
 /// The picture of the recording `from` that is on the screen at `time` (in units of its
 /// track), as large as it was recorded, with `note` drawn on it; only the `frame` of it, if
-/// one is given.
-pub fn picture(from: &Path, time: u64, note: Option<&Layer>, frame: Option<[usize; 4]>) -> Result<image::RgbaImage, Failed> {
+/// one is given, and with what is made of the pointer in the parts `follow`.
+pub fn picture(from: &Path, time: u64, note: Option<&Layer>, frame: Option<[usize; 4]>, follow: &[crate::cuts::Followed]) -> Result<image::RgbaImage, Failed> {
     let mut reel = Reel::open(from)?;
     let mut yuv = Yuv::default();
     reel.picture(reel.movie.at_time(time), &mut yuv, None)?;
+    if let Some(trail) = Trail::of(&reel.movie).filter(|_| !follow.is_empty()) {
+        let kept = (Change { crop: frame, ..Change::default() }).frame(yuv.width, yuv.height)?;
+        let scene = Scene::new(&trail, follow, kept, [yuv.width, yuv.height], reel.movie.track.timescale as u64);
+        scene.apply(&scene.view(time), &mut yuv, scene.light().as_ref(), &mut Yuv::default());
+    }
     if let Some(note) = note {
         note.lay(&mut yuv);
     }
@@ -438,7 +491,12 @@ fn write_gif(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], ch
     // the times a picture of the GIF may come at: so many a second, counted from its start
     let tick = (reel.movie.track.timescale as u64 / GIF_RATE).max(1);
     let mut out = Gif::new(std::io::BufWriter::new(std::fs::File::create(to)?), size[0], size[1])?;
-    let (mut whole, mut yuv, mut framed, mut small, mut pixels) = (Yuv::default(), Yuv::default(), Yuv::default(), Yuv::default(), Vec::new());
+    let (mut whole, mut yuv, mut framed, mut small, mut spare, mut pixels) = (Yuv::default(), Yuv::default(), Yuv::default(), Yuv::default(), Yuv::default(), Vec::new());
+    // what is made of the pointer, if the recording says where it is
+    let trail = if change.follow.is_empty() { None } else { Trail::of(&reel.movie) };
+    let scale = reel.movie.track.timescale as u64;
+    let scene = trail.as_ref().map(|t| Scene::new(t, &change.follow, frame, [reel.movie.track.width as usize, reel.movie.track.height as usize], scale));
+    let light = scene.as_ref().and_then(|s| s.light());
     // how long the parts written so far are: where the next one starts in the GIF
     let mut written = 0;
     for (start, end, first, last) in kept {
@@ -446,9 +504,10 @@ fn write_gif(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], ch
             // the picture is decoded in any case: the next one is made from it
             reel.picture(i, &mut whole, Some(job))?;
             let (from, to) = (reel.movie.pictures[i].time.max(start), reel.movie.pictures.get(i + 1).map_or(length, |p| p.time).min(end));
-            let makes = stretches(from, to, notes);
-            for (n, &(at, note)) in makes.iter().enumerate() {
-                let until = makes.get(n + 1).map_or(to, |next| next.0);
+            let makes = makes(from, to, notes, scene.as_ref(), &change.pace, scale);
+            for (n, made) in makes.iter().enumerate() {
+                let (at, note) = (made.at, made.note);
+                let until = makes.get(n + 1).map_or(to, |next| next.at);
                 // it is seen in the GIF from the first of those times it is on the screen at
                 // (at the pace of the part, counted from its start)
                 let then = |at: u64| written + paced(&change.pace, start, at);
@@ -456,15 +515,20 @@ fn write_gif(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], ch
                 if a >= b {
                     continue;
                 }
-                // the note is drawn on a copy: the picture may be shown again with another
-                let picture = match note {
-                    Some(note) => {
-                        (yuv.width, yuv.height) = (whole.width, whole.height);
-                        yuv.data.clone_from(&whole.data);
-                        notes[note].1.lay(&mut yuv);
-                        &yuv
+                // what is drawn or changed is so on a copy: the picture may be shown again
+                // with another note, or with the pointer made something else of
+                let picture = if made.drawn() {
+                    (yuv.width, yuv.height) = (whole.width, whole.height);
+                    yuv.data.clone_from(&whole.data);
+                    if let Some(scene) = &scene {
+                        scene.apply(&made.view, &mut yuv, light.as_ref(), &mut spare);
                     }
-                    None => &whole,
+                    if let Some(note) = note {
+                        notes[note].1.lay(&mut yuv);
+                    }
+                    &yuv
+                } else {
+                    &whole
                 };
                 let picture = match frame {
                     Some(frame) => {
@@ -728,7 +792,7 @@ mod tests {
         let pace = vec![((0, 35_000), 200)];
         for (crop, size) in [(Some([100, 80, 120, 80]), None), (Some([100, 80, 120, 80]), Some([60, 40])), (None, None)] {
             let name = format!("{crop:?} at {size:?}");
-            gif(&from, &to, &[(0, END * 1000)], &notes, &Change { crop, size, pace: pace.clone() }, &Job::default()).unwrap();
+            gif(&from, &to, &[(0, END * 1000)], &notes, &Change { crop, size, pace: pace.clone(), ..Change::default() }, &Job::default()).unwrap();
             let frames = played(&std::fs::read(&to).unwrap());
             // 17.5 and 40 thirtieths of a second: twenty tenths, the last one begun
             assert_eq!(frames.iter().map(|f| f.0).sum::<u32>(), 2000, "{name}");
@@ -756,15 +820,57 @@ mod tests {
             assert_eq!(tenth, 20, "{name}");
         }
         // one picture of it, cut to the frame
-        let image = picture(&from, 50_500, Some(&notes[0].1), Some([100, 80, 120, 80])).unwrap();
+        let image = picture(&from, 50_500, Some(&notes[0].1), Some([100, 80, 120, 80]), &[]).unwrap();
         assert_eq!(image.dimensions(), (120, 80));
         assert!(image.get_pixel(60, 40).0[..3].iter().all(|v| v.abs_diff(light) <= 8) && image.get_pixel(16, 8).0[0] > 150);
         let i = TICKS.iter().rposition(|t| *t <= 50).unwrap();
         assert!(image.get_pixel(25, 40).0[..3].iter().all(|v| v.abs_diff(grey(i)) <= 8), "{:?}", image.get_pixel(25, 40));
         // a frame the pictures do not have
-        assert!(picture(&from, 0, None, Some([100, 80, 400, 80])).is_err());
+        assert!(picture(&from, 0, None, Some([100, 80, 400, 80]), &[]).is_err());
         assert!(gif(&from, &to, &[(0, END * 1000)], &[], &Change { crop: Some([1, 0, 20, 20]), ..Change::default() }, &Job::default()).is_err());
         let _ = std::fs::remove_dir_all(from.parent().unwrap());
+    }
+
+    #[test]
+    fn a_part_of_a_picture_is_made_to_fill_its_frame() {
+        // brightness that grows by ten from each pixel to the next, colour by row
+        let (w, h) = (16usize, 8usize);
+        let mut yuv = Yuv { width: w, height: h, data: Vec::new() };
+        yuv.data.extend((0..w * h).map(|i| (i % w * 10) as u8));
+        yuv.data.extend((0..w * h / 4).map(|i| (i / (w / 2) * 40) as u8));
+        yuv.data.extend((0..w * h / 4).map(|i| 200 - (i / (w / 2) * 40) as u8));
+        let before = yuv.data.clone();
+        let mut spare = Yuv::default();
+        // the whole picture as its own part is the picture
+        zoom(&mut yuv, [0.0, 0.0, 16.0, 8.0], [0, 0, 16, 8], &mut spare);
+        assert_eq!(yuv.data, before);
+        // the middle half each way, twice as large: half as steep, around the same middle
+        zoom(&mut yuv, [4.0, 2.0, 8.0, 4.0], [0, 0, 16, 8], &mut spare);
+        let row: Vec<u8> = yuv.data[3 * w..4 * w].to_vec();
+        assert!(row.windows(2).all(|p| p[1] >= p[0] && p[1] - p[0] <= 5), "{row:?}");
+        assert!(row[0].abs_diff(38) <= 1 && row[15].abs_diff(112) <= 1 && row[7].abs_diff(73) <= 1, "{row:?}");
+        // the colour of the two rows in the middle, from the top to the bottom
+        let us: Vec<u8> = (0..h / 2).map(|r| yuv.data[w * h + r * (w / 2)]).collect();
+        assert!(us[0].abs_diff(30) <= 1 && us[3].abs_diff(90) <= 1 && us.windows(2).all(|p| p[1] >= p[0]), "{us:?}");
+        // into a frame that is not the whole picture: what lies outside it stays
+        yuv.data.clone_from(&before);
+        zoom(&mut yuv, [8.0, 2.0, 4.0, 2.0], [4, 2, 8, 4], &mut spare);
+        for y in 0..h {
+            for x in 0..w {
+                let inside = (4..12).contains(&x) && (2..6).contains(&y);
+                if inside {
+                    assert!((78..=122).contains(&yuv.data[y * w + x]), "at {x}, {y}: {}", yuv.data[y * w + x]);
+                } else {
+                    assert_eq!(yuv.data[y * w + x], before[y * w + x], "at {x}, {y}");
+                }
+            }
+        }
+        // a part or a frame that is not one changes nothing
+        yuv.data.clone_from(&before);
+        zoom(&mut yuv, [0.0, 0.0, 0.0, 4.0], [0, 0, 16, 8], &mut spare);
+        zoom(&mut yuv, [0.0, 0.0, f32::NAN, 4.0], [0, 0, 16, 8], &mut spare);
+        zoom(&mut yuv, [0.0, 0.0, 8.0, 4.0], [8, 0, 16, 8], &mut spare);
+        assert_eq!(yuv.data, before);
     }
 
     #[test]
@@ -799,7 +905,7 @@ mod tests {
         let note = boxed(w, h, (w / 2 - 20, h / 2 - 20, w / 2 + 20, h / 2 + 20), 250);
         // between key pictures, on a picture that stays, on the first and on the last
         for (tick, drawn) in [(36, true), (20, false), (0, false), (END - 1, true), (69, false)] {
-            let image = picture(&from, tick * 1000 + 500, drawn.then_some(&note), None).unwrap();
+            let image = picture(&from, tick * 1000 + 500, drawn.then_some(&note), None, &[]).unwrap();
             assert_eq!(image.dimensions(), (w as u32, h as u32));
             let i = TICKS.iter().rposition(|t| *t <= tick).unwrap();
             let see = |x: u32| image.get_pixel(x, h as u32 / 2).0;
@@ -807,7 +913,7 @@ mod tests {
             assert!(near(see(w as u32 / 2), if drawn { 250 } else { grey(i) }), "the middle at {tick}: {:?}", see(w as u32 / 2));
             assert!(near(see(131), grey(i)), "beside the note at {tick}: {:?}", see(131));
         }
-        assert!(picture(&from.with_file_name("none.mp4"), 0, None, None).is_err());
+        assert!(picture(&from.with_file_name("none.mp4"), 0, None, None, &[]).is_err());
         let _ = std::fs::remove_dir_all(from.parent().unwrap());
     }
 }

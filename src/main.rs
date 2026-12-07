@@ -12,6 +12,8 @@ mod cover;
 mod export;
 #[cfg(target_os = "linux")]
 mod cuts;
+#[cfg(target_os = "linux")]
+mod follow;
 mod heal;
 mod history;
 mod i18n;

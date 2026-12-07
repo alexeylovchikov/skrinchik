@@ -32,6 +32,7 @@ pub enum Event {
     NeedsCodec,
     ExportMenu(egui::Pos2),
     SpeedMenu(egui::Pos2),
+    PointerMenu(egui::Pos2),
     Crop,
     SaveAs { name: String, dir: Option<std::path::PathBuf>, export: Option<Export> },
     Picture { image: image::RgbaImage, name: String, from: String },
@@ -109,6 +110,16 @@ impl State {
     }
 
     pub fn set_speed(&mut self, _rate: u32) {}
+
+    pub fn pointer(&self) -> Option<(bool, u32)> {
+        None
+    }
+
+    pub fn zooms(&self) -> &'static [u32] {
+        &[]
+    }
+
+    pub fn set_pointer(&mut self, _light: bool, _zoom: u32) {}
 
     pub fn open_outside(&self, _folder: bool) -> Option<Event> {
         None
