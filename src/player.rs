@@ -465,7 +465,7 @@ pub(crate) mod tests {
     fn movie_of(times: &[(u64, bool)]) -> Movie {
         let track = Track { width: 64, height: 48, timescale: 30000, sps: vec![1], pps: vec![1], created: 0 };
         let pictures = times.iter().map(|&(time, key)| crate::movie::Picture { at: 0, size: 0, time, duration: 1000, key }).collect();
-        Movie { track, pictures }
+        Movie { track, pictures, spots: None }
     }
 
     #[test]

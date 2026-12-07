@@ -7,6 +7,7 @@
 
 use crate::codec::{self, Yuv};
 use crate::i18n::{tr, trf};
+use crate::overlay::Layer;
 use crate::{mp4, pipewire};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -112,7 +113,8 @@ struct Slot {
 
 #[derive(Default)]
 struct Waiting {
-    picture: Option<(Yuv, Instant)>,
+    /// The picture, when it was taken in and where the pointer is in it.
+    picture: Option<(Yuv, Instant, mp4::Spot)>,
     /// Pictures that were encoded: their memory is used again.
     spare: Vec<Yuv>,
     /// When the last picture was taken in.
@@ -121,6 +123,118 @@ struct Waiting {
     target: Option<(usize, usize, usize)>,
     /// The pictures are over, and why if something went wrong.
     ended: Option<Option<String>>,
+    /// The pictures come without the mouse pointer, which is told of beside them and drawn
+    /// into them here: where it is in each picture is then known, and written down.
+    apart: bool,
+    /// The newest picture as it came, without the pointer: a pointer that moves over a
+    /// screen that stays the same is drawn on it again.
+    clean: Option<Yuv>,
+    /// The pointer as it was last told of, the look it is drawn with, and what of it the
+    /// last picture taken in shows.
+    pointer: Option<pipewire::Pointer>,
+    sprite: Option<Sprite>,
+    drawn: Option<pipewire::Pointer>,
+}
+
+impl Waiting {
+    fn too_soon(&self, now: Instant) -> bool {
+        self.picture.is_some() || self.taken.is_some_and(|t| now.duration_since(t) < MIN_GAP)
+    }
+
+    /// Whether the pointer has moved, gone or changed its look since it was last drawn.
+    fn stale(&self) -> bool {
+        match (&self.pointer, &self.drawn) {
+            (Some(p), Some(d)) => p.shown != d.shown || (p.shown && ((p.x, p.y) != (d.x, d.y) || !Arc::ptr_eq(&p.look, &d.look))),
+            (Some(p), None) => p.shown,
+            _ => false,
+        }
+    }
+
+    /// Makes the picture that waits out of the newest one that came and the pointer as it
+    /// is now. Whether there was one to make it of.
+    fn compose(&mut self, now: Instant) -> bool {
+        let Some(clean) = self.clean.take() else { return false };
+        if !self.apart {
+            (self.picture, self.taken) = (Some((clean, now, None)), Some(now));
+            return true;
+        }
+        let mut out = self.spare.pop().unwrap_or_default();
+        (out.width, out.height) = (clean.width, clean.height);
+        out.data.clear();
+        out.data.extend_from_slice(&clean.data);
+        self.clean = Some(clean);
+        let scale = self.target.map_or(1, |t| t.2).max(1);
+        let mut spot = None;
+        if let Some(p) = self.pointer.as_ref().filter(|p| p.shown) {
+            let (x, y) = (p.x.div_euclid(scale as i32), p.y.div_euclid(scale as i32));
+            if !self.sprite.as_ref().is_some_and(|s| s.scale == scale && Arc::ptr_eq(&s.look, &p.look)) {
+                self.sprite = Some(Sprite::new(&p.look, scale));
+            }
+            if let Some(sprite) = &mut self.sprite {
+                sprite.draw(&mut out, x, y);
+            }
+            let near = |v: i32| v.clamp(-0x4000, 0x4000) as i16;
+            spot = Some((near(x), near(y)));
+        }
+        self.drawn = self.pointer.clone();
+        (self.picture, self.taken) = (Some((out, now, spot)), Some(now));
+        true
+    }
+}
+
+/// The look of the pointer made ready to be drawn into pictures of the recording.
+struct Sprite {
+    look: Arc<pipewire::Look>,
+    /// How many times smaller than the screen the recording is, and the look with it.
+    scale: usize,
+    rgba: Vec<u8>,
+    width: usize,
+    height: usize,
+    hot: (i32, i32),
+    /// A picture holds colour once for every four pixels: the look is made ready apart for
+    /// each of the four ways its corner can fall among them, when it first falls so.
+    layers: [Option<Option<Layer>>; 4],
+}
+
+impl Sprite {
+    fn new(look: &Arc<pipewire::Look>, scale: usize) -> Sprite {
+        let (width, height) = (look.width.div_ceil(scale), look.height.div_ceil(scale));
+        let mut rgba = vec![0u8; width * height * 4];
+        // each pixel is the mean of those of the look that it stands for
+        for (i, out) in rgba.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (i % width * scale, i / width * scale);
+            let mut sum = [0usize; 4];
+            for (dx, dy) in (0..scale * scale).map(|n| (n % scale, n / scale)).filter(|(dx, dy)| x + dx < look.width && y + dy < look.height) {
+                for (s, v) in sum.iter_mut().zip(&look.rgba[((y + dy) * look.width + x + dx) * 4..][..4]) {
+                    *s += *v as usize;
+                }
+            }
+            for (o, s) in out.iter_mut().zip(sum) {
+                *o = ((s + scale * scale / 2) / (scale * scale)) as u8;
+            }
+        }
+        let hot = (look.hot.0.div_euclid(scale as i32), look.hot.1.div_euclid(scale as i32));
+        Sprite { look: look.clone(), scale, rgba, width, height, hot, layers: [None, None, None, None] }
+    }
+
+    /// Draws the pointer with its point at `(x, y)` of the picture.
+    fn draw(&mut self, yuv: &mut Yuv, x: i32, y: i32) {
+        let (left, top) = (x - self.hot.0, y - self.hot.1);
+        let (odd_x, odd_y) = (left.rem_euclid(2) as usize, top.rem_euclid(2) as usize);
+        let (rgba, width, height) = (&self.rgba, self.width, self.height);
+        let layer = self.layers[odd_y * 2 + odd_x].get_or_insert_with(|| {
+            // the look on a sheet with even sides, a pixel in from the corner where it falls so
+            let (w, h) = (width + 2 & !1, height + 2 & !1);
+            let mut sheet = vec![0u8; w * h * 4];
+            for row in 0..height {
+                sheet[((row + odd_y) * w + odd_x) * 4..][..width * 4].copy_from_slice(&rgba[row * width * 4..][..width * 4]);
+            }
+            Layer::new(&sheet, w, h)
+        });
+        if let Some(layer) = layer {
+            layer.lay_at(yuv, (left - odd_x as i32) as isize, (top - odd_y as i32) as isize);
+        }
+    }
 }
 
 impl Slot {
@@ -128,23 +242,31 @@ impl Slot {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Takes in a picture as it comes from the system, unless it comes too soon.
-    fn offer(&self, raw: &pipewire::Raw) {
+    /// Takes in a picture as it comes from the system, and what the system says of the
+    /// pointer beside it, unless they come too soon. A pointer that moved comes without a
+    /// picture when the screen is as it was.
+    fn offer(&self, raw: Option<&pipewire::Raw>, pointer: Option<&pipewire::Pointer>) {
         let now = Instant::now();
-        let (target, mut yuv) = {
-            let mut w = self.lock();
-            if w.picture.is_some() || w.taken.is_some_and(|t| now.duration_since(t) < MIN_GAP) {
-                return;
-            }
-            let target = *w.target.get_or_insert_with(|| codec::target(raw.width, raw.height));
-            (target, w.spare.pop().unwrap_or_default())
-        };
-        codec::convert(raw.data, raw.width, raw.height, raw.stride, raw.bgr, target, &mut yuv);
         let mut w = self.lock();
-        w.picture = Some((yuv, now));
-        w.taken = Some(now);
-        drop(w);
-        self.ready.notify_one();
+        if let (true, Some(p)) = (w.apart, pointer) {
+            w.pointer = Some(p.clone());
+        }
+        // what is left out now is drawn a little later, if nothing newer comes: see `take`
+        if w.too_soon(now) || (raw.is_none() && !w.stale()) {
+            return;
+        }
+        if let Some(raw) = raw {
+            let target = *w.target.get_or_insert_with(|| codec::target(raw.width, raw.height));
+            let mut yuv = w.clean.take().or_else(|| w.spare.pop()).unwrap_or_default();
+            drop(w);
+            codec::convert(raw.data, raw.width, raw.height, raw.stride, raw.bgr, target, &mut yuv);
+            w = self.lock();
+            w.clean = Some(yuv);
+        }
+        if w.compose(now) {
+            drop(w);
+            self.ready.notify_one();
+        }
     }
 
     fn end(&self, why: Option<String>) {
@@ -153,17 +275,22 @@ impl Slot {
     }
 
     /// The picture that waits, waiting for one up to `wait`; and whether the pictures are over.
-    fn take(&self, wait: Duration) -> (Option<(Yuv, Instant)>, Option<Option<String>>) {
+    fn take(&self, wait: Duration) -> (Option<(Yuv, Instant, mp4::Spot)>, Option<Option<String>>) {
         let mut w = self.lock();
         if w.picture.is_none() && w.ended.is_none() {
             w = self.ready.wait_timeout(w, wait).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        // the pointer came to rest where it was told of too soon to be drawn
+        let now = Instant::now();
+        if w.ended.is_none() && w.stale() && !w.too_soon(now) {
+            w.compose(now);
         }
         (w.picture.take(), w.ended.clone())
     }
 
     fn give_back(&self, yuv: Yuv) {
         let mut w = self.lock();
-        if w.spare.len() < 2 {
+        if w.spare.len() < 3 {
             w.spare.push(yuv);
         }
     }
@@ -205,6 +332,7 @@ enum NoSource {
 fn open_source(slot: &Arc<Slot>) -> Result<Source, NoSource> {
     // For automated checks: moving stripes in place of a screen, with no system dialog.
     if std::env::var_os("SKRINCHIK_FAKE_CAPTURE").is_some() {
+        slot.lock().apart = true;
         let off = Arc::new(AtomicBool::new(false));
         let (slot, off2) = (slot.clone(), off.clone());
         std::thread::spawn(move || pattern(&slot, &off2));
@@ -212,15 +340,17 @@ fn open_source(slot: &Arc<Slot>) -> Result<Source, NoSource> {
     }
     // For checks as well: a stream that is already shared, by its PipeWire node.
     let node = std::env::var("SKRINCHIK_RECORD_NODE").ok().and_then(|v| v.parse::<u32>().ok());
-    let (shared, node, remote) = match node {
-        Some(node) => (None, node, None),
+    let (shared, node, remote, apart) = match node {
+        // such a stream has the pointer in its pictures unless it tells of it beside them
+        Some(node) => (None, node, None, true),
         None => {
-            let (shared, node, remote) = share()?;
-            (Some(shared), node, Some(remote))
+            let (shared, node, remote, apart) = share()?;
+            (Some(shared), node, Some(remote), apart)
         }
     };
+    slot.lock().apart = apart;
     let (on_frame, on_end) = (slot.clone(), slot.clone());
-    let stream = pipewire::Stream::open(remote, node, Box::new(move |raw| on_frame.offer(raw)), Box::new(move |why| on_end.end(why)));
+    let stream = pipewire::Stream::open(remote, node, Box::new(move |raw, pointer| on_frame.offer(raw, pointer)), Box::new(move |why| on_end.end(why)));
     match stream {
         Ok(stream) => Ok(Source { stream: Some(stream), shared, pattern: None }),
         Err(e) => {
@@ -233,25 +363,30 @@ fn open_source(slot: &Arc<Slot>) -> Result<Source, NoSource> {
 }
 
 /// Asks the system to share a screen or a window: it shows its dialog to choose which. Gives
-/// the session, the PipeWire node of the pictures and the connection to read them through.
-fn share() -> Result<(Shared, u32, std::os::fd::OwnedFd), NoSource> {
+/// the session, the PipeWire node of the pictures, the connection to read them through, and
+/// whether the mouse pointer is told of beside the pictures and not drawn into them.
+fn share() -> Result<(Shared, u32, std::os::fd::OwnedFd, bool), NoSource> {
     use ashpd::desktop::ResponseError;
     use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
     let res: Result<_, ashpd::Error> = pollster::block_on(async {
         let proxy = Screencast::new().await?;
         let session = proxy.create_session(Default::default()).await?;
-        // what this system can share, and the mouse pointer drawn into the pictures if it can
+        // what this system can share, and the mouse pointer told of beside the pictures if it
+        // can do that (the program draws it then, and knows where it is), in them if not
         let kinds = proxy.available_source_types().await.unwrap_or(SourceType::MONITOR) & (SourceType::MONITOR | SourceType::WINDOW);
         let pointers = proxy.available_cursor_modes().await.unwrap_or(CursorMode::empty());
         let mut options = SelectSourcesOptions::default().set_multiple(false).set_sources(if kinds.is_empty() { SourceType::MONITOR } else { kinds });
-        if pointers.contains(CursorMode::EMBEDDED) {
+        let apart = pointers.contains(CursorMode::METADATA);
+        if apart {
+            options = options.set_cursor_mode(CursorMode::METADATA);
+        } else if pointers.contains(CursorMode::EMBEDDED) {
             options = options.set_cursor_mode(CursorMode::EMBEDDED);
         }
         proxy.select_sources(&session, options).await?.response()?;
         let streams = proxy.start(&session, None, Default::default()).await?.response()?;
         let node = streams.streams().first().map(|s| s.pipe_wire_node_id()).ok_or(ashpd::Error::NoResponse)?;
         let remote = proxy.open_pipe_wire_remote(&session, Default::default()).await?;
-        Ok((Shared { _proxy: proxy, session }, node, remote))
+        Ok((Shared { _proxy: proxy, session }, node, remote, apart))
     });
     res.map_err(|e| match e {
         ashpd::Error::Response(ResponseError::Cancelled) => NoSource::Cancelled,
@@ -259,10 +394,12 @@ fn share() -> Result<(Shared, u32, std::os::fd::OwnedFd), NoSource> {
     })
 }
 
-/// Moving stripes, as pictures of a screen would come.
+/// Moving stripes, as pictures of a screen would come, and a pointer that goes round over
+/// them and is away for a second now and then.
 fn pattern(slot: &Slot, off: &AtomicBool) {
     let (w, h) = (640usize, 360usize);
     let mut data = vec![0u8; w * h * 4];
+    let mut pointer = pipewire::Pointer { look: Arc::new(arrow()), ..Default::default() };
     let mut n = 0usize;
     while !off.load(Ordering::Relaxed) {
         for y in 0..h {
@@ -272,10 +409,28 @@ fn pattern(slot: &Slot, off: &AtomicBool) {
                 p.copy_from_slice(&if stripe { [0xd6, 0x6f, 0x2b, 0xff] } else { [(y * 255 / h) as u8, 0xd3, 0xf6, 0xff] });
             }
         }
-        slot.offer(&pipewire::Raw { data: &data, width: w, height: h, stride: w * 4, bgr: true });
+        let t = n as f32 / FPS as f32;
+        (pointer.x, pointer.y) = ((320.0 + 240.0 * (t * 1.3).cos()) as i32, (180.0 + 130.0 * (t * 0.9).sin()) as i32);
+        pointer.shown = n % 240 < 210;
+        slot.offer(Some(&pipewire::Raw { data: &data, width: w, height: h, stride: w * 4, bgr: true }), Some(&pointer));
         n += 1;
         std::thread::sleep(Duration::from_millis(1000 / FPS));
     }
+}
+
+/// A plain arrow, black with a white edge, its point in its corner.
+fn arrow() -> pipewire::Look {
+    let (width, height) = (16usize, 22usize);
+    let inside = |x: i32, y: i32| x >= 0 && y < 20 && x * 10 <= y * 7;
+    let mut rgba = vec![0u8; width * height * 4];
+    for (i, p) in rgba.chunks_exact_mut(4).enumerate() {
+        let (x, y) = ((i % width) as i32, (i / width) as i32);
+        if inside(x, y) {
+            let edge = !(inside(x - 1, y) && inside(x + 1, y) && inside(x, y + 1) && inside(x + 1, y - 1));
+            p.copy_from_slice(&if edge { [255; 4] } else { [0, 0, 0, 255] });
+        }
+    }
+    pipewire::Look { rgba, width, height, hot: (0, 0) }
 }
 
 // ------------------------------------------------------------ the recording itself
@@ -312,6 +467,7 @@ fn write(path: &Path, status: &Status, slot: &Slot, wake: &dyn Fn(), writer: &mu
     let mut encoder: Option<codec::Encoder> = None;
     // the newest picture, kept to be written again while the screen stays the same
     let mut held: Option<Yuv> = None;
+    let mut held_spot: mp4::Spot = None;
     let mut start: Option<Instant> = None;
     let (mut last, mut last_key, mut encoded) = (0u64, 0u64, opened);
     let tick_at = |start: Instant, at: Instant| (at.saturating_duration_since(start).as_secs_f64() * FPS as f64).round() as u64;
@@ -322,7 +478,8 @@ fn write(path: &Path, status: &Status, slot: &Slot, wake: &dyn Fn(), writer: &mu
         let (picture, ended) = slot.take(Duration::from_millis(100));
         let now = Instant::now();
         let at = match picture {
-            Some((yuv, at)) => {
+            Some((yuv, at, spot)) => {
+                held_spot = spot;
                 if let Some(old) = held.replace(yuv) {
                     slot.give_back(old);
                 }
@@ -358,13 +515,17 @@ fn write(path: &Path, status: &Status, slot: &Slot, wake: &dyn Fn(), writer: &mu
                 let (sps, pps) = enc.parameter_sets().ok_or("the encoder gave no parameter sets")?;
                 let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                 let track = mp4::Track { width: yuv.width as u32, height: yuv.height as u32, timescale: TIMESCALE, sps: sps.to_vec(), pps: pps.to_vec(), created };
-                let w = mp4::Writer::create(path, track).map_err(|e| trf("Couldn't write the recording: {}", &[&e]))?;
+                let mut w = mp4::Writer::create(path, track).map_err(|e| trf("Couldn't write the recording: {}", &[&e]))?;
+                if slot.lock().apart {
+                    w.tell_pointer();
+                }
                 status.phase.store(2, Ordering::Relaxed);
                 wake();
                 writer.insert(w)
             }
         };
         w.push(&packet.data, tick * 1000, packet.key).map_err(|e| trf("Couldn't write the recording: {}", &[&e]))?;
+        w.pointer(held_spot);
         if packet.key {
             last_key = tick;
         }
@@ -387,17 +548,17 @@ mod tests {
     fn pictures_that_come_too_soon_are_left_out() {
         let slot = Slot::default();
         let data = vec![0u8; 4 * 4 * 4];
-        let raw = pipewire::Raw { data: &data, width: 4, height: 4, stride: 16, bgr: true };
-        slot.offer(&raw);
+        let raw = Some(&pipewire::Raw { data: &data, width: 4, height: 4, stride: 16, bgr: true });
+        slot.offer(raw, None);
         assert!(slot.lock().picture.is_some());
         // one waits already: the next is not taken, nor is one that comes right after it is fetched
-        slot.offer(&raw);
+        slot.offer(raw, None);
         let (first, ended) = slot.take(Duration::ZERO);
         assert!(first.is_some() && ended.is_none());
-        slot.offer(&raw);
+        slot.offer(raw, None);
         assert!(slot.take(Duration::ZERO).0.is_none());
         std::thread::sleep(MIN_GAP);
-        slot.offer(&raw);
+        slot.offer(raw, None);
         assert!(slot.take(Duration::ZERO).0.is_some());
     }
 
@@ -405,16 +566,97 @@ mod tests {
     fn the_first_picture_sets_the_size_of_the_recording() {
         let slot = Slot::default();
         let big = vec![0u8; 8 * 6 * 4];
-        slot.offer(&pipewire::Raw { data: &big, width: 8, height: 6, stride: 32, bgr: true });
-        let (yuv, _) = slot.take(Duration::ZERO).0.unwrap();
+        slot.offer(Some(&pipewire::Raw { data: &big, width: 8, height: 6, stride: 32, bgr: true }), None);
+        let (yuv, ..) = slot.take(Duration::ZERO).0.unwrap();
         assert_eq!((yuv.width, yuv.height), (8, 6));
         slot.give_back(yuv);
         std::thread::sleep(MIN_GAP);
         // the window being recorded got smaller: the recording keeps its size
         let small = vec![0u8; 4 * 4 * 4];
-        slot.offer(&pipewire::Raw { data: &small, width: 4, height: 4, stride: 16, bgr: true });
-        let (yuv, _) = slot.take(Duration::ZERO).0.unwrap();
+        slot.offer(Some(&pipewire::Raw { data: &small, width: 4, height: 4, stride: 16, bgr: true }), None);
+        let (yuv, ..) = slot.take(Duration::ZERO).0.unwrap();
         assert_eq!((yuv.width, yuv.height), (8, 6));
+    }
+
+    /// A grey screen of 16 by 12 pixels, and a pointer that is a white square of three
+    /// pixels a side with its point in its middle.
+    fn grey() -> Vec<u8> {
+        [90u8, 90, 90, 255].repeat(16 * 12)
+    }
+
+    fn square(x: i32, y: i32, shown: bool) -> pipewire::Pointer {
+        thread_local!(static LOOK: Arc<pipewire::Look> = Arc::new(pipewire::Look { rgba: vec![255; 3 * 3 * 4], width: 3, height: 3, hot: (1, 1) }));
+        pipewire::Pointer { shown, x, y, look: LOOK.with(|l| l.clone()) }
+    }
+
+    /// The pixels of a picture that are white, as a box: left, top, right, bottom.
+    fn white(yuv: &Yuv) -> Option<(usize, usize, usize, usize)> {
+        let lit: Vec<(usize, usize)> = (0..yuv.width * yuv.height).filter(|i| yuv.data[*i] == 235).map(|i| (i % yuv.width, i / yuv.width)).collect();
+        let (xs, ys) = (lit.iter().map(|p| p.0), lit.iter().map(|p| p.1));
+        Some((xs.clone().min()?, ys.clone().min()?, xs.max()?, ys.max()?)).filter(|b| (b.2 - b.0 + 1) * (b.3 - b.1 + 1) == lit.len())
+    }
+
+    #[test]
+    fn a_pointer_told_of_beside_the_pictures_is_drawn_into_them() {
+        let slot = Slot::default();
+        slot.lock().apart = true;
+        let data = grey();
+        let raw = Some(&pipewire::Raw { data: &data, width: 16, height: 12, stride: 64, bgr: true });
+        slot.offer(raw, Some(&square(5, 7, true)));
+        let (yuv, _, spot) = slot.take(Duration::ZERO).0.unwrap();
+        assert_eq!((white(&yuv), spot), (Some((4, 6, 6, 8)), Some((5, 7))));
+        slot.give_back(yuv);
+        // it moves over a screen that stays the same: no picture comes, and one is made
+        std::thread::sleep(MIN_GAP);
+        slot.offer(None, Some(&square(10, 2, true)));
+        let (yuv, _, spot) = slot.take(Duration::ZERO).0.unwrap();
+        assert_eq!((white(&yuv), spot), (Some((9, 1, 11, 3)), Some((10, 2))));
+        // told of again where it is: nothing new to write
+        std::thread::sleep(MIN_GAP);
+        slot.offer(None, Some(&square(10, 2, true)));
+        assert!(slot.take(Duration::ZERO).0.is_none());
+        // half over the edge it is drawn as far as the picture goes, and is where it is
+        slot.offer(None, Some(&square(0, 11, true)));
+        let (yuv, _, spot) = slot.take(Duration::ZERO).0.unwrap();
+        assert_eq!((white(&yuv), spot), (Some((0, 10, 1, 11)), Some((0, 11))));
+        // a move that comes too soon is not lost: it is drawn when it is asked for in time
+        slot.offer(None, Some(&square(8, 6, true)));
+        assert!(slot.take(Duration::ZERO).0.is_none());
+        std::thread::sleep(MIN_GAP);
+        let (yuv, _, spot) = slot.take(Duration::ZERO).0.unwrap();
+        assert_eq!((white(&yuv), spot), (Some((7, 5, 9, 7)), Some((8, 6))));
+        // gone from the screen: the picture as it came, and no place
+        std::thread::sleep(MIN_GAP);
+        slot.offer(None, Some(&square(8, 6, false)));
+        let (yuv, _, spot) = slot.take(Duration::ZERO).0.unwrap();
+        assert_eq!((white(&yuv), spot), (None, None));
+        let mut plain = Yuv::default();
+        codec::convert(&data, 16, 12, 64, true, (16, 12, 1), &mut plain);
+        assert_eq!(yuv.data, plain.data);
+    }
+
+    #[test]
+    fn a_pointer_that_is_in_the_pictures_already_is_left_alone() {
+        let slot = Slot::default();
+        let data = grey();
+        slot.offer(Some(&pipewire::Raw { data: &data, width: 16, height: 12, stride: 64, bgr: true }), Some(&square(5, 7, true)));
+        let (yuv, _, spot) = slot.take(Duration::ZERO).0.unwrap();
+        assert_eq!((white(&yuv), spot), (None, None));
+        std::thread::sleep(MIN_GAP);
+        slot.offer(None, Some(&square(9, 3, true)));
+        assert!(slot.take(Duration::ZERO).0.is_none());
+    }
+
+    #[test]
+    fn the_look_of_the_pointer_gets_smaller_with_the_picture() {
+        let look = Arc::new(pipewire::Look { rgba: vec![255; 3 * 5 * 4], width: 3, height: 5, hot: (2, 3) });
+        let s = Sprite::new(&look, 2);
+        assert_eq!((s.width, s.height, s.hot), (2, 3, (1, 1)));
+        // whole pixels where the look covers all four, half and a quarter at its edges
+        let solid: Vec<u8> = s.rgba.chunks(4).map(|p| p[3]).collect();
+        assert_eq!(solid, [255, 128, 255, 128, 128, 64]);
+        let same = Sprite::new(&look, 1);
+        assert_eq!((same.width, same.height, same.hot, &same.rgba), (3, 5, (2, 3), &look.rgba));
     }
 
     #[test]

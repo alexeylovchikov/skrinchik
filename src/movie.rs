@@ -6,7 +6,7 @@
 //! as a whole, never half understood. The file may be any file the user dropped on the
 //! window, so every length and count in it is checked against what is really there.
 
-use crate::mp4::Track;
+use crate::mp4::{SPOT_AWAY, SPOTS_BOX, Spot, Track};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -30,6 +30,9 @@ pub struct Movie {
     pub track: Track,
     /// The pictures in the order they are shown, the first one a key picture.
     pub pictures: Vec<Picture>,
+    /// Where the mouse pointer is in each of the pictures, if the recording says that of all
+    /// of them: one for every picture.
+    pub spots: Option<Vec<Spot>>,
 }
 
 /// Why a file cannot be played.
@@ -62,6 +65,8 @@ impl Movie {
         let mut file = File::open(path)?;
         let len = file.metadata()?.len();
         let (mut track, mut pictures, mut at, mut first) = (None, Vec::new(), 0u64, true);
+        // where the pointer is: told before each heading, for the pictures of that heading
+        let (mut spots, mut told): (Option<Vec<Spot>>, Option<Vec<Spot>>) = (Some(Vec::new()), None);
         while at + 8 <= len {
             let mut head = [0u8; 16];
             file.seek(SeekFrom::Start(at))?;
@@ -91,6 +96,7 @@ impl Movie {
                 }
                 let mut body = vec![0u8; (size - start) as usize];
                 file.read_exact(&mut body)?;
+                let before = pictures.len();
                 if &name == b"moov" {
                     if track.is_some() {
                         return Err(Unreadable::Foreign("two tables of contents"));
@@ -102,6 +108,23 @@ impl Movie {
                 if pictures.len() > MAX_PICTURES {
                     return Err(Unreadable::Foreign("too many pictures"));
                 }
+                // pictures that are not all told of leave the whole recording untold
+                if pictures.len() > before {
+                    match (&mut spots, told.take()) {
+                        (Some(all), Some(list)) if list.len() == pictures.len() - before => all.extend(list),
+                        _ => spots = None,
+                    }
+                }
+            } else if &name == b"uuid" && spots.is_some() && end <= len && (start + 20..=MAX_HEAD).contains(&size) {
+                let mut body = vec![0u8; (size - start) as usize];
+                file.read_exact(&mut body)?;
+                if body[..16] == SPOTS_BOX {
+                    // two in a row, or one that is not what it says: nothing is taken from it
+                    match (told.is_none(), spots_of(&body[16..])) {
+                        (true, Some(list)) => told = Some(list),
+                        _ => spots = None,
+                    }
+                }
             }
             if end > len {
                 break;
@@ -111,14 +134,18 @@ impl Movie {
         let track = track.ok_or(Unreadable::Foreign("no table of contents"))?;
         // a picture whose bytes are not all there, and all that follow it, were never finished
         let whole = pictures.iter().position(|p| p.at.checked_add(p.size as u64).is_none_or(|end| end > len)).unwrap_or(pictures.len());
+        let mut spots = spots.filter(|s| s.len() == pictures.len());
         pictures.truncate(whole);
+        if let Some(s) = &mut spots {
+            s.truncate(whole);
+        }
         if pictures.is_empty() {
             return Err(Unreadable::Empty);
         }
         if !pictures[0].key || pictures.windows(2).any(|w| w[1].time < w[0].time + w[0].duration as u64) {
             return Err(Unreadable::Foreign("pictures out of order"));
         }
-        Ok((Movie { track, pictures }, file))
+        Ok((Movie { track, pictures, spots }, file))
     }
 
     /// The length of the recording in units of the track.
@@ -210,6 +237,22 @@ fn full(d: &[u8]) -> Option<(u8, u32, Cur<'_>)> {
     let mut c = Cur { d };
     let v = c.u32()?;
     Some(((v >> 24) as u8, v & 0xff_ffff, c))
+}
+
+/// Where the pointer is in each picture of a heading, as [`crate::mp4`] writes it: a count,
+/// and two numbers of sixteen bits for each.
+fn spots_of(d: &[u8]) -> Option<Vec<Spot>> {
+    let mut c = Cur { d };
+    let n = c.count(4)?;
+    if c.d.len() != n * 4 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (x, y) = (c.u16()? as i16, c.u16()? as i16);
+        out.push((x != SPOT_AWAY && y != SPOT_AWAY).then_some((x, y)));
+    }
+    Some(out)
 }
 
 /// Reads the table of contents: the track, and its pictures if they are listed here.
@@ -395,9 +438,22 @@ mod tests {
     /// Seven pictures, key ones the first, fourth and seventh, each filled with its number;
     /// the third stays on the screen three times as long as the others.
     fn record(path: &Path) -> Writer {
+        record_with(path, true)
+    }
+
+    /// Where the pointer is in picture `i` of those: nowhere in the third.
+    fn spot(i: usize) -> Spot {
+        (i != 2).then_some((i as i16 * 10 - 5, i as i16 * 7))
+    }
+
+    fn record_with(path: &Path, pointer: bool) -> Writer {
         let mut w = Writer::create(path, track()).unwrap();
+        if pointer {
+            w.tell_pointer();
+        }
         for (i, (time, key)) in [(0, true), (1000, false), (2000, false), (5000, true), (6000, false), (7000, false), (8000, true)].into_iter().enumerate() {
             w.push(&vec![i as u8 + 1; 100 + i], time, key).unwrap();
+            w.pointer(spot(i));
         }
         w
     }
@@ -425,6 +481,47 @@ mod tests {
             assert_eq!(bytes_of(&mut file, picture), vec![i as u8 + 1; 100 + i]);
         }
         assert_eq!((movie.length(), movie.millis(movie.length())), (9500, 316));
+        assert_eq!(movie.spots, Some((0..7).map(spot).collect()));
+        tidy(&path);
+    }
+
+    #[test]
+    fn where_the_pointer_is_is_read_only_if_every_picture_is_told_of() {
+        // a recording that says nothing of the pointer, finished and cut short
+        let path = temp("untold");
+        drop(record_with(&path, false));
+        assert_eq!(Movie::open(&path).unwrap().0.spots, None);
+        record_with(&path, false).finish(9500).unwrap();
+        assert_eq!(Movie::open(&path).unwrap().0.spots, None);
+        // one that does: the box is found, and spoilt in a few ways
+        record(&path).finish(9500).unwrap();
+        let whole = std::fs::read(&path).unwrap();
+        let at = whole.windows(16).position(|w| w == SPOTS_BOX).unwrap();
+        let open = |data: &[u8]| {
+            std::fs::write(&path, data).unwrap();
+            Movie::open(&path).unwrap().0
+        };
+        assert!(open(&whole).spots.is_some());
+        // another count than there are pictures
+        let mut wrong = whole.clone();
+        wrong[at + 19] = 6;
+        assert_eq!(open(&wrong).spots, None);
+        // another name: a box of someone else, passed over
+        let mut other = whole.clone();
+        other[at] ^= 1;
+        let movie = open(&other);
+        assert_eq!((movie.spots, movie.pictures.len()), (None, 7));
+        // told twice
+        let (from, to) = (at - 8, at + 16 + 4 + 7 * 4);
+        let mut twice = whole[..to].to_vec();
+        twice.extend_from_slice(&whole[from..to]);
+        twice.extend_from_slice(&whole[to..]);
+        std::fs::write(&path, &twice).unwrap();
+        // the pictures now lie further on than the table says: whatever is made of that, the
+        // pointer is not taken from a file that tells of it twice
+        if let Ok((movie, _)) = Movie::open(&path) {
+            assert_eq!(movie.spots, None);
+        }
         tidy(&path);
     }
 
@@ -441,6 +538,7 @@ mod tests {
         for (i, picture) in p.iter().enumerate() {
             assert_eq!(bytes_of(&mut file, picture), vec![i as u8 + 1; 100 + i]);
         }
+        assert_eq!(movie.spots, Some((0..6).map(spot).collect()));
         tidy(&path);
     }
 
@@ -465,6 +563,8 @@ mod tests {
                     assert_eq!(bytes_of(&mut file, p), vec![i as u8 + 1; 100 + i], "{name} cut at {n}");
                 }
                 assert!(movie.pictures.len() >= most && movie.pictures.len() <= all, "{name} cut at {n}");
+                // and so is what it says of the pointer: of every picture read, or of none
+                assert_eq!(movie.spots, Some((0..movie.pictures.len()).map(spot).collect()), "{name} cut at {n}");
                 most = movie.pictures.len();
             }
             // a recording in fragments loses only its end; a plain one cut short has pictures too
@@ -529,8 +629,9 @@ mod tests {
         let Ok(path) = std::env::var("SKRINCHIK_TEST_MOVIE") else { return };
         let (movie, _) = Movie::open(Path::new(&path)).unwrap();
         println!("track {}x{} timescale {} length {}", movie.track.width, movie.track.height, movie.track.timescale, movie.length());
-        for p in &movie.pictures {
-            println!("picture {} {} {} {}", p.time, p.duration, p.size, if p.key { "K" } else { "_" });
+        for (i, p) in movie.pictures.iter().enumerate() {
+            let spot = movie.spots.as_ref().map_or("untold".to_string(), |s| s[i].map_or("away".to_string(), |(x, y)| format!("{x},{y}")));
+            println!("picture {} {} {} {} {spot}", p.time, p.duration, p.size, if p.key { "K" } else { "_" });
         }
     }
 }

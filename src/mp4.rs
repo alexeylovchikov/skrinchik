@@ -24,6 +24,17 @@ pub struct Track {
     pub created: u64,
 }
 
+/// Where the mouse pointer is in a picture: its point (the tip of an arrow) in pixels of the
+/// picture, or nothing when it is not on the picture.
+pub type Spot = Option<(i16, i16)>;
+
+/// The name of the box that says where the pointer is in each picture of the heading that
+/// follows it: a `uuid` box with these sixteen bytes, then a count and, for each picture, two
+/// numbers of sixteen bits, across and down. [`SPOT_AWAY`] twice is a pointer that is not
+/// there. Players pass over a box they do not know.
+pub const SPOTS_BOX: [u8; 16] = [0x7b, 0xcf, 0x76, 0x2d, 0xc0, 0xda, 0x4e, 0xa9, 0xab, 0xf6, 0xc6, 0x5b, 0x24, 0x7a, 0xf0, 0xb3];
+pub const SPOT_AWAY: i16 = i16::MIN;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Sample {
     size: u32,
@@ -35,6 +46,7 @@ struct Pending {
     data: Vec<u8>,
     time: u64,
     key: bool,
+    spot: Spot,
 }
 
 /// The file of a recording that is going on.
@@ -56,6 +68,9 @@ pub struct Writer {
     /// The newest picture: how long it is shown is known only when the next one comes.
     last: Option<Pending>,
     seq: u32,
+    /// Where the pointer is in every picture written so far and in those of the fragment
+    /// being gathered, if the file is to say that.
+    spots: Option<(Vec<Spot>, Vec<Spot>)>,
 }
 
 /// What a finished recording came to.
@@ -73,7 +88,7 @@ impl Writer {
         ftyp(&mut head, true);
         moov(&mut head, &track, &[], None);
         file.write_all(&head)?;
-        Ok(Writer { path: path.to_path_buf(), file, track, samples: Vec::new(), spans: Vec::new(), pos: head.len() as u64, fragment: Vec::new(), data: Vec::new(), fragment_time: 0, last: None, seq: 0 })
+        Ok(Writer { path: path.to_path_buf(), file, track, samples: Vec::new(), spans: Vec::new(), pos: head.len() as u64, fragment: Vec::new(), data: Vec::new(), fragment_time: 0, last: None, seq: 0, spots: None })
     }
 
     /// Adds a picture: its NAL units, each with its length in four bytes in front, and the
@@ -88,11 +103,29 @@ impl Writer {
         if key && !self.fragment.is_empty() {
             self.flush()?;
         }
-        self.last = Some(Pending { data: data.to_vec(), time, key });
+        self.last = Some(Pending { data: data.to_vec(), time, key, spot: None });
         Ok(())
     }
 
+    /// Makes the file say where the pointer is in each of its pictures. It is asked for
+    /// before the first picture is added.
+    pub fn tell_pointer(&mut self) {
+        if self.samples.is_empty() && self.fragment.is_empty() && self.last.is_none() {
+            self.spots = Some((Vec::new(), Vec::new()));
+        }
+    }
+
+    /// Says where the pointer is in the picture that was added last.
+    pub fn pointer(&mut self, spot: Spot) {
+        if let Some(p) = &mut self.last {
+            p.spot = spot;
+        }
+    }
+
     fn add(&mut self, p: Pending, duration: u64) {
+        if let Some((_, fragment)) = &mut self.spots {
+            fragment.push(p.spot);
+        }
         self.fragment.push(Sample { size: p.data.len() as u32, duration: duration.min(u32::MAX as u64) as u32, key: p.key });
         self.data.extend_from_slice(&p.data);
     }
@@ -103,7 +136,11 @@ impl Writer {
             return Ok(());
         }
         self.seq += 1;
-        let mut out = Vec::with_capacity(self.data.len() + 16 * self.fragment.len() + 128);
+        let mut out = Vec::with_capacity(self.data.len() + 20 * self.fragment.len() + 160);
+        if let Some((all, fragment)) = &mut self.spots {
+            spots(&mut out, fragment);
+            all.append(fragment);
+        }
         moof(&mut out, self.seq, self.fragment_time, &self.fragment);
         let payload = out.len() as u64 + 8;
         out.u32(self.data.len() as u32 + 8);
@@ -157,13 +194,16 @@ impl Writer {
         let payload: u64 = self.spans.iter().map(|s| s.1).sum();
         let mut head = Vec::new();
         ftyp(&mut head, false);
-        let ftyp_len = head.len() as u64;
         // the table of contents says where the pictures start, which depends on its own
         // length: it is built once to measure it and once more with the right number
+        if let Some((all, _)) = &self.spots {
+            spots(&mut head, all);
+        }
+        let before = head.len() as u64;
         let mut probe = Vec::new();
         moov(&mut probe, &self.track, &self.samples, Some(0));
         let long = payload + 8 > u32::MAX as u64;
-        let start = ftyp_len + probe.len() as u64 + if long { 16 } else { 8 };
+        let start = before + probe.len() as u64 + if long { 16 } else { 8 };
         moov(&mut head, &self.track, &self.samples, Some(start));
         if long {
             head.u32(1);
@@ -237,6 +277,19 @@ fn ftyp(out: &mut Vec<u8>, fragments: bool) {
         out.u32(0x200);
         for b in &brands[1..] {
             out.extend_from_slice(*b);
+        }
+    });
+}
+
+/// Where the pointer is in each picture of the heading that follows.
+fn spots(out: &mut Vec<u8>, list: &[Spot]) {
+    boxed(out, b"uuid", |out| {
+        out.extend_from_slice(&SPOTS_BOX);
+        out.u32(list.len() as u32);
+        for spot in list {
+            let (x, y) = spot.unwrap_or((SPOT_AWAY, SPOT_AWAY));
+            out.u16(x as u16);
+            out.u16(y as u16);
         }
     });
 }
@@ -567,6 +620,46 @@ mod tests {
         // its last picture is shown until the next one came, five units later
         let trun = find(moofs[1], &["traf", "trun"]);
         assert_eq!((be(trun, 4), be(trun, 12), be(trun, 24)), (2, 1000, 5000));
+        tidy(&path);
+    }
+
+    #[test]
+    fn where_the_pointer_is_goes_before_the_heading_of_its_pictures() {
+        let path = temp("pointer");
+        let mut w = Writer::create(&path, track()).unwrap();
+        w.tell_pointer();
+        let at = [Some((10, 20)), None, Some((-3, 400)), Some((639, 359))];
+        for (i, key) in [true, false, false, true, false].into_iter().enumerate() {
+            w.push(&vec![i as u8 + 1; 100 + i], i as u64 * 1000, key).unwrap();
+            // the last picture is told nothing of: the pointer is not there
+            if let Some(spot) = at.get(i) {
+                w.pointer(*spot);
+            }
+        }
+        let list = |d: &[u8]| -> Vec<(i16, i16)> {
+            assert_eq!(&d[..16], &SPOTS_BOX);
+            assert_eq!(d.len(), 20 + be(d, 16) as usize * 4);
+            d[20..].chunks(4).map(|c| (i16::from_be_bytes([c[0], c[1]]), i16::from_be_bytes([c[2], c[3]]))).collect()
+        };
+        // while it is recorded: the three pictures of the first fragment
+        let data = std::fs::read(&path).unwrap();
+        let names: Vec<String> = boxes(&data).into_iter().map(|b| b.0).collect();
+        assert_eq!(names, ["ftyp", "moov", "uuid", "moof", "mdat"]);
+        assert_eq!(list(find(&data, &["uuid"])), [(10, 20), (SPOT_AWAY, SPOT_AWAY), (-3, 400)]);
+        // the offset of the fragment still leads to its first picture
+        let moof_from = boxes(&data)[3].1 - 8;
+        let first = moof_from + be(find(&data, &["moof", "traf", "trun"]), 8) as usize;
+        assert_eq!(&data[first..first + 100], &[1u8; 100][..]);
+        // when it is finished: all five, and the pictures where the table says
+        let sum = w.finish(6000).unwrap();
+        let data = std::fs::read(&path).unwrap();
+        assert_eq!(sum.bytes, data.len() as u64);
+        let names: Vec<String> = boxes(&data).into_iter().map(|b| b.0).collect();
+        assert_eq!(names, ["ftyp", "uuid", "moov", "mdat"]);
+        assert_eq!(list(find(&data, &["uuid"])), [(10, 20), (SPOT_AWAY, SPOT_AWAY), (-3, 400), (639, 359), (SPOT_AWAY, SPOT_AWAY)]);
+        let start = be(find(&data, &["moov", "trak", "mdia", "minf", "stbl", "stco"]), 8) as usize;
+        assert_eq!(&data[start..start + 100], &[1u8; 100][..]);
+        assert_eq!(data.len(), start + 100 + 101 + 102 + 103 + 104);
         tidy(&path);
     }
 

@@ -73,25 +73,43 @@ impl Layer {
     /// Lays the drawing on a picture. A picture smaller than the drawing takes the part of
     /// it that it has room for.
     pub fn lay(&self, yuv: &mut Yuv) {
+        self.lay_at(yuv, 0, 0);
+    }
+
+    /// Lays the drawing on a picture `dx` to the right of and `dy` below its own place (to
+    /// the left and above if less than nothing), by even numbers of pixels. What comes to
+    /// lie outside the picture is left out.
+    pub fn lay_at(&self, yuv: &mut Yuv, dx: isize, dy: isize) {
         let (width, height) = (yuv.width, yuv.height);
         let (y_len, c_len) = (width * height, width / 2 * (height / 2));
-        if yuv.data.len() < y_len + 2 * c_len || self.x >= width || self.y >= height {
+        if yuv.data.len() < y_len + 2 * c_len || dx % 2 != 0 || dy % 2 != 0 {
             return;
         }
-        let (w, h) = (self.w.min(width - self.x) & !1, self.h.min(height - self.y) & !1);
+        // the part of the box that lies in the picture: where it starts in the box, where
+        // in the picture, and how much of it there is
+        let part = |at: usize, len: usize, by: isize, room: usize| {
+            let start = at as isize + by;
+            let skip = (-start).max(0) as usize;
+            let to = (start + skip as isize) as usize;
+            (skip < len && to < room).then(|| (skip, to, (len - skip).min(room - to) & !1))
+        };
+        let (Some((sx, x, w)), Some((sy, y, h))) = (part(self.x, self.w, dx, width & !1), part(self.y, self.h, dy, height & !1)) else {
+            return;
+        };
         let mix = |under: &mut u8, stays: u8, adds: u8| *under = ((*under as u32 * stays as u32 + 127) / 255 + adds as u32).min(255) as u8;
         let (ys, cs) = yuv.data.split_at_mut(y_len);
         for row in 0..h {
-            let under = &mut ys[(self.y + row) * width + self.x..][..w];
+            let under = &mut ys[(y + row) * width + x..][..w];
+            let i = (sy + row) * self.w + sx;
             for (col, under) in under.iter_mut().enumerate() {
-                mix(under, self.stays[row * self.w + col], self.adds[row * self.w + col]);
+                mix(under, self.stays[i + col], self.adds[i + col]);
             }
         }
         let (us, vs) = cs.split_at_mut(c_len);
         for row in 0..h / 2 {
-            let at = (self.y / 2 + row) * (width / 2) + self.x / 2;
+            let at = (y / 2 + row) * (width / 2) + x / 2;
             for col in 0..w / 2 {
-                let i = row * (self.w / 2) + col;
+                let i = (sy / 2 + row) * (self.w / 2) + sx / 2 + col;
                 mix(&mut us[at + col], self.stays_c[i], self.adds_u[i]);
                 mix(&mut vs[at + col], self.stays_c[i], self.adds_v[i]);
             }
@@ -181,5 +199,29 @@ mod tests {
         let mut small = picture(8, 8, [10, 10, 10]);
         Layer::new(&drawn(w, h, (2, 2, 16, 12), [255, 255, 255], 255), w, h).unwrap().lay(&mut small);
         assert_eq!((small.data[0], small.data[2 * 8 + 2], small.data[7 * 8 + 7]), (picture(8, 8, [10, 10, 10]).data[0], 235, 235));
+    }
+
+    #[test]
+    fn a_drawing_is_laid_at_another_place_as_far_as_it_lies_in_the_picture() {
+        let (w, h) = (16, 12);
+        let white = [255, 255, 255];
+        // a box of four by four pixels at (4, 4)
+        let layer = Layer::new(&drawn(w, h, (4, 4, 8, 8), white, 255), w, h).unwrap();
+        let lit = |dx: isize, dy: isize| {
+            let mut yuv = picture(w, h, [200, 60, 30]);
+            layer.lay_at(&mut yuv, dx, dy);
+            let ys: Vec<(usize, usize)> = (0..w * h).filter(|i| yuv.data[*i] == 235).map(|i| (i % w, i / w)).collect();
+            let cs = (0..w * h / 4).filter(|i| yuv.data[w * h + i] == 128 && yuv.data[w * h + w * h / 4 + i] == 128).count();
+            (ys.first().copied(), ys.last().copied(), ys.len(), cs)
+        };
+        assert_eq!(lit(0, 0), (Some((4, 4)), Some((7, 7)), 16, 4));
+        assert_eq!(lit(6, 2), (Some((10, 6)), Some((13, 9)), 16, 4));
+        // over the edges: only what is in the picture, on every side
+        assert_eq!(lit(-6, -6), (Some((0, 0)), Some((1, 1)), 4, 1));
+        assert_eq!(lit(10, 6), (Some((14, 10)), Some((15, 11)), 4, 1));
+        assert_eq!(lit(-8, 0), (None, None, 0, 0));
+        assert_eq!(lit(0, 8), (None, None, 0, 0));
+        // an odd step would set the colours beside the brightness: it is not taken
+        assert_eq!(lit(1, 0), (None, None, 0, 0));
     }
 }
