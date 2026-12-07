@@ -1,6 +1,17 @@
 # Changelog
 
-<!-- last-commit: 1cc198fe32b55cb0d316b79916a568c6382c139d -->
+<!-- last-commit: 55a41132b2dcccb57f9892da8578f298c1a86dce -->
+
+## 0.8.0 — 2026-12-07
+
+### New
+- **History**: every picture you take, paste or open is kept as a project and saved by itself a moment after you change it, with what is drawn on it and its background. The side panel has a new **History** section with the last ten: a click opens one in place of the open picture.
+- The **History** window (`Ctrl+H`, also in the menu and on the start screen) shows every kept picture, sorted by how long ago it was made, from **Today** to **More than a year ago**. It deletes one of them or, with **Clear History**, all. The newest 200 are kept.
+- A picture that gives way to a new screenshot, a pasted or an opened one is no longer brought back with `Ctrl+Z`: it is in the **History**, with what was drawn on it.
+
+### Fixed
+- The name of a screenshot had the time in UTC instead of the local time.
+- Windows: **Open the folder** and **Open in another app** went through the command interpreter, which read `%NAME%` and `&` in a path as its own, so a folder named for it could run a command. The system now opens them itself.
 
 ## 0.7.0 — 2026-12-06
 
