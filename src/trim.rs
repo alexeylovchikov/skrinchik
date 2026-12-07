@@ -14,7 +14,7 @@
 //! one after the other, each of them started in the way just told.
 
 use crate::codec::{Decoder, Encoder, Yuv};
-use crate::cuts::{Part, merged};
+use crate::cuts::{Paced, Part, merged, paced};
 use crate::movie::{Movie, Unreadable};
 use crate::mp4::{Summary, Track, Writer};
 use crate::overlay::Layer;
@@ -75,14 +75,42 @@ fn unfinished(to: &Path) -> PathBuf {
 ///
 /// Each of the `notes` is a drawing that lies on the recording from a time up to another, in
 /// the times of the old recording: the pictures shown in that time are written with it.
+#[cfg(test)]
 pub fn trim(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Job) -> Result<(Summary, How), Failed> {
-    trim_as(from, to, parts, notes, job, Way::Join, None)
+    trim_as(from, to, parts, notes, job, Way::Join, &Change::default())
 }
 
-/// The same, with every picture made smaller, `size` large (both sides even): a copy of the
-/// recording that is lighter to send. Every picture of it is encoded anew.
-pub fn trim_small(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], size: [usize; 2], job: &Job) -> Result<(Summary, How), Failed> {
-    trim_as(from, to, parts, notes, job, Way::Encode, Some(size))
+/// The same, with what is kept changed on its way (see `Change`). Where the pictures
+/// themselves are changed, cut to a frame or made smaller, every one of them is encoded anew;
+/// another pace only gives them other times.
+pub fn trim_to(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], change: &Change, job: &Job) -> Result<(Summary, How), Failed> {
+    let way = if change.crop.is_some() || change.size.is_some() { Way::Encode } else { Way::Join };
+    trim_as(from, to, parts, notes, job, way, change)
+}
+
+/// What is changed in the pictures that are kept, and in their times.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Change {
+    /// The frame that is kept of every picture: its left and top edge, how wide and how
+    /// high it is, all even (the colour of a picture is stored for two pixels by two).
+    pub crop: Option<[usize; 4]>,
+    /// How large the pictures are made, after they are cut to the frame (both sides even).
+    pub size: Option<[usize; 2]>,
+    /// The stretches of the old recording that are played at another pace than they were
+    /// recorded at: what is drawn over them goes at their pace too.
+    pub pace: Vec<Paced>,
+}
+
+impl Change {
+    /// The frame, if it is one a picture `width` by `height` has: even, not empty, inside it.
+    pub fn frame(&self, width: usize, height: usize) -> Result<Option<[usize; 4]>, Failed> {
+        match self.crop {
+            Some([x, y, w, h]) if [x, y, w, h].iter().any(|v| v % 2 != 0) || w < 2 || h < 2 || x + w > width || y + h > height => Err(Failed::Other("the frame is not one the pictures have".into())),
+            // the whole picture is no frame
+            Some(frame) if frame == [0, 0, width, height] => Ok(None),
+            frame => Ok(frame),
+        }
+    }
 }
 
 /// How the pictures of the new recording are to be made.
@@ -111,18 +139,18 @@ impl<E: Into<Failed>> From<E> for Stopped {
     }
 }
 
-fn trim_as(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Job, way: Way, size: Option<[usize; 2]>) -> Result<(Summary, How), Failed> {
+fn trim_as(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Job, way: Way, change: &Change) -> Result<(Summary, How), Failed> {
     let tmp = unfinished(to);
     let clear = || {
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(tmp.with_extension("mp4.part"));
     };
-    let mut done = cut(from, &tmp, parts, notes, job, way, size);
+    let mut done = cut(from, &tmp, parts, notes, job, way, change);
     if matches!(done, Err(Stopped::Differs)) {
         // from the beginning once more: copies may be written already
         clear();
         job.done.store(0, Ordering::Relaxed);
-        done = cut(from, &tmp, parts, notes, job, Way::Encode, size);
+        done = cut(from, &tmp, parts, notes, job, Way::Encode, change);
     }
     let done = done.map_err(|e| match e {
         Stopped::Failed(e) => e,
@@ -164,13 +192,18 @@ pub(crate) fn stretches(from: u64, to: u64, notes: &[(Part, Layer)]) -> Vec<(u64
     out
 }
 
-fn cut(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Job, way: Way, size: Option<[usize; 2]>) -> Result<(Summary, How), Stopped> {
+fn cut(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Job, way: Way, change: &Change) -> Result<(Summary, How), Stopped> {
     let (movie, mut file) = Movie::open(from).map_err(|e| match e {
         Unreadable::Io(e) => Failed::Other(e.to_string()),
         Unreadable::Foreign(what) => Failed::Other(what.into()),
         Unreadable::Empty => Failed::Other("the recording holds no pictures".into()),
     })?;
     let pictures = &movie.pictures;
+    let (frame, size) = (change.frame(movie.track.width as usize, movie.track.height as usize)?, change.size);
+    // when something of a part that starts at `start` is shown in the new recording, `at`
+    // being its time in the old one and `written` how long the parts before it take: counted
+    // from the start of the part at the pace of each stretch of it
+    let then = |written: u64, start: u64, at: u64| written + paced(&change.pace, start, at);
     // each part with its first and its last picture
     let kept: Vec<(u64, u64, usize, usize)> = merged(parts, movie.length()).into_iter().map(|(start, end)| (start, end, movie.at_time(start), movie.at_time(end - 1))).collect();
     if kept.is_empty() {
@@ -191,7 +224,7 @@ fn cut(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Jo
     };
 
     let join = way != Way::Encode;
-    let (mut writer, mut decoder, mut encoder, mut yuv, mut small) = (None, None, None, Yuv::default(), Yuv::default());
+    let (mut writer, mut decoder, mut encoder, mut yuv, mut framed, mut small) = (None, None, None, Yuv::default(), Yuv::default(), Yuv::default());
     let (mut how, mut compared) = (How::Copied, false);
     // the picture the decoder was given last: the next one in line can follow it at once
     let mut decoded: Option<usize> = None;
@@ -218,7 +251,7 @@ fn cut(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Jo
                     None => writer.insert(Writer::create(to, Track { created, ..movie.track.clone() })?),
                 };
                 read(i, &mut data)?;
-                w.push(&data, written + makes[0].0 - start, pictures[i].key)?;
+                w.push(&data, then(written, start, makes[0].0), pictures[i].key)?;
                 job.done.fetch_add(1, Ordering::Relaxed);
                 after_copy = true;
                 continue;
@@ -249,13 +282,21 @@ fn cut(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Jo
                 if let Some(note) = note {
                     notes[note].1.lay(&mut yuv);
                 }
-                // a smaller copy has every picture made smaller, with what is drawn on it
-                let made = match size.filter(|size| *size != [yuv.width, yuv.height]) {
-                    Some([w, h]) => {
-                        crate::export::shrink(&yuv, w, h, &mut small);
-                        &small
+                // what is drawn lies where it was drawn: the frame is cut out after it
+                let made = match frame {
+                    Some(frame) => {
+                        crate::export::crop(&yuv, frame, &mut framed);
+                        &framed
                     }
                     None => &yuv,
+                };
+                // a smaller copy has every picture made smaller, with what is drawn on it
+                let made = match size.filter(|size| *size != [made.width, made.height]) {
+                    Some([w, h]) => {
+                        crate::export::shrink(made, w, h, &mut small);
+                        &small
+                    }
+                    None => made,
                 };
                 let enc = match &mut encoder {
                     Some(e) => e,
@@ -264,7 +305,7 @@ fn cut(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Jo
                 // a key picture to start the part with, and one where the recording had
                 // one, so that going to a place in the new recording is as quick as in the old
                 let key = n == 0 && (i == first || pictures[i].key || after_copy);
-                let time = written + at - start;
+                let time = then(written, start, at);
                 let packet = enc.encode(made, movie.millis(time), key)?.ok_or_else(|| "the encoder left a picture out".to_string())?;
                 let (sps, pps) = enc.parameter_sets().ok_or_else(|| "the encoder gave no parameter sets".to_string())?;
                 if join && !std::mem::replace(&mut compared, true) && (way == Way::Distrust || sps != movie.track.sps || pps != movie.track.pps) {
@@ -281,7 +322,7 @@ fn cut(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Jo
                 after_copy = false;
             }
         }
-        written += end - start;
+        written = then(written, start, end);
     }
     let summary = writer.take().ok_or_else(|| "nothing was written".to_string())?.finish(written)?;
     Ok((summary, how))
@@ -559,7 +600,7 @@ mod tests {
         for way in [Way::Join, Way::Encode, Way::Distrust] {
             for parts in &cases {
                 let name = format!("{parts:?}, way {}", way as u8);
-                let (summary, how) = trim_as(&from, &to, &units(parts), &[], &Job::default(), way, None).unwrap();
+                let (summary, how) = trim_as(&from, &to, &units(parts), &[], &Job::default(), way, &Change::default()).unwrap();
                 let (got, want) = (watched(&to), expected(parts));
                 let copies = want.iter().enumerate().all(|(n, w)| w.3 == (w.0 % KEY_EVERY == 0) || (n > 0 && want[n - 1].0 + 1 == w.0));
                 assert_eq!(how, if way == Way::Encode { How::Encoded } else if copies { How::Copied } else if way == Way::Join { How::Joined } else { How::Encoded }, "{name}");
@@ -663,7 +704,7 @@ mod tests {
             for (parts, notes, want) in &cases {
                 let name = format!("{parts:?} with {notes:?}, way {}", way as u8);
                 let layers: Vec<(Part, Layer)> = notes.iter().map(|&(a, b, grey)| ((a * 1000, b * 1000), boxed(w, h, middle, grey))).collect();
-                let (summary, how) = trim_as(&from, &to, &units(parts), &layers, &Job::default(), way, None).unwrap();
+                let (summary, how) = trim_as(&from, &to, &units(parts), &layers, &Job::default(), way, &Change::default()).unwrap();
                 let copies = notes.len() == 1 && notes[0].0 == 10 && parts.len() == 2;
                 assert_eq!(how, if way == Way::Encode { How::Encoded } else if copies { How::Copied } else if way == Way::Join { How::Joined } else { How::Encoded }, "{name}");
                 // the grey of a picture is a square in its middle; the drawing leaves the sides of it free
@@ -709,7 +750,7 @@ mod tests {
         for (size, parts) in [([160, 120], vec![(0, END)]), ([240, 180], vec![(2, 35), (69, END)]), ([106, 80], vec![(34, 70)])] {
             let name = format!("{parts:?} at {size:?}");
             let units: Vec<Part> = parts.iter().map(|p| (p.0 * 1000, p.1 * 1000)).collect();
-            let (summary, how) = trim_small(&from, &to, &units, &layers, size, &Job::default()).unwrap();
+            let (summary, how) = trim_to(&from, &to, &units, &layers, &Change { size: Some(size), ..Change::default() }, &Job::default()).unwrap();
             assert_eq!(how, How::Encoded, "{name}");
             let (movie, _) = Movie::open(&to).unwrap();
             assert_eq!([movie.track.width as usize, movie.track.height as usize], size, "{name}");
@@ -738,15 +779,133 @@ mod tests {
             assert_eq!(summary.millis, parts.iter().map(|p| p.1 - p.0).sum::<u64>() * 1000 / 30, "{name}");
         }
         // a quarter of the pixels is less to keep
-        trim_small(&from, &to, &[(0, END * 1000)], &[], [160, 120], &Job::default()).unwrap();
+        let quarter = Change { size: Some([160, 120]), ..Change::default() };
+        trim_to(&from, &to, &[(0, END * 1000)], &[], &quarter, &Job::default()).unwrap();
         let (small, whole) = (std::fs::metadata(&to).unwrap().len(), std::fs::metadata(&from).unwrap().len());
         assert!(small < whole, "{small} of {whole}");
         // called off, nothing is left
         let job = Job::default();
         job.cancel.store(true, Ordering::Relaxed);
         std::fs::remove_file(&to).unwrap();
-        assert!(matches!(trim_small(&from, &to, &[(0, END * 1000)], &[], [160, 120], &job), Err(Failed::Cancelled)));
+        assert!(matches!(trim_to(&from, &to, &[(0, END * 1000)], &[], &quarter, &job), Err(Failed::Cancelled)));
         assert_eq!(files(to.parent().unwrap()), ["recording.mp4"]);
+        tidy(&from);
+    }
+
+    /// With the real library: `SKRINCHIK_DATA_DIR=<folder with codecs/> cargo test trim -- --ignored`.
+    #[test]
+    #[ignore]
+    fn a_frame_of_the_pictures_is_kept_with_what_is_drawn_in_it() {
+        let from = temp("frame");
+        let to = from.with_file_name("framed.mp4");
+        let (w, h) = (320, 240);
+        record(&from, w, h);
+        let light = 250u8;
+        let layers = [((20_000, 70_000), boxed(w, h, (w / 2 - 20, h / 2 - 20, w / 2 + 20, h / 2 + 20), light))];
+        // around the middle of the picture, where the square of each picture's grey is; with
+        // the frame made smaller after it; and a frame that is the whole picture
+        for (crop, size, parts) in [([100, 80, 120, 80], None, vec![(0, END)]), ([100, 80, 120, 80], Some([60, 40]), vec![(2, 35), (69, END)]), ([0, 0, 320, 240], None, vec![(0, END)])] {
+            let name = format!("{parts:?} in {crop:?} at {size:?}");
+            let whole = crop == [0, 0, w, h];
+            let units: Vec<Part> = parts.iter().map(|p| (p.0 * 1000, p.1 * 1000)).collect();
+            let (summary, how) = trim_to(&from, &to, &units, &layers, &Change { crop: Some(crop), size, ..Change::default() }, &Job::default()).unwrap();
+            assert_eq!(how, How::Encoded, "{name}");
+            let (movie, _) = Movie::open(&to).unwrap();
+            assert_eq!([movie.track.width as usize, movie.track.height as usize], size.unwrap_or([crop[2], crop[3]]), "{name}");
+            let mut want = Vec::new();
+            let mut written = 0;
+            for &(start, end) in &parts {
+                for (i, at, stays, _) in expected(&[(start, end)]) {
+                    let (a, b) = (at / 1000 + start, (at + stays) / 1000 + start);
+                    for (from, to, drawn) in [(a, b.min(20), false), (a.max(20), b.min(70), true), (a.max(70), b, false)] {
+                        if from < to {
+                            want.push((i, drawn, (written + from - start) * 1000, (to - from) * 1000));
+                        }
+                    }
+                }
+                written += end - start;
+            }
+            // the middle of the frame is the middle of the picture; a little in from its
+            // left top corner there is a light stripe, where the whole picture has a dark one
+            let (got, corner) = (watched(&to), watched_at(&to, (0.134, 0.1)));
+            assert_eq!((got.len(), summary.pictures), (want.len(), want.len()), "{name}: {got:?}");
+            for (n, ((shade, time, duration, _), (i, drawn, at, stays))) in got.iter().zip(&want).enumerate() {
+                assert!(shade.abs_diff(if *drawn { light } else { grey(*i) }) <= 8, "the middle of picture {i} of {name}: {got:?}");
+                assert!(corner[n].0.abs_diff(if whole { 0x30 } else { 0xd0 }) <= 12, "the corner of picture {i} of {name}: {corner:?}");
+                assert_eq!((*time, *duration as u64), (*at, *stays), "picture {i} of {name}: {got:?}");
+            }
+        }
+        // a frame the pictures do not have
+        for crop in [[101, 80, 120, 80], [100, 80, 120, 81], [300, 80, 120, 80], [100, 200, 120, 80], [100, 80, 0, 80]] {
+            assert!(matches!(trim_to(&from, &to, &[(0, END * 1000)], &[], &Change { crop: Some(crop), ..Change::default() }, &Job::default()), Err(Failed::Other(_))), "{crop:?}");
+        }
+        // the smallest frames there are
+        std::fs::remove_file(&to).unwrap();
+        for side in [2, 4, 8, 16, 32] {
+            let done = trim_to(&from, &to, &[(0, END * 1000)], &[], &Change { crop: Some([160, 120, side, side]), ..Change::default() }, &Job::default());
+            // the encoder takes none smaller than sixteen pixels a side, and says so
+            assert_eq!(done.is_ok(), side >= 16, "{side}");
+            if done.is_ok() {
+                assert_eq!(watched(&to).len(), TICKS.len(), "{side}");
+                std::fs::remove_file(&to).unwrap();
+            }
+            assert_eq!(files(to.parent().unwrap()), ["recording.mp4"], "{side}");
+        }
+        tidy(&from);
+    }
+
+    /// With the real library: `SKRINCHIK_DATA_DIR=<folder with codecs/> cargo test trim -- --ignored`.
+    #[test]
+    #[ignore]
+    fn a_part_played_at_another_pace_has_its_pictures_at_other_times() {
+        let from = temp("pace");
+        let to = from.with_file_name("paced.mp4");
+        let (w, h) = (320, 240);
+        record(&from, w, h);
+        let light = 250u8;
+        let units = |parts: &[(u64, u64)]| parts.iter().map(|p| (p.0 * 1000, p.1 * 1000)).collect::<Vec<Part>>();
+        // nothing drawn: the first part is copied twice as fast, the second, which starts
+        // between two key pictures, is encoded anew and goes half as fast
+        let pace = vec![((0, 35_000), 200), ((69_000, END * 1000), 50)];
+        let (summary, how) = trim_to(&from, &to, &units(&[(0, 35), (69, END)]), &[], &Change { pace, ..Change::default() }, &Job::default()).unwrap();
+        assert_eq!(how, How::Joined);
+        let got = watched(&to);
+        let want: Vec<(usize, u64, u64)> = vec![(0, 0, 500), (1, 500, 500), (2, 1000, 500), (3, 1500, 15_000), (4, 16_500, 500), (5, 17_000, 500), (11, 17_500, 2000), (12, 19_500, 2000), (13, 21_500, 8000)];
+        assert_eq!(got.len(), want.len(), "{got:?}");
+        for ((shade, time, duration, _), (i, at, stays)) in got.iter().zip(&want) {
+            assert!(shade.abs_diff(grey(*i)) <= 8, "picture {i}: {got:?}");
+            assert_eq!((*time, *duration as u64), (*at, *stays), "picture {i}: {got:?}");
+        }
+        assert_eq!(summary.millis, 29_500 / 30);
+        // four times as fast and half as fast again, with a note that comes and goes while one
+        // picture stays on the screen: no two pictures at one time, and the note for a quarter
+        // of its length
+        let pace = vec![((0, 34_000), 400), ((34_000, END * 1000), 150)];
+        let notes = [((10_000, 20_000), boxed(w, h, (w / 2 - 20, h / 2 - 20, w / 2 + 20, h / 2 + 20), light))];
+        for way in [Way::Join, Way::Encode] {
+            trim_as(&from, &to, &units(&[(0, END)]), &notes, &Job::default(), way, &Change { pace: pace.clone(), ..Change::default() }).unwrap();
+            let got = watched(&to);
+            let then = |tick: u64| if tick <= 34 { tick * 250 } else { 8500 + ((tick - 34) as f64 * 1000.0 / 1.5).round() as u64 };
+            let mut want = Vec::new();
+            for (i, tick) in TICKS.into_iter().enumerate() {
+                let end = TICKS.get(i + 1).copied().unwrap_or(END);
+                for (a, b, drawn) in [(tick, end.min(10), false), (tick.max(10), end.min(20), true), (tick.max(20), end, false)] {
+                    if a < b {
+                        want.push((i, drawn, then(a), then(b) - then(a)));
+                    }
+                }
+            }
+            assert_eq!(got.len(), want.len(), "{got:?}");
+            for ((shade, time, duration, _), (i, drawn, at, stays)) in got.iter().zip(&want) {
+                assert!(shade.abs_diff(if *drawn { light } else { grey(*i) }) <= 8, "picture {i}: {got:?}");
+                assert_eq!((*time, *duration as u64), (*at, *stays), "picture {i}: {got:?}");
+            }
+            assert!(got.windows(2).all(|pair| pair[0].1 < pair[1].1) && got.iter().all(|p| p.2 > 0));
+            assert_eq!(got.iter().find(|p| p.0.abs_diff(light) <= 8).map(|p| (p.1, p.2)), Some((2500, 2500)));
+            // the saved recording is cut again on the grid of its own times
+            let (movie, _) = Movie::open(&to).unwrap();
+            assert_eq!(movie.length(), 8500 + 27_333);
+        }
         tidy(&from);
     }
 
@@ -783,19 +942,25 @@ mod tests {
             (None, Some(_)) => Way::Distrust,
             (None, None) => Way::Join,
         };
-        // `SKRINCHIK_TEST_SIZE` is how many hundredths of its size each way the copy is; a
-        // name that ends in `.gif` makes a GIF of it
-        let percent: Option<usize> = std::env::var("SKRINCHIK_TEST_SIZE").ok().map(|v| v.parse().unwrap());
-        let size = percent.map(|percent| crate::export::sized(source.track.width as usize, source.track.height as usize, percent));
+        // `SKRINCHIK_TEST_CROP=x,y,w,h` keeps that frame of every picture;
+        // `SKRINCHIK_TEST_SIZE` is how many hundredths of its size each way the copy is;
+        // `SKRINCHIK_TEST_PACE=start,end,rate;...` plays those stretches (in thousandths of a
+        // second) at that pace, in hundredths; a name that ends in `.gif` makes a GIF of it
+        let numbers = |name: &str| -> Vec<Vec<u64>> { std::env::var(name).unwrap_or_default().split(';').filter(|n| !n.is_empty()).map(|n| n.split(',').map(|v| v.parse().unwrap()).collect()).collect() };
+        let crop = numbers("SKRINCHIK_TEST_CROP").first().map(|v| [v[0] as usize, v[1] as usize, v[2] as usize, v[3] as usize]);
+        let (w, h) = crop.map_or((source.track.width as usize, source.track.height as usize), |c| (c[2], c[3]));
+        let size = numbers("SKRINCHIK_TEST_SIZE").first().map(|v| crate::export::sized(w, h, v[0] as usize));
+        let pace: Vec<Paced> = numbers("SKRINCHIK_TEST_PACE").iter().map(|v| ((source.units(v[0]), source.units(v[1])), v[2] as u32)).collect();
+        let change = Change { crop, size, pace };
         let out = var("SKRINCHIK_TEST_OUT");
         if out.ends_with(".gif") {
-            let size = size.unwrap_or([source.track.width as usize, source.track.height as usize]);
             let started = std::time::Instant::now();
-            crate::export::gif(Path::new(&movie), Path::new(&out), &parts, &notes, size, &Job::default()).unwrap();
-            println!("gif: {} by {}, {} bytes, in {} ms", size[0], size[1], std::fs::metadata(&out).unwrap().len(), started.elapsed().as_millis());
+            crate::export::gif(Path::new(&movie), Path::new(&out), &parts, &notes, &change, &Job::default()).unwrap();
+            println!("gif: {} bytes, in {} ms", std::fs::metadata(&out).unwrap().len(), started.elapsed().as_millis());
             return;
         }
-        let (summary, how) = trim_as(Path::new(&movie), Path::new(&out), &parts, &notes, &Job::default(), if size.is_some() { Way::Encode } else { way }, size).unwrap();
+        let way = if change.crop.is_some() || change.size.is_some() { Way::Encode } else { way };
+        let (summary, how) = trim_as(Path::new(&movie), Path::new(&out), &parts, &notes, &Job::default(), way, &change).unwrap();
         println!("cut: {how:?}, {} pictures, {} ms, {} bytes", summary.pictures, summary.millis, summary.bytes);
     }
 }

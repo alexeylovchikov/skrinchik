@@ -11,7 +11,7 @@
 //! given the shapes of that one.
 
 use crate::codec;
-use crate::cuts::{Part, Parts, Steps};
+use crate::cuts::{Part, Parts, RATES, Steps};
 use crate::i18n::{tr, trf};
 use crate::movie::Unreadable;
 use crate::notes::{Held, Notes};
@@ -19,7 +19,7 @@ use crate::overlay::Layer;
 use crate::player::{Player, Unopened};
 use crate::record_view::free_path;
 use crate::render::{FontChoice, Shape};
-use crate::trim::{Failed, Job, trim, trim_small};
+use crate::trim::{Change, Failed, Job, trim_to};
 use crate::widgets::*;
 use egui::{Align2, Color32, CornerRadius, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use egui_phosphor::regular as ic;
@@ -56,18 +56,50 @@ pub struct State {
     waiting: Option<PathBuf>,
 }
 
-/// What is done to a recording: the parts of it that are kept, and what is drawn over it.
+/// What is done to a recording: the parts of it that are kept and how fast each is played,
+/// what is drawn over it, and the frame that is kept of its pictures.
 #[derive(Clone)]
 struct Edit {
     parts: Parts,
     notes: Notes,
+    /// The left and top edge of the frame, how wide and how high it is; None is all of the
+    /// picture.
+    crop: Option<[u32; 4]>,
 }
 
 impl Edit {
-    /// The same parts, and the same notes at the same times in the same rows.
+    /// The same parts at the same pace, the same notes at the same times in the same rows,
+    /// the same frame.
     fn same(&self, other: &Edit) -> bool {
-        self.parts == other.parts && self.notes == other.notes
+        self.parts == other.parts && self.notes == other.notes && self.crop == other.crop
     }
+}
+
+/// No frame is smaller than this each way: the encoder takes none under sixteen pixels, and
+/// there is nothing to see in one.
+const LEAST_FRAME: u32 = 32;
+
+/// The frame the editor shows of its sheet as a frame of the pictures of a recording that is
+/// `width` by `height`: inside the picture, its edges on even pixels (the colour of a picture
+/// is stored for two pixels by two), no smaller than a frame may be. None is the whole.
+fn framed(frame: Option<[i32; 4]>, [width, height]: [u32; 2]) -> Option<[u32; 4]> {
+    let [x, y, w, h] = frame?;
+    let side = |at: i32, long: i32, whole: u32| -> (u32, u32) {
+        let whole = whole & !1;
+        let least = LEAST_FRAME.min(whole);
+        let (from, to) = ((at.max(0) as u32 + 1) & !1, ((at + long).max(0) as u32).min(whole) & !1);
+        let long = to.saturating_sub(from).max(least);
+        (from.min(whole - long), long)
+    };
+    let ((x, w), (y, h)) = (side(x, w, width), side(y, h, height));
+    ([x, y, w, h] != [0, 0, width & !1, height & !1]).then_some([x, y, w, h])
+}
+
+/// What a window that only shows what it looks like asks for by itself.
+#[derive(Clone, Copy, PartialEq)]
+enum Ask {
+    Crop,
+    Speed,
 }
 
 /// What is chosen on the time line: a note by its number, or a part by its place.
@@ -121,6 +153,13 @@ struct Showing {
     saving: Option<Saving>,
     /// When it was said that a picture for the editor gives up what is not saved.
     said: Option<std::time::Instant>,
+    /// The frame the editor was last given to show of its sheet: another one is its own.
+    framed: Option<[i32; 4]>,
+    /// The editor is setting the frame: the keys and most of the buttons wait for it.
+    framing: bool,
+    /// The window only shows what it looks like while the frame is set, or with the list of
+    /// paces open: asked for once the buttons have their places.
+    ask: Option<Ask>,
     /// The window only shows what it looks like with the list of what can be made of a
     /// recording open: it is asked for once the button it hangs on has its place.
     menu: bool,
@@ -210,6 +249,11 @@ const NOTE: Color32 = Color32::from_rgb(0x3a, 0x86, 0xe0);
 const NOTE_PICKED: Color32 = Color32::from_rgb(0x5a, 0xa2, 0xf2);
 
 /// `0:03.2`, or `1:02:03.2` from an hour on: a time to the tenth of a second.
+/// A pace in words: `2×`, `0.5×`.
+pub fn times(rate: u32) -> String {
+    if rate % 100 == 0 { format!("{}×", rate / 100) } else { format!("{}×", (rate as f32 / 100.0).to_string().trim_end_matches('0')) }
+}
+
 fn tenths(units: u64, scale: u64) -> String {
     let t = units * 10 / scale.max(1);
     let (s, t) = (t / 10, t % 10);
@@ -223,8 +267,6 @@ fn step_for(wide: f32) -> f64 {
     STEPS.into_iter().find(|s| *s as f32 * wide >= 64.0).unwrap_or(3600.0)
 }
 
-/// The name for the file a changed recording `path` goes to: the same name with a word that
-/// says what it is, and no second such word when it is changed once more.
 /// A file named `name` of the kind `kind` in `dir` that is not there yet.
 fn free_file(dir: &Path, name: &str, kind: &str) -> PathBuf {
     let mut path = dir.join(format!("{name}.{kind}"));
@@ -236,6 +278,8 @@ fn free_file(dir: &Path, name: &str, kind: &str) -> PathBuf {
     path
 }
 
+/// The name for the file a changed recording `path` goes to: the same name with a word that
+/// says what it is, and no second such word when it is changed once more.
 fn edited_name(path: &Path) -> String {
     let stem = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mark = trf("{} (Edited)", &[&""]);
@@ -268,6 +312,11 @@ pub enum Event {
     /// The list of what can be made of the recording is asked for: its bottom right corner
     /// belongs here.
     ExportMenu(Pos2),
+    /// The list of the paces a part can be played at is asked for: its bottom left corner
+    /// belongs here.
+    SpeedMenu(Pos2),
+    /// The frame of the pictures is to be set, or, while it is being set, left as it was.
+    Crop,
     /// A picture of the recording for the editor, with a name for it and where it is from.
     Picture { image: image::RgbaImage, name: String, from: String },
 }
@@ -277,8 +326,8 @@ impl Showing {
         let length = player.as_ref().map_or(pretend.1, |p| p.whole());
         // no part and no note is shorter than a tenth of a second, or than one picture
         let least = (scale / 10).max(grid);
-        let edit = Edit { parts: Parts::whole(length, least), notes: Notes::new(length, least) };
-        Showing { serial: serial(), path, size, player, texture: None, pixels: None, hold: None, sent: None, pretend, grid, edit, steps: Steps::default(), picked: None, out: Vec::new(), stale: true, begun: None, chosen: None, follow: 0, saving: None, said: None, menu: false }
+        let edit = Edit { parts: Parts::whole(length, least), notes: Notes::new(length, least), crop: None };
+        Showing { serial: serial(), path, size, player, texture: None, pixels: None, hold: None, sent: None, pretend, grid, edit, steps: Steps::default(), picked: None, out: Vec::new(), stale: true, begun: None, chosen: None, follow: 0, saving: None, said: None, menu: false, framed: None, framing: false, ask: None }
     }
 
     /// Where the recording stands, how long it is, whether it plays, and how many units of
@@ -342,10 +391,25 @@ impl Showing {
             }
     }
 
-    /// Something is cut off or out, or drawn over the recording: there is a new recording
-    /// to save.
+    /// Something is cut off or out, played at another pace, drawn over the recording or left
+    /// out of its pictures: there is a new recording to save.
     fn changed(&self) -> bool {
-        self.edit.parts.cuts() || !self.edit.notes.is_empty()
+        self.edit.parts.cuts() || !self.edit.parts.pace().is_empty() || !self.edit.notes.is_empty() || self.edit.crop.is_some()
+    }
+
+    /// The part whose pace the button shows and sets: the one that is chosen, or else the
+    /// one the recording stands in.
+    fn paced_part(&self) -> Option<usize> {
+        match self.picked {
+            Some(Pick::Part(i)) => Some(i),
+            _ => self.edit.parts.at(self.seen()),
+        }
+    }
+
+    /// How the pictures and their times are changed on the way to a file: the frame, the
+    /// pace of the parts, and `size` if they are made smaller.
+    fn change(&self, size: Option<[usize; 2]>) -> Change {
+        Change { crop: self.edit.crop.map(|c| c.map(|v| v as usize)), size, pace: self.edit.parts.pace() }
     }
 }
 
@@ -477,6 +541,57 @@ impl State {
         given
     }
 
+    /// Brings the frame the editor shows of its sheet and the frame that is kept of the
+    /// pictures together, once a frame. A frame other than the one the editor was given is
+    /// the user's: it is kept, on even pixels and inside the picture, and is a step that can
+    /// be gone back on. Says whether the editor was given another frame than it had.
+    pub fn crop(&mut self, frame: &mut Option<[i32; 4]>) -> bool {
+        let Some(sh) = self.showing.as_mut() else { return false };
+        if *frame != sh.framed {
+            let theirs = framed(*frame, sh.size);
+            if theirs != sh.edit.crop {
+                sh.steps.remember(sh.edit.clone());
+                (sh.edit.crop, sh.begun) = (theirs, None);
+            }
+        }
+        let ours = sh.edit.crop.map(|c| c.map(|v| v as i32));
+        let given = *frame != ours;
+        (*frame, sh.framed) = (ours, ours);
+        given
+    }
+
+    /// Says whether the editor is setting the frame: the keys are its own then.
+    pub fn framing(&mut self, on: bool) {
+        if let Some(sh) = self.showing.as_mut() {
+            sh.framing = on;
+        }
+    }
+
+    /// How fast the part that is chosen, or else the one the recording stands in, is played.
+    pub fn speed(&self) -> Option<u32> {
+        let sh = self.showing.as_ref()?;
+        sh.paced_part().map(|i| sh.edit.parts.rate(i))
+    }
+
+    /// The paces a part can be given.
+    pub fn speeds(&self) -> &'static [u32] {
+        &RATES
+    }
+
+    /// Gives that part another pace.
+    pub fn set_speed(&mut self, rate: u32) {
+        let Some(sh) = self.showing.as_mut() else { return };
+        if sh.saving.is_some() {
+            return;
+        }
+        let Some(i) = sh.paced_part() else { return };
+        let before = sh.edit.clone();
+        if sh.edit.parts.set_rate(i, rate) {
+            sh.steps.remember(before);
+            sh.begun = None;
+        }
+    }
+
     /// Paints the picture of the recording into `rect`, under what is drawn over it.
     pub fn picture(&mut self, painter: &egui::Painter, rect: Rect, ppp: f32) {
         let Some(sh) = self.showing.as_mut() else { return };
@@ -546,13 +661,31 @@ impl State {
 
     /// Shows the window as it looks with a recording in it, for a picture of the program:
     /// standing still, `playing`, with parts cut out of it (`trim`), with something drawn
-    /// over it (`notes`), with what is left being written (`saving`) or with the list of what
-    /// can be made of it open (`export`).
+    /// over it (`notes`), with what is left being written (`saving`), with the list of what
+    /// can be made of it open (`export`), with the frame of its pictures being set (`crop`)
+    /// or with parts at other paces and the list of paces open (`speed`).
     pub fn show_as(&mut self, what: &str) {
         let second = PRETEND_SCALE;
         let sample = crate::sample::sample_image();
         let path = PathBuf::from(format!("{}.mp4", trf("Recording {}", &[&"14-05-09"])));
         let mut sh = Showing::new(path, None, [sample.width(), sample.height()], (27 * second, 83 * second, what == "playing"), second / 30, second);
+        sh.ask = match what {
+            "crop" => Some(Ask::Crop),
+            "speed" => Some(Ask::Speed),
+            _ => None,
+        };
+        if what == "crop" {
+            let (w, h) = (sample.width(), sample.height());
+            sh.edit.crop = framed(Some([(w as f32 * 0.42) as i32, (h as f32 * 0.06) as i32, (w as f32 * 0.54) as i32, (h as f32 * 0.72) as i32]), [w, h]);
+        }
+        if what == "speed" {
+            for at in [20 * second, 46 * second] {
+                sh.edit.parts.split(at);
+            }
+            sh.edit.parts.set_rate(1, 400);
+            sh.edit.parts.set_rate(2, 50);
+            sh.picked = Some(Pick::Part(1));
+        }
         if matches!(what, "trim" | "saving") {
             for at in [9 * second + 8100, 22 * second, 31 * second, 58 * second] {
                 sh.edit.parts.split(at);
@@ -617,12 +750,25 @@ impl State {
         why.map(|why| Event::Toast(trf("Couldn't save the recording: {}", &[&why])))
     }
 
+    /// Opens the recording in the program the system has for it (`folder`: the folder it
+    /// lies in), and says so if that fails.
+    pub fn open_outside(&self, folder: bool) -> Option<Event> {
+        let sh = self.showing.as_ref()?;
+        let target = if folder { sh.path.parent() } else { Some(sh.path.as_path()) };
+        (!target.is_some_and(crate::app::open_with_system)).then(|| Event::Toast(tr("Couldn't open the recording").into()))
+    }
+
     /// How large a GIF or a smaller copy of the recording may be made: its own size first,
     /// then the smaller ones.
     pub fn export_sizes(&self) -> Vec<[usize; 2]> {
         let Some(sh) = &self.showing else { return Vec::new() };
-        let mut sizes: Vec<[usize; 2]> = EXPORT_SIZES.iter().map(|percent| crate::export::sized(sh.size[0] as usize, sh.size[1] as usize, *percent)).collect();
+        // of the frame that is kept of the pictures
+        let [w, h] = sh.edit.crop.map_or(sh.size, |c| [c[2], c[3]]);
+        let mut sizes: Vec<[usize; 2]> = EXPORT_SIZES.iter().map(|percent| crate::export::sized(w as usize, h as usize, *percent)).collect();
         sizes.dedup();
+        // the encoder takes no picture under sixteen pixels a side
+        let whole = sizes.first().copied();
+        sizes.retain(|s| Some(*s) == whole || s[0].min(s[1]) >= 16);
         sizes
     }
 
@@ -653,7 +799,7 @@ impl State {
             let drawn = crate::render::annotate(&shapes, [0, 0, w as i32, h as i32], Color32::TRANSPARENT);
             Layer::new(drawn.data(), drawn.width() as usize, drawn.height() as usize)
         });
-        match crate::export::picture(&sh.path, time, note.as_ref()) {
+        match crate::export::picture(&sh.path, time, note.as_ref(), sh.edit.crop.map(|c| c.map(|v| v as usize))) {
             Ok(image) => {
                 let name = |path: &Path, of: fn(&Path) -> Option<&std::ffi::OsStr>| of(path).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 // named after the recording and the time it is of
@@ -681,6 +827,10 @@ impl State {
         let (tx, done) = mpsc::channel();
         let work = {
             let (from, to, job, ctx, parts) = (sh.path.clone(), to.clone(), job.clone(), ctx.clone(), sh.edit.parts.merged());
+            let change = sh.change(match export {
+                Some(Export::Gif(size) | Export::Copy(size)) => Some(size),
+                _ => None,
+            });
             // what is seen together is drawn together: one picture for each stretch of time
             // between two notes coming or going
             let (notes, [w, h]) = (sh.edit.notes.flat(), sh.size);
@@ -694,9 +844,8 @@ impl State {
                     })
                     .collect();
                 let done = match export {
-                    Some(Export::Gif(size)) => crate::export::gif(&from, &to, &parts, &layers, size, &job),
-                    Some(Export::Copy(size)) => trim_small(&from, &to, &parts, &layers, size, &job).map(|_| ()),
-                    _ => trim(&from, &to, &parts, &layers, &job).map(|_| ()),
+                    Some(Export::Gif(_)) => crate::export::gif(&from, &to, &parts, &layers, &change, &job),
+                    _ => trim_to(&from, &to, &parts, &layers, &change, &job).map(|_| ()),
                 };
                 let _ = tx.send(done);
                 ctx.request_repaint();
@@ -751,7 +900,9 @@ impl State {
         let (mut step, mut escape, mut save) = (0i64, false, false);
         let (mut split, mut remove, mut undo, mut redo) = (false, false, false, false);
         let (mut start_here, mut end_here) = (false, false);
-        if !ctx.text_edit_focused() {
+        // while the frame of the pictures is being set, the keys are the editor's
+        let framing = sh.framing;
+        if !ctx.text_edit_focused() && !framing {
             // a key with Ctrl is taken before the same key without, and with Shift before
             // without: the plainer one would answer to both
             let (plain, command, shift) = (Modifiers::NONE, Modifiers::COMMAND, Modifiers::SHIFT);
@@ -900,7 +1051,11 @@ impl State {
             painter.rect_filled(lane, CornerRadius::same(8), Color32::from_rgb(0x1a, 0x1a, 0x1d));
             for (i, &part) in sh.edit.parts.list().iter().enumerate() {
                 let picked = sh.picked == Some(Pick::Part(i));
-                paint_strip(strip_of(lane, part), if picked { KEPT_PICKED } else { KEPT }, picked, None, tenths(part.1 - part.0, scale), Color32::from_rgb(0x0c, 0x2a, 0x1c), 7);
+                // how long the part takes at its pace, and the pace if it is not its own
+                let rate = sh.edit.parts.rate(i);
+                let takes = tenths((part.1 - part.0) * 100 / rate.max(1) as u64, scale);
+                let words = if rate == 100 { takes } else { format!("{} · {takes}", times(rate)) };
+                paint_strip(strip_of(lane, part), if picked { KEPT_PICKED } else { KEPT }, picked, None, words, Color32::from_rgb(0x0c, 0x2a, 0x1c), 7);
             }
             // where the recording stands
             let head = x_of(at).round();
@@ -1058,54 +1213,66 @@ impl State {
         // while something is written they have nothing to do, and Cancel takes their place
         let mut tools_right = time.right() + 8.0;
         if !saving {
-            let tools = group(ui, time.right() + 16.0, 2);
+            let tools = group(ui, time.right() + 14.0, 4);
             tools_right = tools.right();
-            let can_split = in_note.map_or_else(|| sh.edit.parts.clone().split(cut_at), |id| sh.edit.notes.splits(id, cut_at));
+            let can_split = !framing && in_note.map_or_else(|| sh.edit.parts.clone().split(cut_at), |id| sh.edit.notes.splits(id, cut_at));
             if button(ui, pos2(tools.left() + 24.0, row_y), "video-split", ic::SCISSORS, can_split, tr("Cut in Two Here (S)")) {
                 split = true;
             }
-            let can_remove = sh.picked.is_some_and(|what| matches!(what, Pick::Note(_)) || sh.edit.parts.list().len() > 1);
+            let can_remove = !framing && sh.picked.is_some_and(|what| matches!(what, Pick::Note(_)) || sh.edit.parts.list().len() > 1);
             let hint = if note.is_some() { tr("Remove the Note (Delete)") } else { tr("Take the Part Out (Delete)") };
             if button(ui, pos2(tools.left() + 58.0, row_y), "video-remove", ic::TRASH, can_remove, hint) {
                 remove = true;
             }
+            // the frame that is kept of the pictures is set on the picture itself
+            let crop = Rect::from_center_size(pos2(tools.left() + 92.0, row_y), vec2(32.0, 32.0));
+            if round_icon_button(ui, crop, Id::new("video-crop"), ic::CROP, 18.0, framing, None, true).on_hover_text(tr("Crop")).clicked() || sh.ask == Some(Ask::Crop) {
+                event = Some(Event::Crop);
+            }
+            // how fast the part that is chosen, or the one the recording stands in, is played
+            let part = sh.paced_part();
+            let rate = part.map_or(100, |i| sh.edit.parts.rate(i));
+            let pace = Rect::from_center_size(pos2(tools.left() + 126.0, row_y), vec2(34.0, 32.0));
+            let resp = ui.interact(pace, Id::new("video-speed"), if part.is_some() && !framing { Sense::click() } else { Sense::hover() }).on_hover_text(tr("Speed of the Part"));
+            if resp.hovered() && part.is_some() && !framing {
+                painter.rect_filled(pace, CornerRadius::same(16), Color32::from_white_alpha(18));
+            }
+            let colour = if part.is_none() || framing { DIM.gamma_multiply(0.5) } else if rate == 100 { TEXT } else { ACCENT };
+            painter.text(pace.center(), Align2::CENTER_CENTER, times(rate), bold(12.5), colour);
+            if resp.clicked() || (sh.ask == Some(Ask::Speed) && part.is_some()) {
+                event = Some(Event::SpeedMenu(pos2(tools.left(), tools.top() - 6.0)));
+            }
+            sh.ask = None;
         }
 
-        let file = group(ui, area.right() - 12.0 - 150.0, 4);
-        // a GIF, a smaller copy or a picture for the editor: the list opens above the button
-        if button(ui, pos2(file.left() + 24.0, row_y), "video-export", ic::EXPORT, !saving, tr("Export")) || std::mem::take(&mut sh.menu) {
+        let file = group(ui, area.right() - 12.0 - 82.0, 2);
+        // a GIF, a smaller copy or a picture for the editor, and the file itself in another
+        // program or in its folder: the list opens above the button
+        if button(ui, pos2(file.left() + 24.0, row_y), "video-export", ic::EXPORT, !saving && !framing, tr("Export")) || std::mem::take(&mut sh.menu) {
             event = Some(Event::ExportMenu(pos2(file.right(), file.top() - 6.0)));
         }
-        for (i, (glyph, hint, id)) in [(ic::ARROW_SQUARE_OUT, tr("Open in Another Program"), "video-out"), (ic::FOLDER_OPEN, tr("Show in Folder"), "video-folder")].into_iter().enumerate() {
-            if button(ui, pos2(file.left() + 58.0 + 34.0 * i as f32, row_y), id, glyph, true, hint) {
-                let target = if i == 0 { Some(sh.path.as_path()) } else { sh.path.parent() };
-                if !target.is_some_and(crate::app::open_with_system) {
-                    event = Some(Event::Toast(tr("Couldn't open the recording").into()));
-                }
-            }
-        }
-        if button(ui, pos2(file.left() + 126.0, row_y), "video-x", ic::X, true, tr("Close")) {
+        if button(ui, pos2(file.left() + 58.0, row_y), "video-x", ic::X, true, tr("Close")) {
             close = true;
         }
-        let history = group(ui, file.left() - 13.0 - 82.0, 2);
-        if button(ui, pos2(history.left() + 24.0, row_y), "video-undo", ic::ARROW_U_UP_LEFT, !saving && sh.steps.can_undo(), tr("Undo (Ctrl+Z)")) {
+        let history = group(ui, file.left() - 10.0 - 82.0, 2);
+        if button(ui, pos2(history.left() + 24.0, row_y), "video-undo", ic::ARROW_U_UP_LEFT, !saving && !framing && sh.steps.can_undo(), tr("Undo (Ctrl+Z)")) {
             undo = true;
         }
-        if button(ui, pos2(history.left() + 58.0, row_y), "video-redo", ic::ARROW_U_UP_RIGHT, !saving && sh.steps.can_redo(), tr("Redo (Ctrl+Shift+Z)")) {
+        if button(ui, pos2(history.left() + 58.0, row_y), "video-redo", ic::ARROW_U_UP_RIGHT, !saving && !framing && sh.steps.can_redo(), tr("Redo (Ctrl+Shift+Z)")) {
             redo = true;
         }
         // what is left is saved as a new recording; there is nothing to save while nothing
         // is cut out and nothing is drawn
         let changed = sh.changed();
-        let pill = Rect::from_min_max(pos2((history.left() - 13.0 - 110.0).max(tools_right + 8.0), row_y - 17.0), pos2(history.left() - 13.0, row_y + 17.0));
+        let pill = Rect::from_min_max(pos2((history.left() - 10.0 - 110.0).max(tools_right + 8.0), row_y - 17.0), pos2(history.left() - 10.0, row_y + 17.0));
         if pill.width() > 60.0 {
             if saving {
                 if pill_button(ui, pill, Id::new("video-save-stop"), tr("Cancel"), None, BTN, BTN_HOVER, 17.0).clicked() {
                     sh.saving = None;
                 }
             } else {
-                let (fill, hover) = if changed { (ACCENT, ACCENT_HOVER) } else { (STEP, STEP) };
-                if pill_button(ui, pill, Id::new("video-save"), tr("Save"), None, fill, hover, 17.0).clicked() {
+                let (fill, hover) = if changed && !framing { (ACCENT, ACCENT_HOVER) } else { (STEP, STEP) };
+                if pill_button(ui, pill, Id::new("video-save"), tr("Save"), None, fill, hover, 17.0).clicked() && !framing {
                     save = true;
                 }
             }
@@ -1161,7 +1328,7 @@ impl State {
             }
         }
         if let Some(player) = &sh.player {
-            player.keep(&sh.edit.parts.merged());
+            player.keep(&sh.edit.parts.merged(), &sh.edit.parts.pace());
             if (sh.hold.is_some() || sh.saving.is_some()) && playing {
                 player.pause();
             }
@@ -1495,6 +1662,100 @@ mod tests {
         assert_eq!(state.colour_at(0.6, 0.6), Some(Color32::from_gray(60)));
         // the far edge is the last pixel, not one past it
         assert_eq!(state.colour_at(1.0, 1.0), Some(Color32::from_gray(70)));
+    }
+
+    #[test]
+    fn a_frame_set_by_the_editor_is_kept_inside_the_picture_on_even_pixels() {
+        let size = [1280, 720];
+        assert_eq!(framed(None, size), None);
+        assert_eq!(framed(Some([0, 0, 1280, 720]), size), None);
+        assert_eq!(framed(Some([100, 50, 400, 300]), size), Some([100, 50, 400, 300]));
+        // odd edges go inward to even ones
+        assert_eq!(framed(Some([101, 51, 400, 300]), size), Some([102, 52, 398, 298]));
+        assert_eq!(framed(Some([100, 50, 401, 301]), size), Some([100, 50, 400, 300]));
+        // what reaches out of the picture is cut off, and what is left of nearly all of it is all
+        assert_eq!(framed(Some([-40, -30, 400, 300]), size), Some([0, 0, 360, 270]));
+        assert_eq!(framed(Some([1000, 600, 900, 900]), size), Some([1000, 600, 280, 120]));
+        assert_eq!(framed(Some([-5, -5, 2000, 2000]), size), None);
+        // no smaller than a frame may be, and still inside
+        assert_eq!(framed(Some([100, 50, 3, 3]), size), Some([100, 50, 32, 32]));
+        assert_eq!(framed(Some([1275, 715, 5, 5]), size), Some([1248, 688, 32, 32]));
+        assert_eq!(framed(Some([5000, 5000, 10, 10]), size), Some([1248, 688, 32, 32]));
+        // a picture with an odd side, and one too small to be framed
+        assert_eq!(framed(Some([0, 0, 641, 361]), [641, 361]), None);
+        assert_eq!(framed(Some([2, 2, 10, 10]), [20, 20]), None);
+    }
+
+    #[test]
+    fn the_frame_is_a_step_of_the_recording_and_comes_back_to_the_editor() {
+        let (mut state, _) = window(5);
+        let size = showing(&mut state).size;
+        let mut frame = None;
+        // nothing set: nothing given, nothing to save
+        assert!(!state.crop(&mut frame) && frame.is_none() && !showing(&mut state).changed());
+        // the editor sets one: it is the recording's, on even pixels, and a step
+        frame = Some([101, 50, 400, 300]);
+        assert!(state.crop(&mut frame));
+        assert_eq!((frame, showing(&mut state).edit.crop), (Some([102, 50, 398, 300]), Some([102, 50, 398, 298 + 2])));
+        assert!(showing(&mut state).changed() && showing(&mut state).steps.can_undo());
+        // as it is, frame after frame, nothing more happens
+        assert!(!state.crop(&mut frame) && !state.crop(&mut frame));
+        let sizes = state.export_sizes();
+        assert_eq!(sizes[0], [398, 300]);
+        // a step back: the editor is given the whole picture again, and that is no new step
+        assert!(showing(&mut state).step(false));
+        assert!(state.crop(&mut frame) && frame.is_none());
+        assert!(!showing(&mut state).steps.can_undo() && showing(&mut state).steps.can_redo());
+        assert!(showing(&mut state).step(true));
+        assert!(state.crop(&mut frame) && frame == Some([102, 50, 398, 300]));
+        // the whole picture set again is no frame, and a step too
+        frame = Some([0, 0, size[0] as i32, size[1] as i32]);
+        assert!(state.crop(&mut frame) && frame.is_none() && showing(&mut state).edit.crop.is_none());
+        assert!(!showing(&mut state).changed());
+        assert!(showing(&mut state).step(false) && state.crop(&mut frame) && frame.is_some());
+        // a tiny frame near the corner is made as large as a frame may be
+        frame = Some([size[0] as i32 - 4, 0, 4, 4]);
+        state.crop(&mut frame);
+        assert_eq!(frame, Some([(size[0] & !1) as i32 - 32, 0, 32, 32]));
+        // only its own size is offered then: a third of it is too small for the encoder
+        assert_eq!(state.export_sizes(), [[32, 32], [24, 24], [16, 16]]);
+    }
+
+    #[test]
+    fn a_part_is_given_a_pace_and_shows_it() {
+        let (mut state, _) = window(5);
+        assert_eq!((state.speed(), state.speeds().len()), (Some(100), 6));
+        // the part the recording stands in, while none is chosen
+        showing(&mut state).edit.parts.split(20 * PRETEND_SCALE);
+        state.set_speed(200);
+        assert_eq!(showing(&mut state).edit.parts.pace(), [((0, 20 * PRETEND_SCALE), 200)]);
+        assert!(showing(&mut state).changed() && showing(&mut state).steps.can_undo());
+        // the one that is chosen, wherever the recording stands
+        showing(&mut state).picked = Some(Pick::Part(1));
+        assert_eq!(state.speed(), Some(100));
+        state.set_speed(50);
+        assert_eq!((showing(&mut state).edit.parts.rate(0), showing(&mut state).edit.parts.rate(1), state.speed()), (200, 50, Some(50)));
+        // the same pace again is no step; a step back takes the last one away
+        let steps = |state: &mut State| {
+            let mut n = 0;
+            while showing(state).step(false) {
+                n += 1;
+            }
+            n
+        };
+        state.set_speed(50);
+        assert!(showing(&mut state).step(false));
+        assert_eq!((showing(&mut state).edit.parts.rate(0), showing(&mut state).edit.parts.rate(1)), (200, 100));
+        assert_eq!(steps(&mut state), 1);
+        assert!(!showing(&mut state).changed());
+        // where nothing is kept there is no part to set
+        showing(&mut state).edit.parts.split(20 * PRETEND_SCALE);
+        showing(&mut state).edit.parts.remove(0);
+        showing(&mut state).picked = None;
+        assert_eq!(state.speed(), None);
+        state.set_speed(400);
+        assert!(showing(&mut state).edit.parts.pace().is_empty());
+        assert_eq!((times(100), times(200), times(50), times(75), times(150), times(400)), ("1×".into(), "2×".into(), "0.5×".into(), "0.75×".into(), "1.5×".into(), "4×".into()));
     }
 
     #[test]

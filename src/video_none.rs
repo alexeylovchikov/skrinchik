@@ -18,10 +18,17 @@ pub enum Export {
     Copy([usize; 2]),
 }
 
+/// A pace in words.
+pub fn times(rate: u32) -> String {
+    format!("{}×", rate as f32 / 100.0)
+}
+
 pub enum Event {
     Toast(String),
     NeedsCodec,
     ExportMenu(egui::Pos2),
+    SpeedMenu(egui::Pos2),
+    Crop,
     Picture { image: image::RgbaImage, name: String, from: String },
 }
 
@@ -81,6 +88,26 @@ impl State {
     }
 
     pub fn show_as(&mut self, _what: &str) {}
+
+    pub fn crop(&mut self, _frame: &mut Option<[i32; 4]>) -> bool {
+        false
+    }
+
+    pub fn framing(&mut self, _on: bool) {}
+
+    pub fn speed(&self) -> Option<u32> {
+        None
+    }
+
+    pub fn speeds(&self) -> &'static [u32] {
+        &[]
+    }
+
+    pub fn set_speed(&mut self, _rate: u32) {}
+
+    pub fn open_outside(&self, _folder: bool) -> Option<Event> {
+        None
+    }
 
     pub fn export_sizes(&self) -> Vec<[usize; 2]> {
         Vec::new()

@@ -60,9 +60,11 @@ The name is the Russian diminutive of "screenshot".
   is dragged up or down to another row. While a note is on the screen its shape is moved and
   changed as on a screenshot, and the shape that is clicked on has its strip marked. **Save**
   writes what is left, with the notes drawn into the pictures, to a new file beside the
-  recording, which itself stays as it is. **Export**, in the bottom row, makes a GIF of what
-  is left, or a smaller copy of it, or hands the picture on the screen to the editor as a
-  screenshot. See [Screen recording](#screen-recording).
+  recording, which itself stays as it is. **Crop**, beside the scissors, sets the frame that
+  is kept of the pictures, and the button next to it plays a part faster or slower, from half
+  to four times its pace. **Export**, in the bottom row, makes a GIF of what is left, or a
+  smaller copy of it, or hands the picture on the screen to the editor as a screenshot. See
+  [Screen recording](#screen-recording).
 - **Backgrounds** — none, a solid colour, a gradient (linear, radial or conic) or an image,
   with presets for gradients and images.
 - **Framing** — padding, corner radius, shadow, rotation, auto balance and fixed aspect
@@ -372,9 +374,27 @@ images and cutting a band out; the highlighter lays its colour over the picture 
 not darken it as on a screenshot. While a recording is open, S, I and O are its own keys, so
 the Select and Oval tools are taken with 0 and 6.
 
+**Crop** sets one frame for the whole recording, with the frame a screenshot is cropped
+with: drag its corners and sides, or draw a new one, and take it with Enter or **Confirm**
+(Esc leaves the frame as it was). The frame keeps inside the picture, on even pixels, and is
+no smaller than 32 by 32. The window then shows what is in the frame, the notes stay where
+they were drawn, and Ctrl+Z goes back on the frame as on a cut. A recording saved with a
+frame has every picture encoded anew.
+
+The **pace** of a part is set with the button that shows it (1× as recorded): of the part
+that is chosen, or else of the one the recording stands in, at 0.5×, 0.75×, 1×, 1.5×, 2× or
+4×. Cut the recording in two with the scissors to give a stretch of it a pace of its own. The
+window plays each part at its pace, and its strip shows the pace and how long the part takes
+then; the times along the line and the clock stay those of the recording as it was made. A
+note over a faster part is seen for as much less time. Saving gives the pictures other times
+and changes nothing else in them, so they are still copied as they are: a part at 4× that
+was recorded with thirty pictures a second has a hundred and twenty a second in the file,
+and a player shows as many of them as it has time for.
+
 **Export** makes other things of the recording as it is in the window, with what is cut out
-left out and the notes drawn in, whether or not that was saved; the recording stays open and
-is not changed. A **GIF** is written beside the recording under its name, as large as the
+left out, the notes drawn in, the pictures cut to the frame and the parts at their pace,
+whether or not that was saved; the recording stays open and is not changed. The same list
+opens the file in another program and shows it in its folder. A **GIF** is written beside the recording under its name, as large as the
 recording or at three quarters, a half or a third of its size. It has at most ten pictures a
 second, and a picture of it only when something on the screen changed, holding only what
 changed; each picture has 256 colours of its own, chosen for what it holds, so smooth

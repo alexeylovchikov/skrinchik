@@ -10,10 +10,10 @@
 //! colours of each picture are chosen for the pixels it holds.
 
 use crate::codec::{Decoder, Yuv};
-use crate::cuts::{Part, merged};
+use crate::cuts::{Part, merged, paced};
 use crate::movie::{Movie, Unreadable};
 use crate::overlay::Layer;
-use crate::trim::{Failed, Job, stretches};
+use crate::trim::{Change, Failed, Job, stretches};
 use egui::Color32;
 use std::borrow::Cow;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -92,6 +92,27 @@ pub fn shrink(src: &Yuv, width: usize, height: usize, out: &mut Yuv) {
     }
 }
 
+/// The frame `[left, top, width, height]` of the picture `src` (all even, inside it), into
+/// `out`.
+pub fn crop(src: &Yuv, [x, y, w, h]: [usize; 4], out: &mut Yuv) {
+    let (sw, sh) = (src.width, src.height);
+    let (y_len, c_len) = (sw * sh, sw / 2 * (sh / 2));
+    (out.width, out.height) = (w, h);
+    out.data.clear();
+    if src.data.len() < y_len + 2 * c_len || x + w > sw || y + h > sh {
+        out.data.resize(w * h * 3 / 2, 0);
+        return;
+    }
+    for row in src.data[..y_len].chunks_exact(sw).skip(y).take(h) {
+        out.data.extend_from_slice(&row[x..x + w]);
+    }
+    for plane in [&src.data[y_len..y_len + c_len], &src.data[y_len + c_len..y_len + 2 * c_len]] {
+        for row in plane.chunks_exact(sw / 2).skip(y / 2).take(h / 2) {
+            out.data.extend_from_slice(&row[x / 2..x / 2 + w / 2]);
+        }
+    }
+}
+
 // ------------------------------------------------------------ the pictures of a recording
 
 fn unreadable(e: Unreadable) -> Failed {
@@ -147,13 +168,18 @@ impl Reel {
 }
 
 /// The picture of the recording `from` that is on the screen at `time` (in units of its
-/// track), as large as it was recorded, with `note` drawn on it.
-pub fn picture(from: &Path, time: u64, note: Option<&Layer>) -> Result<image::RgbaImage, Failed> {
+/// track), as large as it was recorded, with `note` drawn on it; only the `frame` of it, if
+/// one is given.
+pub fn picture(from: &Path, time: u64, note: Option<&Layer>, frame: Option<[usize; 4]>) -> Result<image::RgbaImage, Failed> {
     let mut reel = Reel::open(from)?;
     let mut yuv = Yuv::default();
     reel.picture(reel.movie.at_time(time), &mut yuv, None)?;
     if let Some(note) = note {
         note.lay(&mut yuv);
+    }
+    if let Some(frame) = (Change { crop: frame, ..Change::default() }).frame(yuv.width, yuv.height)? {
+        let whole = std::mem::take(&mut yuv);
+        crop(&whole, frame, &mut yuv);
     }
     let mut pixels = Vec::new();
     let (w, h) = yuv.as_planes().ok_or_else(|| "the picture is not whole".to_string())?.paint(1, &mut pixels);
@@ -381,12 +407,13 @@ impl<W: Write> Gif<W> {
 }
 
 /// Writes the `parts` of the recording `from`, one after the other, with the `notes` drawn
-/// on them (see `trim`), to the GIF `to`, its pictures `size` large. It plays over and over.
-pub fn gif(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], size: [usize; 2], job: &Job) -> Result<(), Failed> {
+/// on them (see `trim`), to the GIF `to`: its pictures cut to the frame, made the size and
+/// played at the pace that `change` says. It plays over and over.
+pub fn gif(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], change: &Change, job: &Job) -> Result<(), Failed> {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     // under another name until it is whole, as a cut is
     let tmp = to.with_extension(format!("gif.{}-{}.tmp", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
-    let done = write_gif(from, &tmp, parts, notes, size, job).and_then(|()| {
+    let done = write_gif(from, &tmp, parts, notes, change, job).and_then(|()| {
         if job.cancel.load(Ordering::Relaxed) {
             return Err(Failed::Cancelled);
         }
@@ -398,9 +425,11 @@ pub fn gif(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], size
     done
 }
 
-fn write_gif(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], size: [usize; 2], job: &Job) -> Result<(), Failed> {
+fn write_gif(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], change: &Change, job: &Job) -> Result<(), Failed> {
     let mut reel = Reel::open(from)?;
     let length = reel.movie.length();
+    let frame = change.frame(reel.movie.track.width as usize, reel.movie.track.height as usize)?;
+    let size = change.size.unwrap_or_else(|| frame.map_or([reel.movie.track.width as usize, reel.movie.track.height as usize], |f| [f[2], f[3]]));
     let kept: Vec<(u64, u64, usize, usize)> = merged(parts, length).into_iter().map(|(start, end)| (start, end, reel.movie.at_time(start), reel.movie.at_time(end - 1))).collect();
     if kept.is_empty() {
         return Err(Failed::Other("nothing is left of the recording".into()));
@@ -409,7 +438,7 @@ fn write_gif(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], si
     // the times a picture of the GIF may come at: so many a second, counted from its start
     let tick = (reel.movie.track.timescale as u64 / GIF_RATE).max(1);
     let mut out = Gif::new(std::io::BufWriter::new(std::fs::File::create(to)?), size[0], size[1])?;
-    let (mut whole, mut yuv, mut small, mut pixels) = (Yuv::default(), Yuv::default(), Yuv::default(), Vec::new());
+    let (mut whole, mut yuv, mut framed, mut small, mut pixels) = (Yuv::default(), Yuv::default(), Yuv::default(), Yuv::default(), Vec::new());
     // how long the parts written so far are: where the next one starts in the GIF
     let mut written = 0;
     for (start, end, first, last) in kept {
@@ -421,7 +450,9 @@ fn write_gif(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], si
             for (n, &(at, note)) in makes.iter().enumerate() {
                 let until = makes.get(n + 1).map_or(to, |next| next.0);
                 // it is seen in the GIF from the first of those times it is on the screen at
-                let (a, b) = ((written + at - start).div_ceil(tick), (written + until - start).div_ceil(tick));
+                // (at the pace of the part, counted from its start)
+                let then = |at: u64| written + paced(&change.pace, start, at);
+                let (a, b) = (then(at).div_ceil(tick), then(until).div_ceil(tick));
                 if a >= b {
                     continue;
                 }
@@ -435,6 +466,13 @@ fn write_gif(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], si
                     }
                     None => &whole,
                 };
+                let picture = match frame {
+                    Some(frame) => {
+                        crop(picture, frame, &mut framed);
+                        &framed
+                    }
+                    None => picture,
+                };
                 let picture = if [picture.width, picture.height] == size {
                     picture
                 } else {
@@ -446,7 +484,7 @@ fn write_gif(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], si
             }
             job.done.fetch_add(1, Ordering::Relaxed);
         }
-        written += end - start;
+        written += paced(&change.pace, start, end);
     }
     out.finish()?.flush()?;
     Ok(())
@@ -639,7 +677,7 @@ mod tests {
         let units: Vec<Part> = parts.iter().map(|p: &(u64, u64)| (p.0 * 1000, p.1 * 1000)).collect();
         for size in [[320, 240], [160, 120], [106, 80]] {
             let job = Job::default();
-            gif(&from, &to, &units, &notes, size, &job).unwrap();
+            gif(&from, &to, &units, &notes, &Change { size: Some(size), ..Change::default() }, &job).unwrap();
             assert_eq!((job.done.load(Ordering::Relaxed), job.total.load(Ordering::Relaxed)), (9, 9), "{size:?}");
             let frames = played(&std::fs::read(&to).unwrap());
             // 41 thirtieths of a second are kept: fourteen tenths, the last one begun
@@ -667,11 +705,87 @@ mod tests {
         std::fs::remove_file(&to).unwrap();
         let job = Job::default();
         job.cancel.store(true, Ordering::Relaxed);
-        assert!(matches!(gif(&from, &to, &units, &notes, [160, 120], &job), Err(Failed::Cancelled)));
-        assert!(gif(&from, &to, &[(5, 5)], &[], [160, 120], &Job::default()).is_err());
-        assert!(gif(&from.with_file_name("none.mp4"), &to, &units, &[], [160, 120], &Job::default()).is_err());
+        let small = Change { size: Some([160, 120]), ..Change::default() };
+        assert!(matches!(gif(&from, &to, &units, &notes, &small, &job), Err(Failed::Cancelled)));
+        assert!(gif(&from, &to, &[(5, 5)], &[], &small, &Job::default()).is_err());
+        assert!(gif(&from.with_file_name("none.mp4"), &to, &units, &[], &small, &Job::default()).is_err());
         assert_eq!(files(to.parent().unwrap()), ["recording.mp4"]);
         let _ = std::fs::remove_dir_all(from.parent().unwrap());
+    }
+
+    /// With the real library: `SKRINCHIK_DATA_DIR=<folder with codecs/> cargo test export -- --ignored`.
+    #[test]
+    #[ignore]
+    fn a_gif_keeps_to_the_frame_and_the_pace_of_the_recording() {
+        use crate::player::tests::{END, TICKS, grey, record, temp};
+        let from = temp("gif-frame");
+        let to = from.with_file_name("out.gif");
+        let (w, h) = (320, 240);
+        record(&from, w, h);
+        let light = 250u8;
+        let notes = [((40_000, 60_000), boxed(w, h, (w / 2 - 20, h / 2 - 20, w / 2 + 20, h / 2 + 20), light))];
+        // the first 35 thirtieths of a second twice as fast, the rest as it was recorded
+        let pace = vec![((0, 35_000), 200)];
+        for (crop, size) in [(Some([100, 80, 120, 80]), None), (Some([100, 80, 120, 80]), Some([60, 40])), (None, None)] {
+            let name = format!("{crop:?} at {size:?}");
+            gif(&from, &to, &[(0, END * 1000)], &notes, &Change { crop, size, pace: pace.clone() }, &Job::default()).unwrap();
+            let frames = played(&std::fs::read(&to).unwrap());
+            // 17.5 and 40 thirtieths of a second: twenty tenths, the last one begun
+            assert_eq!(frames.iter().map(|f| f.0).sum::<u32>(), 2000, "{name}");
+            let [gw, gh] = size.unwrap_or(crop.map_or([w, h], |c| [c[2], c[3]]));
+            let mut tenth = 0u64;
+            for (millis, screen) in &frames {
+                assert_eq!(screen.dimensions(), (gw as u32, gh as u32), "{name}");
+                for _ in 0..millis / 100 {
+                    // where this tenth of a second is in the recording, in thousandths of a
+                    // thirtieth, and which picture is there
+                    let at = tenth * 3000;
+                    let then = if at < 17_500 { at * 2 } else { 35_000 + at - 17_500 };
+                    let i = TICKS.iter().rposition(|t| *t * 1000 <= then).unwrap();
+                    let drawn = (40_000..60_000).contains(&then);
+                    let see = |across: f32, down: f32| screen.get_pixel((gw as f32 * across) as u32, (gh as f32 * down) as u32).0;
+                    let near = |got: [u8; 4], want: u8| got[..3].iter().all(|v| v.abs_diff(want) <= 14) && got[3] == 255;
+                    assert!(near(see(0.5, 0.5), if drawn { light } else { grey(i) }), "the middle at tenth {tenth} of {name}: {:?}", see(0.5, 0.5));
+                    // a little in from the left top corner of the frame there is a light
+                    // stripe, where the whole picture has a dark one
+                    let corner = see(0.134, 0.1);
+                    assert!(if crop.is_some() { corner[0] > 150 } else { corner[0] < 90 }, "the corner at tenth {tenth} of {name}: {corner:?}");
+                    tenth += 1;
+                }
+            }
+            assert_eq!(tenth, 20, "{name}");
+        }
+        // one picture of it, cut to the frame
+        let image = picture(&from, 50_500, Some(&notes[0].1), Some([100, 80, 120, 80])).unwrap();
+        assert_eq!(image.dimensions(), (120, 80));
+        assert!(image.get_pixel(60, 40).0[..3].iter().all(|v| v.abs_diff(light) <= 8) && image.get_pixel(16, 8).0[0] > 150);
+        let i = TICKS.iter().rposition(|t| *t <= 50).unwrap();
+        assert!(image.get_pixel(25, 40).0[..3].iter().all(|v| v.abs_diff(grey(i)) <= 8), "{:?}", image.get_pixel(25, 40));
+        // a frame the pictures do not have
+        assert!(picture(&from, 0, None, Some([100, 80, 400, 80])).is_err());
+        assert!(gif(&from, &to, &[(0, END * 1000)], &[], &Change { crop: Some([1, 0, 20, 20]), ..Change::default() }, &Job::default()).is_err());
+        let _ = std::fs::remove_dir_all(from.parent().unwrap());
+    }
+
+    #[test]
+    fn a_frame_of_a_picture_is_cut_out_of_all_its_planes() {
+        let (w, h) = (8, 6);
+        let mut data: Vec<u8> = (0..w * h).map(|i| i as u8).collect();
+        data.extend((0..w / 2 * (h / 2)).map(|i| 100 + i as u8));
+        data.extend((0..w / 2 * (h / 2)).map(|i| 200 + i as u8));
+        let src = Yuv { width: w, height: h, data };
+        let mut out = Yuv::default();
+        crop(&src, [2, 2, 4, 2], &mut out);
+        assert_eq!((out.width, out.height), (4, 2));
+        assert_eq!(out.data, [18, 19, 20, 21, 26, 27, 28, 29, 105, 106, 205, 206]);
+        // the whole of it is a copy; one that does not fit, or of a picture that is not
+        // whole, is black
+        crop(&src, [0, 0, 8, 6], &mut out);
+        assert_eq!(out.data, src.data);
+        crop(&src, [6, 2, 4, 2], &mut out);
+        assert_eq!((out.width, out.height, out.data.len(), out.data.iter().all(|v| *v == 0)), (4, 2, 12, true));
+        crop(&Yuv { width: 8, height: 6, data: vec![1; 5] }, [0, 0, 4, 2], &mut out);
+        assert_eq!(out.data, [0; 12]);
     }
 
     /// With the real library: `SKRINCHIK_DATA_DIR=<folder with codecs/> cargo test export -- --ignored`.
@@ -685,7 +799,7 @@ mod tests {
         let note = boxed(w, h, (w / 2 - 20, h / 2 - 20, w / 2 + 20, h / 2 + 20), 250);
         // between key pictures, on a picture that stays, on the first and on the last
         for (tick, drawn) in [(36, true), (20, false), (0, false), (END - 1, true), (69, false)] {
-            let image = picture(&from, tick * 1000 + 500, drawn.then_some(&note)).unwrap();
+            let image = picture(&from, tick * 1000 + 500, drawn.then_some(&note), None).unwrap();
             assert_eq!(image.dimensions(), (w as u32, h as u32));
             let i = TICKS.iter().rposition(|t| *t <= tick).unwrap();
             let see = |x: u32| image.get_pixel(x, h as u32 / 2).0;
@@ -693,7 +807,7 @@ mod tests {
             assert!(near(see(w as u32 / 2), if drawn { 250 } else { grey(i) }), "the middle at {tick}: {:?}", see(w as u32 / 2));
             assert!(near(see(131), grey(i)), "beside the note at {tick}: {:?}", see(131));
         }
-        assert!(picture(&from.with_file_name("none.mp4"), 0, None).is_err());
+        assert!(picture(&from.with_file_name("none.mp4"), 0, None, None).is_err());
         let _ = std::fs::remove_dir_all(from.parent().unwrap());
     }
 }

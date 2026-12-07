@@ -130,6 +130,8 @@ enum Pop {
     Context,
     /// What can be made of the recording in the window: a GIF, a smaller copy, a picture.
     Export,
+    /// How fast a part of the recording in the window is played.
+    Speed,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
@@ -1017,6 +1019,10 @@ impl App {
     }
 
     fn rotate(&mut self, clockwise: bool) {
+        // the sheet over a recording is the recording's: its size and its frame are not turned
+        if self.video.open() {
+            return;
+        }
         let Some([w, h]) = self.base else { return };
         self.finish_text();
         self.leave_obj_crop();
@@ -1813,6 +1819,21 @@ impl App {
             self.selected = chosen;
             self.dirty = true;
         }
+        // the frame of the sheet is the frame that is kept of the pictures: set here, it is
+        // the recording's from then on, and comes back from it after a step back
+        if self.video.crop(&mut self.crop) {
+            if self.crop_mode.take().is_some() {
+                self.toggle_crop();
+            }
+            self.zoom = 1.0;
+            self.pan = Vec2::ZERO;
+            self.dirty = true;
+        }
+        // nothing is set while the recording is being written
+        if self.video.locked() && self.crop_mode.take().is_some() {
+            self.dirty = true;
+        }
+        self.video.framing(self.crop_mode.is_some());
     }
 
     /// The keys of the tools while a recording is on the screen. They are looked at before
@@ -1828,6 +1849,16 @@ impl App {
             self.finish_text();
         }
         if ctx.text_edit_focused() || self.video.locked() {
+            return;
+        }
+        // while the frame is being set, Enter takes it and Esc leaves it as it was; the
+        // other keys wait
+        if self.crop_mode.is_some() {
+            if take(plain, Key::Enter) {
+                self.apply_crop();
+            } else if take(plain, Key::Escape) {
+                self.toggle_crop();
+            }
             return;
         }
         if take(command, Key::D) {
@@ -1934,6 +1965,9 @@ impl App {
             // the question about the codec; the recording is opened when it is answered
             Some(Event::NeedsCodec) => self.rec.ask_for_codec(),
             Some(Event::ExportMenu(at)) => self.toggle_pop(Pop::Export, at),
+            Some(Event::SpeedMenu(at)) => self.toggle_pop(Pop::Speed, at),
+            // the frame that is kept of the pictures is set with the frame of the sheet
+            Some(Event::Crop) => self.toggle_crop(),
             // a picture of the recording takes its place, as a screenshot would
             Some(Event::Picture { image, name, from }) => self.set_image(image, name, from, None, true),
             None => {}
@@ -2285,6 +2319,13 @@ impl App {
         self.shown = Some(img);
     }
 
+    /// Where the whole sheet is on the screen, or would be: the picture shows the frame of it.
+    fn sheet_rect(&self) -> Rect {
+        let [bw, bh] = self.base.unwrap_or([1, 1]);
+        let (off, scale) = (self.layout.off, self.disp_scale);
+        Rect::from_min_size(self.img_rect.min + vec2(off[0], off[1]) * scale, vec2(bw as f32, bh as f32) * scale)
+    }
+
     /// The colour of the picture under `p` on the screen, without see-through.
     fn colour_at(&self, p: Pos2) -> Option<Color32> {
         let img = self.shown.as_ref()?;
@@ -2298,8 +2339,9 @@ impl App {
         let px = img.get_pixel(x.min(img.width() - 1), y.min(img.height() - 1));
         if self.video.open() {
             // the sheet over a recording is clear: what is seen is what is drawn, on the
-            // picture of the recording
-            let under = self.video.colour_at(across, down)?;
+            // picture of the recording, of which this may be a frame
+            let whole = self.sheet_rect();
+            let under = self.video.colour_at((p.x - whole.left()) / whole.width(), (p.y - whole.top()) / whole.height())?;
             let solid = px[3] as u32;
             let mix = |over: u8, under: u8| ((over as u32 * solid + under as u32 * (255 - solid) + 127) / 255) as u8;
             return Some(Color32::from_rgb(mix(px[0], under.r()), mix(px[1], under.g()), mix(px[2], under.b())));
@@ -2522,6 +2564,10 @@ impl App {
     /// ever grows from `before`, so the view does not jump while a frame is being set.
     fn crop_world(&self, rect: [f32; 4], before: Option<Frame>) -> Frame {
         let [bw, bh] = self.base.unwrap_or([1, 1]);
+        // the pictures of a recording end where they end: no frame goes further
+        if self.video.open() {
+            return [0, 0, bw as i32, bh as i32];
+        }
         let (bw, bh) = (bw as f32, bh as f32);
         let mut u = [rect[0].min(0.0), rect[1].min(0.0), rect[2].max(bw), rect[3].max(bh)];
         // an object lying partly off the sheet is shown whole, within reason
@@ -2555,7 +2601,10 @@ impl App {
         let frame = [x0, y0, (cm.rect[2].round() as i32 - x0).clamp(1, MAX_SHEET), (cm.rect[3].round() as i32 - y0).clamp(1, MAX_SHEET)];
         let new = (frame != [0, 0, bw as i32, bh as i32]).then_some(frame);
         if new != self.crop {
-            self.push_undo();
+            // over a recording the step back is the recording's
+            if !self.video.open() {
+                self.push_undo();
+            }
             self.crop = new;
         }
         self.zoom = 1.0;
@@ -4043,8 +4092,10 @@ impl App {
         }
         let painter = ui.painter().with_clip_rect(area);
         if video {
-            // the picture of the recording, and over it the clear sheet with what is drawn
-            self.video.picture(&painter, self.img_rect, ppp);
+            // the picture of the recording, and over it the clear sheet with what is drawn:
+            // the whole picture where the whole sheet would be, of which the frame is seen
+            let sheet = self.sheet_rect();
+            self.video.picture(&painter.with_clip_rect(area.intersect(self.img_rect)), sheet, ppp);
             // it stands still while something is done on it
             if cresp.is_pointer_button_down_on() {
                 self.video.pause();
@@ -4647,7 +4698,8 @@ impl App {
             }
         }
         let trim = Rect::from_center_size(pos2(cx + 160.0, cy), vec2(40.0, 40.0));
-        if pill_button(ui, trim, Id::new("crop-trim"), "", Some(ic::CORNERS_IN), PILL, BTN, 20.0).on_hover_text(tr("Trim: the frame around what lies on the sheet")).clicked() {
+        // (the sheet over a recording is clear: there is nothing on it to pull the frame in to)
+        if !self.video.open() && pill_button(ui, trim, Id::new("crop-trim"), "", Some(ic::CORNERS_IN), PILL, BTN, 20.0).on_hover_text(tr("Trim: the frame around what lies on the sheet")).clicked() {
             self.trim_crop();
         }
         let back = Rect::from_center_size(pos2(cx - 110.0, cy), vec2(40.0, 40.0));
@@ -5045,7 +5097,11 @@ impl App {
         let own = self.option_target().and_then(|i| self.shapes.get(i)).cloned();
         let area = egui::Area::new(Id::new("popover")).order(egui::Order::Foreground).fixed_pos(at).constrain(true);
         // the list of a button in the bottom row opens above it
-        let area = if pop == Pop::Export { area.pivot(Align2::RIGHT_BOTTOM) } else { area };
+        let area = match pop {
+            Pop::Export => area.pivot(Align2::RIGHT_BOTTOM),
+            Pop::Speed => area.pivot(Align2::LEFT_BOTTOM),
+            _ => area,
+        };
         let resp = area.show(&ctx, |ui| {
             let frame = egui::Frame::new()
                 .fill(POPOVER)
@@ -5302,7 +5358,8 @@ impl App {
                         rows.extend(sizes.iter().map(|s| (trf("GIF, {} × {}", &[&s[0], &s[1]]), Export::Gif(*s))));
                         // a copy as large as the recording is the recording
                         rows.extend(sizes.iter().skip(1).map(|s| (trf("Smaller Copy, {} × {}", &[&s[0], &s[1]]), Export::Copy(*s))));
-                        ui.set_width(menu_width(ui, rows.iter().map(|(label, _)| (label.as_str(), "")), 0.0, 200.0));
+                        let all = rows.iter().map(|(label, _)| label.as_str()).chain([tr("Open in Another Program"), tr("Show in Folder")]);
+                        ui.set_width(menu_width(ui, all.map(|label| (label, "")), 0.0, 200.0));
                         for (n, (label, what)) in rows.iter().enumerate() {
                             if n == 1 || n == 1 + sizes.len() {
                                 ui.separator();
@@ -5311,6 +5368,26 @@ impl App {
                                 close = true;
                                 let event = self.video.export(&ctx, *what);
                                 self.video_event(event);
+                            }
+                        }
+                        // the file itself, in another program and where it lies
+                        ui.separator();
+                        for (label, folder) in [(tr("Open in Another Program"), false), (tr("Show in Folder"), true)] {
+                            if menu_item(ui, label, "") {
+                                close = true;
+                                let event = self.video.open_outside(folder);
+                                self.video_event(event);
+                            }
+                        }
+                    }
+                    Pop::Speed => {
+                        let now = self.video.speed();
+                        ui.set_width(120.0);
+                        for rate in self.video.speeds() {
+                            let label = crate::video_view::times(*rate);
+                            if menu_item_icon(ui, if now == Some(*rate) { ic::CHECK } else { "" }, &label, "") {
+                                close = true;
+                                self.video.set_speed(*rate);
                             }
                         }
                     }

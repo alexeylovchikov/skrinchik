@@ -8,7 +8,7 @@
 //! along the time line never queues up work.
 
 use crate::codec::{self, Decoder, Planes};
-use crate::cuts::Part;
+use crate::cuts::{Paced, Part, rate_at};
 use crate::movie::{Movie, Unreadable};
 use egui::Color32;
 use std::fs::File;
@@ -61,6 +61,8 @@ struct State {
     /// The parts of the recording that playing keeps to, in units of the track and in the
     /// order of their times; what lies between them is passed over. None is all of it.
     parts: Vec<Part>,
+    /// The stretches that are played at another pace than they were recorded at.
+    pace: Vec<Paced>,
 }
 
 /// The part that playing is in at a time, or comes to next: none after the last one.
@@ -69,6 +71,16 @@ fn part_from(parts: &[Part], at: u64, length: u64) -> Option<Part> {
         return (at < length).then_some((0, length));
     }
     parts.iter().map(|p| (p.0, p.1.min(length))).find(|p| at < p.1)
+}
+
+/// The stretch that playing goes through without a change, when it stands at `at` or comes
+/// there next: where it ends (the part does, or another pace begins) and how fast it goes,
+/// in hundredths. None after the last part.
+fn leg(parts: &[Part], pace: &[Paced], at: u64, length: u64) -> Option<(u64, u32)> {
+    let (start, end) = part_from(parts, at, length)?;
+    let from = at.max(start);
+    let turn = pace.iter().flat_map(|((a, b), _)| [*a, *b]).filter(|t| from < *t && *t < end).min();
+    Some((turn.unwrap_or(end), rate_at(pace, from)))
 }
 
 struct Shared {
@@ -138,8 +150,11 @@ impl Player {
 
     fn units(&self, s: &State) -> u64 {
         match s.clock {
-            // playing does not leave the part it is in before the thread takes it on
-            Some((since, from)) => (from + (since.elapsed().as_secs_f64() * self.movie.track.timescale as f64) as u64).min(part_from(&s.parts, from, self.movie.length()).map_or(self.movie.length(), |p| p.1)),
+            // playing does not leave the stretch it is in before the thread takes it on
+            Some((since, from)) => {
+                let (stop, rate) = leg(&s.parts, &s.pace, from, self.movie.length()).unwrap_or((self.movie.length(), 100));
+                (from + (since.elapsed().as_secs_f64() * self.movie.track.timescale as f64 * rate as f64 / 100.0) as u64).min(stop)
+            }
             None => s.at,
         }
     }
@@ -148,17 +163,19 @@ impl Player {
     /// of their times and with room between them: what lies between two parts is passed
     /// over, playing starts with the first part and stops at the end of the last. The
     /// pictures outside the parts can still be gone to. No parts play the whole recording.
-    pub fn keep(&self, parts: &[Part]) {
+    /// The stretches in `pace` are played that much faster or slower than they were recorded.
+    pub fn keep(&self, parts: &[Part], pace: &[Paced]) {
         let mut s = self.shared.lock();
-        if s.parts == parts {
+        if s.parts == parts && s.pace == pace {
             return;
         }
-        // where playing stands is looked at anew: it may stand where nothing is kept now
+        // where playing stands is looked at anew, by the clock as it went until now: it may
+        // stand where nothing is kept now, or go on at another pace
         if s.clock.is_some() {
             s.at = self.units(&s);
             s.clock = None;
         }
-        s.parts = parts.to_vec();
+        (s.parts, s.pace) = (parts.to_vec(), pace.to_vec());
         self.shared.changed.notify_all();
     }
 
@@ -361,8 +378,10 @@ fn run(movie: &Movie, mut file: File, mut decoder: Decoder, shared: &Shared, wak
                 let at = s.at;
                 let (since, from) = *s.clock.get_or_insert((now, at));
                 let next = have.map_or(0, |h| h + 1);
-                let due = |units: u64| since + span(units.saturating_sub(from));
-                let stop = part_from(&s.parts, from, movie.length()).map_or(movie.length(), |p| p.1);
+                // the clock goes at the pace of the stretch it was started in, to its end:
+                // from there it is started anew
+                let (stop, rate) = leg(&s.parts, &s.pace, from, movie.length()).unwrap_or((movie.length(), 100));
+                let due = |units: u64| since + span(units.saturating_sub(from)).mul_f64(100.0 / rate as f64);
                 let Some(p) = pictures.get(next).filter(|p| p.time < stop) else {
                     // the last picture of the part stays for its time; what comes then is
                     // seen from where the part ends
@@ -636,7 +655,7 @@ pub(crate) mod tests {
         w.settles_on(0);
         // from inside the second for which the fourth picture stays to the middle of the
         // time of the eleventh: the pictures before and after are not played
-        w.player.keep(&[(18_000, 68_400)]);
+        w.player.keep(&[(18_000, 68_400)], &[]);
         assert_eq!((w.player.scale(), w.player.whole(), w.player.picture(18_000), w.player.picture(75_000)), (30_000, 75_000, (3000, 33_000), (71_000, 75_000)));
         assert_eq!(w.player.grid(), 1000);
         let played = |from_start: bool| {
@@ -673,11 +692,87 @@ pub(crate) mod tests {
         // the pictures outside the part can be gone to, and the whole is played again
         w.player.seek(100);
         w.settles_on(3);
-        w.player.keep(&[]);
+        w.player.keep(&[], &[]);
         w.player.seek(2300);
         w.settles_on(11);
         w.player.play();
         assert_eq!(w.next(3.0).map(|f| f.index), Some(12));
+    }
+
+    #[test]
+    fn playing_goes_through_a_stretch_at_one_pace_up_to_where_it_changes() {
+        let (parts, pace) = ([(10, 50), (70, 90)], [((0, 30), 200), ((30, 40), 50), ((80, 100), 400)]);
+        // inside a part: to where the pace changes, or to the end of the part
+        assert_eq!(leg(&parts, &pace, 10, 100), Some((30, 200)));
+        assert_eq!(leg(&parts, &pace, 30, 100), Some((40, 50)));
+        assert_eq!(leg(&parts, &pace, 45, 100), Some((50, 100)));
+        // where nothing is kept: the part that comes next, from its start
+        assert_eq!(leg(&parts, &pace, 0, 100), Some((30, 200)));
+        assert_eq!(leg(&parts, &pace, 50, 100), Some((80, 100)));
+        assert_eq!(leg(&parts, &pace, 85, 100), Some((90, 400)));
+        assert_eq!(leg(&parts, &pace, 90, 100), None);
+        // the whole recording, at one pace or at none of its own
+        assert_eq!(leg(&[], &[((0, 100), 150)], 20, 100), Some((100, 150)));
+        assert_eq!((leg(&[], &[], 20, 100), leg(&[], &[], 100, 100)), (Some((100, 100)), None));
+    }
+
+    #[test]
+    #[ignore]
+    fn playing_goes_at_the_pace_of_each_stretch() {
+        let w = open("pace", 320, 240);
+        w.settles_on(0);
+        // the first 37 thirtieths of a second four times as fast, the rest twice as fast
+        let pace = [((0, 37_000), 400), ((37_000, 75_000), 200)];
+        w.player.keep(&[], &pace);
+        let play = || {
+            let started = Instant::now();
+            w.player.play();
+            let (mut seen, mut places) = (Vec::new(), Vec::new());
+            while !w.player.ended() {
+                places.push((started.elapsed().as_secs_f64(), w.player.place()));
+                match w.player.take_frame() {
+                    Some(f) => seen.push(f.index),
+                    None => {
+                        let _ = w.woken.recv_timeout(Duration::from_millis(5));
+                    }
+                }
+                assert!(started.elapsed() < Duration::from_secs(5), "playing does not end: {seen:?}");
+            }
+            seen.extend(w.player.take_frame().map(|f| f.index));
+            (seen, places, started.elapsed().as_secs_f64())
+        };
+        let (seen, places, took) = play();
+        // 9.25 and 19 thirtieths of a second
+        assert!((0.93..1.25).contains(&took), "0.94 seconds took {took:.2}");
+        assert_eq!((seen.last(), w.player.place()), (Some(&13), 75_000));
+        assert!(seen.windows(2).all(|p| p[0] < p[1]), "{seen:?}");
+        // where it stands goes on at that pace, and never back
+        assert!(places.windows(2).all(|p| p[0].1 <= p[1].1));
+        for (after, at) in places {
+            let should = if after < 0.308 { after * 4.0 * 30_000.0 } else { 37_000.0 + (after - 0.308) * 2.0 * 30_000.0 };
+            assert!((at as f64 - should.min(75_000.0)).abs() < 9000.0, "after {after:.3} s playing stood at {at}, not at {should:.0}");
+        }
+        // as it was recorded again, it takes its own time
+        w.player.keep(&[(36_000, 75_000)], &[]);
+        let (seen, _, took) = play();
+        assert!((1.28..1.6).contains(&took), "1.3 seconds took {took:.2}");
+        assert_eq!((seen.first(), seen.last()), (Some(&7), Some(&13)));
+        // the pace changed while it plays: on from where it stands
+        w.player.keep(&[], &[]);
+        w.player.go_to(3000);
+        w.settles_on(3);
+        w.player.play();
+        std::thread::sleep(Duration::from_millis(300));
+        let at = w.player.place();
+        w.player.keep(&[], &[((0, 75_000), 400)]);
+        assert!(w.player.place().abs_diff(at) < 2000 && (11_000..14_500).contains(&at), "stood at {at}");
+        let started = Instant::now();
+        while !w.player.ended() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            let _ = w.woken.recv_timeout(Duration::from_millis(5));
+        }
+        // sixty-three thirtieths of a second, four times as fast
+        assert!((0.48..0.8).contains(&started.elapsed().as_secs_f64()), "0.52 seconds took {:.2}", started.elapsed().as_secs_f64());
     }
 
     #[test]
@@ -688,7 +783,7 @@ pub(crate) mod tests {
         // seventeen thirtieths of the second for which the fourth picture stays, twenty of
         // the one for which the ninth does, and the last four pictures
         let parts = [(3000, 20_000), (40_000, 60_000), (68_000, 72_000)];
-        w.player.keep(&parts);
+        w.player.keep(&parts, &[]);
         let play = || {
             let started = Instant::now();
             w.player.play();
@@ -726,7 +821,7 @@ pub(crate) mod tests {
         w.settles_on(8);
         w.player.play();
         std::thread::sleep(Duration::from_millis(100));
-        w.player.keep(&[(3000, 20_000), (68_000, 72_000)]);
+        w.player.keep(&[(3000, 20_000), (68_000, 72_000)], &[]);
         let started = Instant::now();
         while !w.player.ended() {
             let at = w.player.place();

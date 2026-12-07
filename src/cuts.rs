@@ -21,20 +21,45 @@ pub fn merged(parts: &[Part], length: u64) -> Vec<Part> {
     out
 }
 
+/// A stretch of a recording that is played at another pace than it was recorded at, and
+/// that pace in hundredths: 200 is twice as fast, 50 half as fast.
+pub type Paced = (Part, u32);
+
+/// The paces a part can be given.
+pub const RATES: [u32; 6] = [50, 75, 100, 150, 200, 400];
+
+/// How fast the recording is played at `time`: as it was recorded where nothing else is said.
+pub fn rate_at(pace: &[Paced], time: u64) -> u32 {
+    pace.iter().find(|((from, to), _)| *from <= time && time < *to).map_or(100, |p| p.1.max(1))
+}
+
+/// How long the stretch of a recording from `from` to `to` takes when it is played at its
+/// `pace` (stretches that do not overlap). Counted from where the stretch starts, so that the
+/// times of the pictures in it never drift apart: a later time is never less.
+pub fn paced(pace: &[Paced], from: u64, to: u64) -> u64 {
+    if to <= from {
+        return 0;
+    }
+    let other: f64 = pace.iter().map(|&((a, b), rate)| (b.min(to).saturating_sub(a.max(from))) as f64 * (100.0 / rate.max(1) as f64 - 1.0)).sum();
+    ((to - from) as f64 + other).round().max(0.0) as u64
+}
+
 /// The parts of one recording, as the time line shows them. Two parts may touch (that is a
 /// recording cut in two with nothing taken out) but never overlap, and none is shorter than
-/// `least`.
+/// `least`. Each has a pace of its own.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Parts {
     length: u64,
     least: u64,
     list: Vec<Part>,
+    /// How fast each part is played, in hundredths.
+    rates: Vec<u32>,
 }
 
 impl Parts {
     /// The whole recording as one part.
     pub fn whole(length: u64, least: u64) -> Parts {
-        Parts { length, least: least.clamp(1, length.max(1)), list: vec![(0, length)] }
+        Parts { length, least: least.clamp(1, length.max(1)), list: vec![(0, length)], rates: vec![100] }
     }
 
     pub fn list(&self) -> &[Part] {
@@ -49,6 +74,34 @@ impl Parts {
     /// Something of the recording is cut off or out.
     pub fn cuts(&self) -> bool {
         self.merged() != [(0, self.length)]
+    }
+
+    /// How fast part `i` is played, in hundredths.
+    pub fn rate(&self, i: usize) -> u32 {
+        self.rates.get(i).copied().unwrap_or(100)
+    }
+
+    /// Gives part `i` another pace, and says whether it is another.
+    pub fn set_rate(&mut self, i: usize, rate: u32) -> bool {
+        match self.rates.get_mut(i) {
+            Some(now) if *now != rate && rate > 0 => {
+                *now = rate;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The parts that are not played as they were recorded, each with its pace.
+    pub fn pace(&self) -> Vec<Paced> {
+        self.list.iter().zip(&self.rates).filter(|(_, rate)| **rate != 100).map(|(part, rate)| (*part, *rate)).collect()
+    }
+
+    /// How long what is kept takes when it is played at its paces.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn takes(&self) -> u64 {
+        let pace = self.pace();
+        self.merged().iter().map(|&(from, to)| paced(&pace, from, to)).sum()
     }
 
     /// The part that is shown at a time, if that time is kept.
@@ -74,6 +127,8 @@ impl Parts {
         }
         let mut list = self.list.clone();
         list.splice(i..=i, [(from, time), (time, to)]);
+        // both halves go on at the pace of the whole
+        self.rates.insert(i, self.rates[i]);
         self.change(list)
     }
 
@@ -84,6 +139,7 @@ impl Parts {
         }
         let mut list = self.list.clone();
         list.remove(i);
+        self.rates.remove(i);
         self.change(list)
     }
 
@@ -248,6 +304,53 @@ mod tests {
             back.push(n);
         }
         assert_eq!((back.len(), back[0], back[99]), (100, 249, 150));
+    }
+
+    #[test]
+    fn a_part_has_a_pace_of_its_own_and_its_halves_keep_it() {
+        let mut p = Parts::whole(1000, 10);
+        assert!(p.pace().is_empty() && p.rate(0) == 100 && p.takes() == 1000);
+        assert!(p.split(400));
+        assert!(p.set_rate(1, 200) && !p.set_rate(1, 200) && !p.set_rate(5, 50) && !p.set_rate(0, 0));
+        assert_eq!(p.pace(), [((400, 1000), 200)]);
+        // nothing is cut out by that, and it takes less time
+        assert!(!p.cuts());
+        assert_eq!(p.takes(), 400 + 300);
+        // cut in two, both halves go on as fast; one taken out, the other still does
+        assert!(p.split(700));
+        assert_eq!((p.rate(0), p.rate(1), p.rate(2)), (100, 200, 200));
+        assert!(p.set_rate(2, 50));
+        assert_eq!(p.pace(), [((400, 700), 200), ((700, 1000), 50)]);
+        assert_eq!(p.takes(), 400 + 150 + 600);
+        assert!(p.remove(1));
+        assert_eq!((p.list(), p.rate(0), p.rate(1)), (&[(0, 400), (700, 1000)][..], 100, 50));
+        assert_eq!(p.takes(), 400 + 600);
+        // an end that is moved takes the pace with it
+        p.move_edge(1, false, 500);
+        assert_eq!(p.pace(), [((500, 1000), 50)]);
+        // back at the pace it was recorded at, nothing is said of it
+        assert!(p.set_rate(1, 100) && p.pace().is_empty());
+    }
+
+    #[test]
+    fn times_are_counted_at_the_pace_of_each_stretch() {
+        let pace = [((1000, 2000), 200), ((3000, 6000), 50), ((6000, 7000), 150)];
+        assert_eq!((rate_at(&pace, 999), rate_at(&pace, 1000), rate_at(&pace, 1999), rate_at(&pace, 2000), rate_at(&pace, 6500), rate_at(&[], 5)), (100, 200, 200, 100, 150, 100));
+        // as it was recorded, twice as fast, half as fast, and over several stretches
+        assert_eq!(paced(&pace, 0, 1000), 1000);
+        assert_eq!(paced(&pace, 1000, 2000), 500);
+        assert_eq!(paced(&pace, 1200, 1500), 150);
+        assert_eq!(paced(&pace, 3000, 4000), 2000);
+        assert_eq!(paced(&pace, 0, 7000), 1000 + 500 + 1000 + 6000 + 667);
+        assert_eq!(paced(&pace, 6000, 6001), 1);
+        assert_eq!((paced(&pace, 500, 500), paced(&pace, 900, 100), paced(&[], 3, 10)), (0, 0, 7));
+        // a later time is never earlier, and two pictures a step apart never meet, at any pace
+        for rate in RATES {
+            let pace = [((0, 90_000), rate)];
+            let times: Vec<u64> = (0..90).map(|i| paced(&pace, 0, i * 1000)).collect();
+            assert!(times.windows(2).all(|pair| pair[0] < pair[1]), "at {rate}");
+            assert_eq!(paced(&pace, 0, 90_000), 90_000 * 100 / rate as u64, "at {rate}");
+        }
     }
 
     #[test]
