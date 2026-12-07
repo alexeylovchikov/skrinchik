@@ -15,6 +15,9 @@ use egui::Color32;
 pub struct Note {
     /// Its own number, which it keeps whatever is done to it and to the others.
     pub id: u64,
+    /// The note it was cut off from, or itself: the halves of a numbered mark that was cut
+    /// in two are one mark, and count as one.
+    pub origin: u64,
     pub span: Part,
     /// The row of the time line its strip lies in; the first is the lowest.
     pub row: usize,
@@ -107,7 +110,18 @@ impl Notes {
     /// each shape what it is, in the order they lie over each other.
     pub fn wanted(&self, time: u64) -> Vec<Held> {
         let shown = |n: &Note| n.span.0 <= time && time < n.span.1;
-        self.list.iter().filter_map(|n| if shown(n) { Some(Held::Note(n.id)) } else { numbered(&n.shape).then_some(Held::Hidden(n.id)) }).collect()
+        // a mark is counted once: by what is seen of it, or else by the first of its parts
+        let mut counted: Vec<u64> = self.list.iter().filter(|n| numbered(&n.shape) && shown(n)).map(|n| n.origin).collect();
+        let mut out = Vec::new();
+        for n in &self.list {
+            if shown(n) {
+                out.push(Held::Note(n.id));
+            } else if numbered(&n.shape) && !counted.contains(&n.origin) {
+                counted.push(n.origin);
+                out.push(Held::Hidden(n.id));
+            }
+        }
+        out
     }
 
     /// The shapes for `wanted`.
@@ -140,7 +154,7 @@ impl Notes {
     pub fn put(&mut self, span: Part, row: usize, shape: Shape) -> u64 {
         let id = self.next;
         self.next += 1;
-        self.list.push(Note { id, span, row, shape });
+        self.list.push(Note { id, origin: id, span, row, shape });
         id
     }
 
@@ -625,8 +639,20 @@ mod tests {
         assert_eq!(n.flat().len(), 4);
         // a mark that is not seen is counted where another one is
         let mut n = Notes::new(1000, 10);
-        n.put((0, 300), 0, mark(1.0));
-        n.put((200, 500), 1, mark(2.0));
-        assert_eq!(n.flat(), [((0, 200), vec![mark(1.0), unseen()]), ((200, 300), vec![mark(1.0), mark(2.0)]), ((300, 500), vec![unseen(), mark(2.0)])]);
+        let one = n.put((0, 300), 0, mark(1.0));
+        let two = n.put((200, 500), 1, mark(2.0));
+        let flat = [((0, 200), vec![mark(1.0), unseen()]), ((200, 300), vec![mark(1.0), mark(2.0)]), ((300, 500), vec![unseen(), mark(2.0)])];
+        assert_eq!(n.flat(), flat);
+        // a mark that is cut in two is still one mark: the others keep their numbers
+        assert!(n.split(one, 150));
+        let first = n.list()[0].id;
+        assert_eq!(n.flat(), flat);
+        assert_eq!((n.wanted(100), n.wanted(250), n.wanted(400)), (vec![Held::Note(first), Held::Hidden(two)], vec![Held::Note(one), Held::Note(two)], vec![Held::Hidden(first), Held::Note(two)]));
+        // also when one half of it is changed
+        let mut ed = Editor::at(&n, 250);
+        ed.shapes[0] = mark(9.0);
+        ed.give(&mut n, 250);
+        assert_eq!((n.wanted(400).len(), n.shapes(&n.wanted(250))), (2, vec![mark(9.0), mark(2.0)]));
+        assert_eq!(n.flat().len(), 4);
     }
 }
