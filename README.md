@@ -328,7 +328,7 @@ first time you extract text with no model on the computer, that window opens by 
 Linux only for now. The screen is recorded as H.264 video in an MP4 file, which plays
 everywhere. The pictures come from the system through the screen-sharing portal and
 PipeWire, so it works on Wayland. Where the system can tell of the mouse pointer beside the
-pictures (GNOME and KDE do), Skrinchik draws the pointer into them itself and writes down
+pictures (GNOME does; other desktops were not tried), Skrinchik draws the pointer into them itself and writes down
 where it is in every picture, which is what the light on the pointer and the larger picture
 around it are made from afterwards (see below); where it cannot, the system draws the
 pointer into the pictures, and nothing more can be made of it. A screen larger than

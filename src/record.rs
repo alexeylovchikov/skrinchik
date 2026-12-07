@@ -129,6 +129,9 @@ struct Waiting {
     /// The newest picture as it came, without the pointer: a pointer that moves over a
     /// screen that stays the same is drawn on it again.
     clean: Option<Yuv>,
+    /// When that one came, and whether it came after the last picture was made of it.
+    came: Option<Instant>,
+    fresh: bool,
     /// The pointer as it was last told of, the look it is drawn with, and what of it the
     /// last picture taken in shows.
     pointer: Option<pipewire::Pointer>,
@@ -141,19 +144,22 @@ impl Waiting {
         self.picture.is_some() || self.taken.is_some_and(|t| now.duration_since(t) < MIN_GAP)
     }
 
-    /// Whether the pointer has moved, gone or changed its look since it was last drawn.
+    /// Whether there is something to make a picture of that the last one does not show: a
+    /// newer picture of the screen, or a pointer that has moved, gone or changed its look.
     fn stale(&self) -> bool {
-        match (&self.pointer, &self.drawn) {
-            (Some(p), Some(d)) => p.shown != d.shown || (p.shown && ((p.x, p.y) != (d.x, d.y) || !Arc::ptr_eq(&p.look, &d.look))),
-            (Some(p), None) => p.shown,
-            _ => false,
-        }
+        self.fresh
+            || match (&self.pointer, &self.drawn) {
+                (Some(p), Some(d)) => p.shown != d.shown || (p.shown && ((p.x, p.y) != (d.x, d.y) || !Arc::ptr_eq(&p.look, &d.look))),
+                (Some(p), None) => p.shown,
+                _ => false,
+            }
     }
 
     /// Makes the picture that waits out of the newest one that came and the pointer as it
     /// is now. Whether there was one to make it of.
     fn compose(&mut self, now: Instant) -> bool {
         let Some(clean) = self.clean.take() else { return false };
+        self.fresh = false;
         if !self.apart {
             (self.picture, self.taken) = (Some((clean, now, None)), Some(now));
             return true;
@@ -245,25 +251,38 @@ impl Slot {
     /// Takes in a picture as it comes from the system, and what the system says of the
     /// pointer beside it, unless they come too soon. A pointer that moved comes without a
     /// picture when the screen is as it was.
+    ///
+    /// Pictures of the screen and pictures made for the pointer are held back apart from
+    /// each other: a pointer that keeps moving makes a picture as often as one may be made,
+    /// and what the screen shows meanwhile must not be left out for coming "too soon" after
+    /// those.
     fn offer(&self, raw: Option<&pipewire::Raw>, pointer: Option<&pipewire::Pointer>) {
         let now = Instant::now();
         let mut w = self.lock();
         if let (true, Some(p)) = (w.apart, pointer) {
             w.pointer = Some(p.clone());
         }
-        // what is left out now is drawn a little later, if nothing newer comes: see `take`
-        if w.too_soon(now) || (raw.is_none() && !w.stale()) {
-            return;
-        }
-        if let Some(raw) = raw {
+        // a picture of the screen is taken in as often as one may be written; where the
+        // pointer is in the pictures already, only when the one before it is on its way
+        let soon = if w.apart { w.came.is_some_and(|t| now.duration_since(t) < MIN_GAP) } else { w.too_soon(now) };
+        if let Some(raw) = raw.filter(|_| !soon) {
             let target = *w.target.get_or_insert_with(|| codec::target(raw.width, raw.height));
-            let mut yuv = w.clean.take().or_else(|| w.spare.pop()).unwrap_or_default();
+            let mut yuv = w.spare.pop().unwrap_or_default();
             drop(w);
             codec::convert(raw.data, raw.width, raw.height, raw.stride, raw.bgr, target, &mut yuv);
             w = self.lock();
-            w.clean = Some(yuv);
+            if let Some(old) = w.clean.replace(yuv) {
+                w.spare.push(old);
+                w.spare.truncate(3);
+            }
+            (w.came, w.fresh) = (Some(now), true);
         }
-        if w.compose(now) {
+        if w.stale() {
+            // what cannot be made a picture of yet is made one a little later: see `take`,
+            // which is woken to wait no longer than it has to
+            if !w.too_soon(now) {
+                w.compose(now);
+            }
             drop(w);
             self.ready.notify_one();
         }
@@ -278,9 +297,14 @@ impl Slot {
     fn take(&self, wait: Duration) -> (Option<(Yuv, Instant, mp4::Spot)>, Option<Option<String>>) {
         let mut w = self.lock();
         if w.picture.is_none() && w.ended.is_none() {
+            // what came too soon to be made a picture of is waited for only until it may be
+            let wait = match w.taken.filter(|_| w.stale()) {
+                Some(t) => wait.min((t + MIN_GAP).saturating_duration_since(Instant::now())),
+                None => wait,
+            };
             w = self.ready.wait_timeout(w, wait).unwrap_or_else(|e| e.into_inner()).0;
         }
-        // the pointer came to rest where it was told of too soon to be drawn
+        // the screen or the pointer came to rest as they were told of too soon to be drawn
         let now = Instant::now();
         if w.ended.is_none() && w.stale() && !w.too_soon(now) {
             w.compose(now);
@@ -633,6 +657,47 @@ mod tests {
         let mut plain = Yuv::default();
         codec::convert(&data, 16, 12, 64, true, (16, 12, 1), &mut plain);
         assert_eq!(yuv.data, plain.data);
+    }
+
+    #[test]
+    fn what_the_screen_shows_is_not_left_out_for_a_pointer_that_keeps_moving() {
+        let slot = Slot::default();
+        slot.lock().apart = true;
+        let (dark, bright) = (grey(), [200u8, 200, 200, 255].repeat(16 * 12));
+        fn raw(data: &[u8]) -> pipewire::Raw<'_> {
+            pipewire::Raw { data, width: 16, height: 12, stride: 64, bgr: true }
+        }
+        let shade = |yuv: &Yuv| yuv.data[0];
+        slot.offer(Some(&raw(&dark)), Some(&square(5, 7, true)));
+        let (yuv, ..) = slot.take(Duration::ZERO).0.unwrap();
+        let was = shade(&yuv);
+        slot.give_back(yuv);
+        // the pointer moves, and a picture is made for it; right after it the screen changes
+        std::thread::sleep(MIN_GAP);
+        slot.offer(None, Some(&square(6, 7, true)));
+        slot.offer(Some(&raw(&bright)), Some(&square(6, 7, true)));
+        let (yuv, _, spot) = slot.take(Duration::ZERO).0.unwrap();
+        assert_eq!((shade(&yuv), spot), (was, Some((6, 7))));
+        // that change is not lost: it is written as soon as a picture may be, with nothing
+        // more coming from the system, and without waiting longer than that
+        let asked = Instant::now();
+        let (yuv, _, spot) = slot.take(Duration::from_secs(5)).0.expect("the picture of the changed screen");
+        assert!(shade(&yuv) > was + 80 && spot == Some((6, 7)) && white(&yuv) == Some((5, 6, 7, 8)));
+        assert!(asked.elapsed() < Duration::from_secs(1));
+        // and once only
+        std::thread::sleep(MIN_GAP);
+        assert!(slot.take(Duration::ZERO).0.is_none());
+        // while the pointer moves on and on, the screen is still taken in as often as before
+        for n in 0..6 {
+            std::thread::sleep(MIN_GAP / 2);
+            slot.offer(None, Some(&square(7 + n, 7, true)));
+            let _ = slot.take(Duration::ZERO);
+        }
+        std::thread::sleep(MIN_GAP / 2);
+        slot.offer(Some(&raw(&dark)), Some(&square(13, 7, true)));
+        std::thread::sleep(MIN_GAP);
+        let (yuv, ..) = slot.take(Duration::ZERO).0.expect("the screen as it is now");
+        assert_eq!(shade(&yuv), was);
     }
 
     #[test]

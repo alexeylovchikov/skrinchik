@@ -452,8 +452,10 @@ unsafe extern "C" fn param_changed(data: *mut c_void, id: u32, param: *const u32
 
 unsafe extern "C" fn process(data: *mut c_void) {
     let s = unsafe { &mut *(data as *mut State) };
-    // only the newest picture is of use: older ones that waited go straight back. What they
-    // say of the pointer is read from each of them, since its look is told only once
+    // only the newest picture is of use: older ones that waited go straight back. What
+    // they say of the pointer is read from each of them, since its look is told only once;
+    // and a buffer that only tells of the pointer does not stand in for the picture that
+    // came before it
     let mut newest: *mut Buffer = std::ptr::null_mut();
     let mut moved = false;
     loop {
@@ -461,22 +463,25 @@ unsafe extern "C" fn process(data: *mut c_void) {
         if b.is_null() {
             break;
         }
+        if let Some(told) = unsafe { pointer_meta(b) }.and_then(read_pointer) {
+            moved |= take_pointer(&mut s.pointer, told);
+        }
+        if unsafe { picture(b, s.format) }.is_none() {
+            unsafe { (s.api.stream_queue_buffer)(s.stream, b) };
+            continue;
+        }
         if !newest.is_null() {
             unsafe { (s.api.stream_queue_buffer)(s.stream, newest) };
         }
         newest = b;
-        if let Some(told) = unsafe { pointer_meta(b) }.and_then(read_pointer) {
-            moved |= take_pointer(&mut s.pointer, told);
-        }
     }
-    if newest.is_null() {
-        return;
-    }
-    let raw = unsafe { picture(newest, s.format) };
+    let raw = if newest.is_null() { None } else { unsafe { picture(newest, s.format) } };
     if !s.ended && (raw.is_some() || moved) {
         (s.on_frame)(raw.as_ref(), s.pointer.as_ref());
     }
-    unsafe { (s.api.stream_queue_buffer)(s.stream, newest) };
+    if !newest.is_null() {
+        unsafe { (s.api.stream_queue_buffer)(s.stream, newest) };
+    }
 }
 
 /// Takes in what a buffer says of the pointer; whether that changes anything to be seen.

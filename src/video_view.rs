@@ -1556,7 +1556,17 @@ impl State {
 
         // play and the time stand in the middle of the row, as far as the tools at the left
         // and what stands at the right leave them room
-        let wide = 51.0 + words.size().x;
+        // Save is not given up for the time: where the row has no room for both, the length
+        // of the recording goes first, then the time it stands at
+        let room = area.right() - 12.0 - 82.0 - 10.0 - 82.0 - 10.0 - 96.0 - 8.0 - (tools_right + 12.0) - 51.0;
+        let mut words = words;
+        if !saving && words.size().x > room {
+            words = painter.layout_no_wrap(tenths(at, scale), regular(13.0), TEXT);
+            if words.size().x > room {
+                words = painter.layout_no_wrap(String::new(), regular(13.0), TEXT);
+            }
+        }
+        let wide = if words.size().x > 0.0 { 51.0 + words.size().x } else { 40.0 };
         let most = area.right() - 12.0 - 82.0 - 10.0 - 82.0 - 10.0 - 110.0 - 12.0 - wide;
         let left = (area.center().x - wide / 2.0).min(most).max(tools_right + 12.0);
         let (glyph, hint) = if playing { (ic::PAUSE, tr("Pause")) } else { (ic::PLAY, tr("Play")) };
