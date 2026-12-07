@@ -399,13 +399,14 @@ and a player shows as many of them as it has time for.
 **Export** makes other things of the recording as it is in the window, with what is cut out
 left out, the notes drawn in, the pictures cut to the frame and the parts at their pace,
 whether or not that was saved; the recording stays open and is not changed. The same list
-opens the file in another program and shows it in its folder. A **GIF** is written beside the recording under its name, as large as the
+opens the file in another program and shows it in its folder. For a GIF or a smaller copy
+it is asked where the file goes, as for **Save**, with a name beside the recording offered. A **GIF** is as large as the
 recording or at three quarters, a half or a third of its size. It has at most ten pictures a
 second, and a picture of it only when something on the screen changed, holding only what
 changed; each picture has 256 colours of its own, chosen for what it holds, so smooth
 gradients show bands. It plays over and over. A GIF packs without loss, so a busy recording
 makes a large one: a smaller size is the way to a smaller file. A **smaller copy** is the
-recording with its pictures made smaller, named after it and its size; every picture is
+recording with its pictures made smaller, offered a name after it and its size; every picture is
 encoded anew, which takes longer than saving does. **Frame to
 the Editor** takes the picture on the screen, as large as it was recorded and with the notes
 that are on it drawn in, and opens it as a screenshot; it takes the place of the recording in

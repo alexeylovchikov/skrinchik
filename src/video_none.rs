@@ -33,7 +33,7 @@ pub enum Event {
     ExportMenu(egui::Pos2),
     SpeedMenu(egui::Pos2),
     Crop,
-    SaveAs { name: String, dir: Option<std::path::PathBuf> },
+    SaveAs { name: String, dir: Option<std::path::PathBuf>, export: Option<Export> },
     Picture { image: image::RgbaImage, name: String, from: String },
 }
 
@@ -118,7 +118,7 @@ impl State {
         Vec::new()
     }
 
-    pub fn export(&mut self, _ctx: &egui::Context, _what: Export) -> Option<Event> {
+    pub fn export(&mut self, _what: Export) -> Option<Event> {
         None
     }
 
@@ -142,7 +142,7 @@ impl State {
         None
     }
 
-    pub fn save_to(&mut self, _ctx: &egui::Context, _to: std::path::PathBuf) -> Option<Event> {
+    pub fn save_to(&mut self, _ctx: &egui::Context, _to: std::path::PathBuf, _export: Option<Export>) -> Option<Event> {
         None
     }
 

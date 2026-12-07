@@ -2072,19 +2072,21 @@ impl App {
         use crate::video_view::Event;
         match event {
             // where what is left of the recording goes is asked as it is for a picture
-            Some(Event::SaveAs { name, dir }) => {
+            Some(Event::SaveAs { name, dir, export }) => {
                 // a run that takes a picture of the window has nobody to answer: it is told
                 // the file with `SKRINCHIK_SAVE_AS`
                 let told = std::env::var_os("SKRINCHIK_SAVE_AS").map(PathBuf::from);
                 let chosen = told.or_else(|| {
-                    let mut dlg = rfd::FileDialog::new().set_file_name(name).add_filter(tr("MP4 video"), &["mp4"]);
+                    let gif = matches!(export, Some(crate::video_view::Export::Gif(_)));
+                    let (kind, ends) = if gif { (tr("GIF image"), "gif") } else { (tr("MP4 video"), "mp4") };
+                    let mut dlg = rfd::FileDialog::new().set_file_name(name).add_filter(kind, &[ends]);
                     if let Some(d) = &dir {
                         dlg = dlg.set_directory(d);
                     }
                     dlg.save_file()
                 });
                 if let Some(path) = chosen {
-                    let event = self.video.save_to(ctx, path);
+                    let event = self.video.save_to(ctx, path, export);
                     self.video_event(ctx, event);
                 }
             }
@@ -5500,7 +5502,7 @@ impl App {
                             }
                             if menu_item(ui, label, "") {
                                 close = true;
-                                let event = self.video.export(&ctx, *what);
+                                let event = self.video.export(*what);
                                 self.video_event(&ctx, event);
                             }
                         }

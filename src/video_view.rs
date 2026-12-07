@@ -40,15 +40,16 @@ pub const AVAILABLE: bool = true;
 /// may be made.
 const EXPORT_SIZES: [usize; 4] = [100, 75, 50, 33];
 
-/// What is made of a recording besides a recording of what is left of it.
+/// What is made of a recording besides a recording of what is left of it. Where a file is
+/// made, it is asked where it goes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Export {
     /// The picture on the screen, with what is drawn over it, as a picture for the editor:
     /// it takes the place of the recording in the window.
     Frame,
-    /// What is left of the recording as a GIF this large, in a file beside it.
+    /// What is left of the recording as a GIF this large.
     Gif([usize; 2]),
-    /// What is left of it as a recording with pictures this large, in a file beside it.
+    /// What is left of it as a recording with pictures this large.
     Copy([usize; 2]),
 }
 
@@ -338,10 +339,10 @@ pub fn first_picture(path: &Path) -> Option<image::RgbaImage> {
     crate::export::picture(path, 0, None, None).ok()
 }
 
-/// The path with `.mp4` after its name, whatever the name ends in.
-fn with_kind(path: PathBuf) -> PathBuf {
+/// The path with `.mp4` (or whatever `kind` is) after its name, whatever the name ends in.
+fn with_kind(path: PathBuf, kind: &str) -> PathBuf {
     let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-    name.push(".mp4");
+    name.push(format!(".{kind}"));
     path.with_file_name(name)
 }
 
@@ -384,9 +385,10 @@ pub enum Event {
     SpeedMenu(Pos2),
     /// The frame of the pictures is to be set, or, while it is being set, left as it was.
     Crop,
-    /// What is left of the recording is to be written to a file: where to is asked, with
-    /// this name and this folder offered, and `save_to` is told the answer.
-    SaveAs { name: String, dir: Option<PathBuf> },
+    /// What is left of the recording is to be written to a file, as a recording or as the
+    /// GIF or the smaller copy that `export` names: where to is asked, with this name and
+    /// this folder offered, and `save_to` is told the answer.
+    SaveAs { name: String, dir: Option<PathBuf>, export: Option<Export> },
     /// A picture of the recording for the editor, with a name for it and where it is from.
     Picture { image: image::RgbaImage, name: String, from: String },
 }
@@ -916,32 +918,53 @@ impl State {
 
     /// Makes of the recording what was chosen from the list. As it is in the window: what
     /// was cut out is not in a GIF or a copy, and what is drawn over it is.
-    pub fn export(&mut self, ctx: &egui::Context, what: Export) -> Option<Event> {
+    pub fn export(&mut self, what: Export) -> Option<Event> {
         let sh = self.showing.as_mut()?;
         if sh.saving.is_some() {
             return None;
         }
         match what {
             Export::Frame => Self::frame(sh),
-            _ => Self::save(sh, ctx, Some(what), None),
+            // nothing is asked where nothing can be made
+            _ => sh.player.is_some().then(|| Self::ask(sh, Some(what))),
         }
     }
 
+    /// Asks where what is left of the recording is to be written: as a recording, or as the
+    /// GIF or the smaller copy that `export` names. A name that is free beside the
+    /// recording is offered.
+    fn ask(sh: &Showing, export: Option<Export>) -> Event {
+        if let Some(player) = &sh.player {
+            player.pause();
+        }
+        let dir = sh.path.parent().map(Path::to_path_buf);
+        let (beside, stem) = (dir.as_deref().unwrap_or(Path::new("")), sh.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+        let free = match export {
+            Some(Export::Gif(_)) => free_file(beside, &stem, "gif"),
+            Some(Export::Copy([w, h])) => free_path(beside, &format!("{stem} {w}x{h}")),
+            _ => free_path(beside, &edited_name(&sh.path)),
+        };
+        let name = free.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Event::SaveAs { name, dir, export }
+    }
+
     /// Writes what is left of the recording, with what is drawn over it, to the file that
-    /// was chosen for it. The recording stays in the window as it is.
-    pub fn save_to(&mut self, ctx: &egui::Context, to: PathBuf) -> Option<Event> {
+    /// was chosen for it: a recording, or the GIF or the smaller copy that `export` names.
+    /// The recording stays in the window as it is.
+    pub fn save_to(&mut self, ctx: &egui::Context, to: PathBuf, export: Option<Export>) -> Option<Event> {
         let sh = self.showing.as_mut()?;
         if sh.saving.is_some() {
             return None;
         }
-        // a recording whatever name it was given
-        let to = if to.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4")) { to } else { with_kind(to) };
+        // what it is whatever name it was given
+        let kind = if matches!(export, Some(Export::Gif(_))) { "gif" } else { "mp4" };
+        let to = if to.extension().is_some_and(|e| e.eq_ignore_ascii_case(kind)) { to } else { with_kind(to, kind) };
         // it is read while the new file is written: the two cannot be one
         let same = |a: &Path, b: &Path| a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b);
         if same(&to, &sh.path) {
             return Some(Event::Toast(tr("Choose another name: the recording itself is read while the new file is written").into()));
         }
-        Self::save(sh, ctx, None, Some(to))
+        Self::save(sh, ctx, export, to)
     }
 
     /// The picture on the screen as a picture for the editor, with the notes that are on it
@@ -967,18 +990,11 @@ impl State {
     }
 
     /// Starts writing the parts of the recording that are kept, with what is drawn over
-    /// them, to a new file: a recording of its own in the file `to`, or the GIF or the
-    /// smaller copy that `export` names, beside the recording.
-    fn save(sh: &mut Showing, ctx: &egui::Context, export: Option<Export>, to: Option<PathBuf>) -> Option<Event> {
+    /// them, to the file `to`: a recording of its own, or the GIF or the smaller copy that
+    /// `export` names.
+    fn save(sh: &mut Showing, ctx: &egui::Context, export: Option<Export>, to: PathBuf) -> Option<Event> {
         let player = sh.player.as_ref()?;
         player.pause();
-        let (dir, stem) = (sh.path.parent()?, sh.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-        let to = match (export, to) {
-            (Some(Export::Gif(_)), _) => free_file(dir, &stem, "gif"),
-            (Some(Export::Copy([w, h])), _) => free_path(dir, &format!("{stem} {w}x{h}")),
-            (_, Some(to)) => to,
-            _ => free_path(dir, &edited_name(&sh.path)),
-        };
         let job = Arc::new(Job::default());
         let (tx, done) = mpsc::channel();
         let work = {
@@ -1487,15 +1503,9 @@ impl State {
             if undo || redo {
                 sh.step(redo);
             }
-            // where to is asked first: the name it would get beside the recording is offered
+            // where to is asked first
             if save && changed && sh.saving.is_none() {
-                if let Some(player) = &sh.player {
-                    player.pause();
-                }
-                let dir = sh.path.parent().map(Path::to_path_buf);
-                let free = free_path(dir.as_deref().unwrap_or(Path::new("")), &edited_name(&sh.path));
-                let name = free.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                event = Some(Event::SaveAs { name, dir });
+                event = Some(Self::ask(sh, None));
             }
         }
         if let Some(player) = &sh.player {
@@ -2059,10 +2069,11 @@ mod tests {
         assert_eq!(state.export_sizes(), [[2, 2]]);
         // a window that only shows what it looks like makes nothing, and none makes nothing
         let ctx = egui::Context::default();
-        assert!(state.export(&ctx, Export::Gif([2, 2])).is_none() && state.export(&ctx, Export::Frame).is_none());
+        assert!(state.export(Export::Gif([2, 2])).is_none() && state.export(Export::Frame).is_none());
+        assert!(state.save_to(&ctx, PathBuf::from("/nowhere/x"), Some(Export::Gif([2, 2]))).is_none() && state.save_to(&ctx, PathBuf::from("/nowhere/x"), None).is_none());
         assert!(state.showing.as_ref().unwrap().saving.is_none());
         state.close();
-        assert!(state.export_sizes().is_empty() && state.export(&ctx, Export::Copy([2, 2])).is_none());
+        assert!(state.export_sizes().is_empty() && state.export(Export::Copy([2, 2])).is_none());
     }
 
     #[test]
