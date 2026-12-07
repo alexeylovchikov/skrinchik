@@ -25,14 +25,19 @@ const MIN_GAP: Duration = Duration::from_millis(900 / FPS);
 /// A screen that does not change is written again this often, so that the file keeps up
 /// with the time.
 const STILL_EVERY: Duration = Duration::from_secs(1);
+/// Pictures that come this soon after the screen is shared are left out: the program's own
+/// window is still getting out of the way.
+const SETTLE: Duration = Duration::from_millis(700);
 /// How long the first picture is waited for once the screen is shared.
 const FIRST_PICTURE: Duration = Duration::from_secs(15);
 
 /// What a recording is doing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Phase {
-    /// The user is choosing what to share, or the first picture has not come yet.
+    /// The user is choosing what to share.
     Starting,
+    /// The screen is shared: the window gets out of the way before the first picture is taken.
+    Settling,
     Recording,
     /// The last pictures are being written and the file put in order.
     Saving,
@@ -52,7 +57,8 @@ impl Status {
     pub fn phase(&self) -> Phase {
         match self.phase.load(Ordering::Relaxed) {
             0 => Phase::Starting,
-            1 => Phase::Recording,
+            1 => Phase::Settling,
+            2 => Phase::Recording,
             _ => Phase::Saving,
         }
     }
@@ -281,11 +287,13 @@ fn run(path: &Path, status: &Status, wake: &dyn Fn()) -> Outcome {
         Err(NoSource::Cancelled) => return Outcome::Cancelled,
         Err(NoSource::Failed(e)) => return Outcome::Failed(e),
     };
+    status.phase.store(1, Ordering::Relaxed);
+    wake();
     let mut writer = None;
     let mut end = 0;
     let problem = write(path, status, &slot, wake, &mut writer, &mut end).err();
     drop(source);
-    status.phase.store(2, Ordering::Relaxed);
+    status.phase.store(3, Ordering::Relaxed);
     wake();
     match (writer, problem) {
         (Some(w), problem) => match w.finish(end) {
@@ -318,12 +326,18 @@ fn write(path: &Path, status: &Status, slot: &Slot, wake: &dyn Fn(), writer: &mu
                 if let Some(old) = held.replace(yuv) {
                     slot.give_back(old);
                 }
+                // the program's own window is still getting out of the way
+                if at.saturating_duration_since(opened) < SETTLE {
+                    continue;
+                }
                 at
             }
             None => match ended {
                 Some(Some(why)) => break Err(trf("The recording stopped: {}", &[&why])),
                 Some(None) => break Ok(()),
-                None if held.is_some() && now.duration_since(encoded) >= STILL_EVERY => now,
+                // a screen that has stood still since the window went away sends nothing more
+                None if held.is_some() && start.is_none() && now.duration_since(opened) >= SETTLE => now,
+                None if start.is_some() && now.duration_since(encoded) >= STILL_EVERY => now,
                 None if held.is_none() && now.duration_since(opened) >= FIRST_PICTURE => break Err(tr("The system shared the screen but sent no pictures").into()),
                 None => continue,
             },
@@ -345,7 +359,7 @@ fn write(path: &Path, status: &Status, slot: &Slot, wake: &dyn Fn(), writer: &mu
                 let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                 let track = mp4::Track { width: yuv.width as u32, height: yuv.height as u32, timescale: TIMESCALE, sps: sps.to_vec(), pps: pps.to_vec(), created };
                 let w = mp4::Writer::create(path, track).map_err(|e| trf("Couldn't write the recording: {}", &[&e]))?;
-                status.phase.store(1, Ordering::Relaxed);
+                status.phase.store(2, Ordering::Relaxed);
                 wake();
                 writer.insert(w)
             }

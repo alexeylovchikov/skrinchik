@@ -168,7 +168,10 @@ impl State {
     pub fn finish_now(&mut self) {
         if let Some(rec) = self.recording.take() {
             rec.stop();
-            let _ = rec.done.recv_timeout(std::time::Duration::from_secs(30));
+            // while the system still asks what to share there is no file to wait for
+            if rec.status.phase() != Phase::Starting {
+                let _ = rec.done.recv_timeout(std::time::Duration::from_secs(30));
+            }
         }
     }
 
@@ -191,7 +194,8 @@ impl State {
             }
         }
         let Some(rec) = &self.recording else { return events };
-        if !self.out_of_the_way && rec.status.phase() == Phase::Recording {
+        // as soon as the screen is shared, before the first picture is taken
+        if !self.out_of_the_way && rec.status.phase() != Phase::Starting {
             self.out_of_the_way = true;
             events.push(Event::StepAside);
         }
@@ -397,7 +401,7 @@ impl State {
                     lines(tr("Choose what to record"), r.top() + 118.0, bold(16.0), TEXT);
                     lines(tr("The system asks which screen or window to share. When the recording starts, this window gets out of the way."), r.top() + 170.0, regular(13.0), DIM);
                 }
-                Phase::Recording => {
+                Phase::Settling | Phase::Recording => {
                     let time = clock(millis);
                     let galley = p.layout_no_wrap(time, bold(56.0), TEXT);
                     let left = cx - (galley.size().x + 34.0) / 2.0;

@@ -483,6 +483,10 @@ mod tests {
         dir.join("recording.mp4")
     }
 
+    fn tidy(path: &Path) {
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     /// Five pictures, key ones first and fourth, each filled with its own number.
     fn record(path: &Path) -> Writer {
         let mut w = Writer::create(path, track()).unwrap();
@@ -520,6 +524,7 @@ mod tests {
         assert_eq!(be(find(&data, &["moov", "mvhd"]), 16), 6000);
         // nothing is left beside the file
         assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+        tidy(&path);
     }
 
     #[test]
@@ -543,6 +548,7 @@ mod tests {
         assert_eq!((be(trun, 12), be(trun, 16), be(trun, 20)), (1000, 100, 0x0200_0000));
         assert_eq!(be(trun, 32), 0x0101_0000);
         assert_eq!(data.len(), first + 100 + 101 + 102);
+        tidy(&path);
     }
 
     #[test]
@@ -561,6 +567,7 @@ mod tests {
         // its last picture is shown until the next one came, five units later
         let trun = find(moofs[1], &["traf", "trun"]);
         assert_eq!((be(trun, 4), be(trun, 12), be(trun, 24)), (2, 1000, 5000));
+        tidy(&path);
     }
 
     #[test]
@@ -569,6 +576,7 @@ mod tests {
         let w = Writer::create(&path, track()).unwrap();
         assert!(w.finish(0).is_err());
         assert!(!path.exists());
+        tidy(&path);
     }
 
     #[test]

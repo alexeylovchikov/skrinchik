@@ -1684,8 +1684,9 @@ impl App {
         use crate::record_view::Event;
         match event {
             Event::Toast(t) => self.show_toast(t),
-            // a run that takes a picture of the window keeps it where it is
-            Event::StepAside if self.shot.is_none() => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+            // a run that takes a picture of the window keeps it where it is, unless it is
+            // told to check just this (`SKRINCHIK_STEP_ASIDE`)
+            Event::StepAside if self.shot.is_none() || std::env::var_os("SKRINCHIK_STEP_ASIDE").is_some() => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
             Event::StepAside => {}
             Event::ComeBack => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
