@@ -2868,7 +2868,7 @@ impl App {
             y += 54.0;
         }
         let b2 = Rect::from_center_size(c + vec2(0.0, y), vec2(240.0, 44.0));
-        if pill_button(ui, b2, Id::new("w-open"), tr("Open Image…"), Some(ic::FOLDER_OPEN), BTN, BTN_HOVER, 22.0).clicked() {
+        if pill_button(ui, b2, Id::new("w-open"), tr("Open File…"), Some(ic::FOLDER_OPEN), BTN, BTN_HOVER, 22.0).clicked() {
             self.open_dialog();
         }
         let b3 = Rect::from_center_size(c + vec2(0.0, y + 48.0), vec2(240.0, 28.0));
@@ -2907,7 +2907,7 @@ impl App {
         // header
         self.drag_region(ui, Rect::from_min_max(pos2(rect.left() + 102.0, rect.top()), pos2(rect.right() - 46.0, rect.top() + HEADER_H)), "side-drag");
         if round_icon_button(ui, Rect::from_center_size(rect.min + vec2(22.0, 22.0), vec2(34.0, 34.0)), Id::new("h-open"), ic::FOLDER_OPEN, 18.0, false, None, true)
-            .on_hover_text(tr("Open Image (Ctrl+O)"))
+            .on_hover_text(tr("Open File (Ctrl+O)"))
             .clicked()
         {
             self.open_dialog();
@@ -4765,7 +4765,7 @@ impl App {
                     Pop::Menu => {
                         let update = self.update.menu_label();
                         let items: [(&str, &str, u8); 12] = [
-                            (tr("Open Image…"), "Ctrl+O", 0),
+                            (tr("Open File…"), "Ctrl+O", 0),
                             (tr("Paste Image"), "Ctrl+V", 1),
                             (tr("Insert Image…"), "I", 8),
                             (tr("Take a Screenshot"), "Ctrl+A", 2),

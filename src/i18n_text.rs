@@ -9,7 +9,7 @@ pub const TEXTS: &[[&str; 3]] = &[
     ["Dress Up a Screenshot", "Оформите снимок экрана", "Скриншотты безендіріңіз"],
     ["Drop an image here to start", "Перетащите сюда изображение, чтобы начать", "Бастау үшін суретті осында сүйреп әкеліңіз"],
     ["Take a Screenshot…", "Сделать снимок…", "Скриншот жасау…"],
-    ["Open Image…", "Открыть изображение…", "Суретті ашу…"],
+    ["Open File…", "Открыть файл…", "Файлды ашу…"],
     ["or try a sample picture", "или попробуйте на образце", "немесе үлгі суретпен байқап көріңіз"],
     ["Ctrl+V pastes an image  ·  Ctrl+O opens one  ·  Ctrl+P makes a code snippet", "Ctrl+V вставляет изображение  ·  Ctrl+O открывает  ·  Ctrl+P делает фрагмент кода", "Ctrl+V суретті қояды  ·  Ctrl+O ашады  ·  Ctrl+P код үзіндісін жасайды"],
 
@@ -57,7 +57,7 @@ pub const TEXTS: &[[&str; 3]] = &[
 
     // ------------------------------------------------------------ the top bar and the tools
     ["Code Snippet (Ctrl+P)", "Фрагмент кода (Ctrl+P)", "Код үзіндісі (Ctrl+P)"],
-    ["Open Image (Ctrl+O)", "Открыть изображение (Ctrl+O)", "Суретті ашу (Ctrl+O)"],
+    ["Open File (Ctrl+O)", "Открыть файл (Ctrl+O)", "Файлды ашу (Ctrl+O)"],
     ["Take a Screenshot (Ctrl+A)", "Сделать снимок экрана (Ctrl+A)", "Скриншот жасау (Ctrl+A)"],
     ["Save Image (Ctrl+S)", "Сохранить изображение (Ctrl+S)", "Суретті сақтау (Ctrl+S)"],
     ["Copy to Clipboard (Ctrl+C)", "Копировать в буфер обмена (Ctrl+C)", "Алмасу буферіне көшіру (Ctrl+C)"],
