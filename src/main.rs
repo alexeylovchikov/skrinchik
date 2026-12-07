@@ -8,6 +8,8 @@ mod changelog;
 #[cfg(target_os = "linux")]
 mod codec;
 mod cover;
+#[cfg(target_os = "linux")]
+mod cuts;
 mod heal;
 mod history;
 mod i18n;

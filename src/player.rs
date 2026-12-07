@@ -8,6 +8,7 @@
 //! along the time line never queues up work.
 
 use crate::codec::{self, Decoder, Planes};
+use crate::cuts::Part;
 use crate::movie::{Movie, Unreadable};
 use egui::Color32;
 use std::fs::File;
@@ -57,8 +58,17 @@ struct State {
     /// Playing came to the end of the recording.
     ended: bool,
     failed: Option<String>,
-    /// The part of the recording that playing keeps to, from and to, in units of the track.
-    part: Option<(u64, u64)>,
+    /// The parts of the recording that playing keeps to, in units of the track and in the
+    /// order of their times; what lies between them is passed over. None is all of it.
+    parts: Vec<Part>,
+}
+
+/// The part that playing is in at a time, or comes to next: none after the last one.
+fn part_from(parts: &[Part], at: u64, length: u64) -> Option<Part> {
+    if parts.is_empty() {
+        return (at < length).then_some((0, length));
+    }
+    parts.iter().map(|p| (p.0, p.1.min(length))).find(|p| at < p.1)
 }
 
 struct Shared {
@@ -128,25 +138,38 @@ impl Player {
 
     fn units(&self, s: &State) -> u64 {
         match s.clock {
-            Some((since, from)) => (from + (since.elapsed().as_secs_f64() * self.movie.track.timescale as f64) as u64).min(self.stop(s)),
+            // playing does not leave the part it is in before the thread takes it on
+            Some((since, from)) => (from + (since.elapsed().as_secs_f64() * self.movie.track.timescale as f64) as u64).min(part_from(&s.parts, from, self.movie.length()).map_or(self.movie.length(), |p| p.1)),
             None => s.at,
         }
     }
 
-    /// Where playing stops: at the end of the part it keeps to, or of the recording.
-    fn stop(&self, s: &State) -> u64 {
-        s.part.map_or(self.movie.length(), |p| p.1.min(self.movie.length()))
+    /// Keeps playing to parts of the recording, given in units of the track, in the order
+    /// of their times and with room between them: what lies between two parts is passed
+    /// over, playing starts with the first part and stops at the end of the last. The
+    /// pictures outside the parts can still be gone to. No parts play the whole recording.
+    pub fn keep(&self, parts: &[Part]) {
+        let mut s = self.shared.lock();
+        if s.parts == parts {
+            return;
+        }
+        // where playing stands is looked at anew: it may stand where nothing is kept now
+        if s.clock.is_some() {
+            s.at = self.units(&s);
+            s.clock = None;
+        }
+        s.parts = parts.to_vec();
+        self.shared.changed.notify_all();
     }
 
-    /// Keeps playing to a part of the recording, given in units of the track: it starts at
-    /// the beginning of the part whenever it stands outside it and stops at its end. The
-    /// pictures outside the part can still be gone to. `None` plays the whole recording again.
-    pub fn play_only(&self, part: Option<(u64, u64)>) {
-        let mut s = self.shared.lock();
-        if s.part != part {
-            s.part = part;
-            self.shared.changed.notify_all();
+    /// The step the times of the pictures are counted in: every picture comes at a whole
+    /// number of these, in units of the track. A recording cut at such times has no picture
+    /// left that is shown for a sliver of its time only.
+    pub fn grid(&self) -> u64 {
+        fn gcd(a: u64, b: u64) -> u64 {
+            if b == 0 { a } else { gcd(b, a % b) }
         }
+        self.movie.pictures.iter().fold(self.movie.length(), |g, p| gcd(g, p.time)).max(1)
     }
 
     /// How many units of the track make a second. Thousandths of a second are too coarse to
@@ -193,12 +216,15 @@ impl Player {
         self.shared.lock().failed.take()
     }
 
-    /// Plays on from where the recording stands, or from the start if it stands at its end
-    /// (the start and the end of the part playing keeps to, if there is one).
+    /// Plays on from where the recording stands: from the start of the next part that is
+    /// kept if it stands where nothing is, and from the very start if it stands at the end.
     pub fn play(&self) {
         let mut s = self.shared.lock();
-        let from = s.part.map_or(0, |p| p.0);
-        if s.ended || s.at >= self.stop(&s) || s.at < from {
+        let from = match part_from(&s.parts, s.at, self.movie.length()) {
+            Some((start, _)) if !s.ended => s.at.max(start),
+            _ => s.parts.first().map_or(0, |p| p.0),
+        };
+        if s.ended || from != s.at {
             self.go(&mut s, from);
         }
         s.playing = true;
@@ -313,19 +339,36 @@ fn run(movie: &Movie, mut file: File, mut decoder: Decoder, shared: &Shared, wak
                     continue;
                 }
                 let now = Instant::now();
+                if s.clock.is_none() {
+                    // playing keeps to the parts: from where nothing is kept it goes on to
+                    // the next part, and after the last one it is over
+                    match part_from(&s.parts, s.at, movie.length()) {
+                        None => {
+                            (s.playing, s.ended) = (false, true);
+                            drop(s);
+                            wake();
+                            s = shared.lock();
+                            continue;
+                        }
+                        Some((start, _)) if s.at < start => {
+                            s.at = start;
+                            (want, on_the_way, began) = (Some(movie.at_time(start)), false, now);
+                            continue;
+                        }
+                        Some(_) => {}
+                    }
+                }
                 let at = s.at;
                 let (since, from) = *s.clock.get_or_insert((now, at));
                 let next = have.map_or(0, |h| h + 1);
                 let due = |units: u64| since + span(units.saturating_sub(from));
-                let stop = s.part.map_or(movie.length(), |p| p.1.min(movie.length()));
+                let stop = part_from(&s.parts, from, movie.length()).map_or(movie.length(), |p| p.1);
                 let Some(p) = pictures.get(next).filter(|p| p.time < stop) else {
-                    // the last picture stays for its time, then playing is over
+                    // the last picture of the part stays for its time; what comes then is
+                    // seen from where the part ends
                     let end = due(stop);
                     if now >= end {
-                        (s.playing, s.clock, s.at, s.ended) = (false, None, stop, true);
-                        drop(s);
-                        wake();
-                        s = shared.lock();
+                        (s.clock, s.at) = (None, stop);
                     } else {
                         s = shared.changed.wait_timeout(s, end - now).unwrap_or_else(|e| e.into_inner()).0;
                     }
@@ -593,8 +636,9 @@ pub(crate) mod tests {
         w.settles_on(0);
         // from inside the second for which the fourth picture stays to the middle of the
         // time of the eleventh: the pictures before and after are not played
-        w.player.play_only(Some((18_000, 68_400)));
+        w.player.keep(&[(18_000, 68_400)]);
         assert_eq!((w.player.scale(), w.player.whole(), w.player.picture(18_000), w.player.picture(75_000)), (30_000, 75_000, (3000, 33_000), (71_000, 75_000)));
+        assert_eq!(w.player.grid(), 1000);
         let played = |from_start: bool| {
             let started = Instant::now();
             w.player.play();
@@ -629,11 +673,69 @@ pub(crate) mod tests {
         // the pictures outside the part can be gone to, and the whole is played again
         w.player.seek(100);
         w.settles_on(3);
-        w.player.play_only(None);
+        w.player.keep(&[]);
         w.player.seek(2300);
         w.settles_on(11);
         w.player.play();
         assert_eq!(w.next(3.0).map(|f| f.index), Some(12));
+    }
+
+    #[test]
+    #[ignore]
+    fn playing_passes_over_what_is_cut_out() {
+        let w = open("parts", 320, 240);
+        w.settles_on(0);
+        // seventeen thirtieths of the second for which the fourth picture stays, twenty of
+        // the one for which the ninth does, and the last four pictures
+        let parts = [(3000, 20_000), (40_000, 60_000), (68_000, 72_000)];
+        w.player.keep(&parts);
+        let play = || {
+            let started = Instant::now();
+            w.player.play();
+            let mut seen = Vec::new();
+            while !w.player.ended() {
+                // where the recording stands is never where nothing is kept
+                let at = w.player.place();
+                assert!(parts.iter().any(|p| p.0 <= at && at <= p.1), "playing stood at {at}");
+                match w.player.take_frame() {
+                    Some(f) => seen.push(f.index),
+                    None => {
+                        let _ = w.woken.recv_timeout(Duration::from_millis(5));
+                    }
+                }
+                assert!(started.elapsed() < Duration::from_secs(5), "playing does not end: {seen:?}");
+            }
+            seen.extend(w.player.take_frame().map(|f| f.index));
+            (seen, started.elapsed().as_secs_f64())
+        };
+        let (seen, took) = play();
+        assert_eq!(seen, [3, 8, 10, 11, 12, 13]);
+        assert_eq!((w.player.place(), w.player.playing()), (72_000, false));
+        // forty-one thirtieths of a second, and the two ways over what is cut out
+        assert!((1.36..1.7).contains(&took), "1.37 seconds took {took:.2}");
+        // once more from the start of the first part; and from where nothing is kept, on
+        // from the part that comes next
+        assert_eq!(play().0, [3, 8, 10, 11, 12, 13]);
+        w.player.go_to(30_000);
+        w.settles_on(3);
+        let (seen, took) = play();
+        assert_eq!(seen, [8, 10, 11, 12, 13]);
+        assert!((0.8..1.1).contains(&took), "0.8 seconds took {took:.2}");
+        // a part taken out while it plays: playing goes on with the next one
+        w.player.go_to(41_000);
+        w.settles_on(8);
+        w.player.play();
+        std::thread::sleep(Duration::from_millis(100));
+        w.player.keep(&[(3000, 20_000), (68_000, 72_000)]);
+        let started = Instant::now();
+        while !w.player.ended() {
+            let at = w.player.place();
+            assert!(at >= 68_000 || started.elapsed() < Duration::from_millis(60), "playing stood at {at}");
+            assert!(started.elapsed() < Duration::from_secs(5));
+            let _ = w.woken.recv_timeout(Duration::from_millis(5));
+        }
+        assert!((0.1..0.4).contains(&started.elapsed().as_secs_f64()));
+        assert_eq!(w.player.place(), 72_000);
     }
 
     #[test]

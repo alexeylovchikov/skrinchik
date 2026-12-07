@@ -9,8 +9,12 @@
 //! the encoder, given the same settings, describes its stream in the same words (the two
 //! parameter sets); should they differ, as for a recording from another version of the
 //! library, the whole of what is kept is encoded anew instead.
+//!
+//! Parts can be cut out of the middle as well: what is kept is then several parts, written
+//! one after the other, each of them started in the way just told.
 
 use crate::codec::{Decoder, Encoder, Yuv};
+use crate::cuts::{Part, merged};
 use crate::movie::{Movie, Unreadable};
 use crate::mp4::{Summary, Track, Writer};
 use std::io::{Read, Seek, SeekFrom};
@@ -62,17 +66,59 @@ fn unfinished(to: &Path) -> PathBuf {
     to.with_extension(format!("mp4.{}-{}.tmp", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)))
 }
 
-/// Writes the part of the recording `from` between the times `start` and `end` (in units of
-/// its track) to the new file `to`. The picture on the screen at `start` is the first one of
-/// the new recording, and the one on the screen just before `end` its last.
-pub fn trim(from: &Path, to: &Path, start: u64, end: u64, job: &Job) -> Result<(Summary, How), Failed> {
-    trim_as(from, to, start, end, job, true)
+/// Writes the `parts` of the recording `from` (each from a time up to another, in units of
+/// its track), one after the other, to the new file `to`. The picture on the screen at the
+/// start of a part is its first one in the new recording, and the one on the screen just
+/// before its end the last. Parts that touch or overlap are one part, and their order does
+/// not matter.
+pub fn trim(from: &Path, to: &Path, parts: &[Part], job: &Job) -> Result<(Summary, How), Failed> {
+    trim_as(from, to, parts, job, Way::Join)
 }
 
-/// As [`trim`]; without `join`, pictures encoded anew are never followed by copied ones.
-fn trim_as(from: &Path, to: &Path, start: u64, end: u64, job: &Job, join: bool) -> Result<(Summary, How), Failed> {
+/// How the pictures of the new recording are to be made.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    /// Copied wherever a copy can be shown.
+    Join,
+    /// The same, but the encoder is taken to describe its stream in other words than the
+    /// recording does, whatever it says: what is done then can be tested with this.
+    Distrust,
+    /// Every picture encoded anew.
+    Encode,
+}
+
+/// Why writing stopped.
+enum Stopped {
+    Failed(Failed),
+    /// The encoder describes its stream in other words than the recording does, so pictures
+    /// of the two cannot follow each other: all of it has to be encoded anew.
+    Differs,
+}
+
+impl<E: Into<Failed>> From<E> for Stopped {
+    fn from(e: E) -> Self {
+        Stopped::Failed(e.into())
+    }
+}
+
+fn trim_as(from: &Path, to: &Path, parts: &[Part], job: &Job, way: Way) -> Result<(Summary, How), Failed> {
     let tmp = unfinished(to);
-    let done = cut(from, &tmp, start, end, job, join).and_then(|done| {
+    let clear = || {
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("mp4.part"));
+    };
+    let mut done = cut(from, &tmp, parts, job, way);
+    if matches!(done, Err(Stopped::Differs)) {
+        // from the beginning once more: copies may be written already
+        clear();
+        job.done.store(0, Ordering::Relaxed);
+        done = cut(from, &tmp, parts, job, Way::Encode);
+    }
+    let done = done.map_err(|e| match e {
+        Stopped::Failed(e) => e,
+        Stopped::Differs => Failed::Other("the encoder does not keep to its own words".into()),
+    });
+    let done = done.and_then(|done| {
         // called off while the file was being finished, which is not stopped half-way
         if job.cancel.load(Ordering::Relaxed) {
             return Err(Failed::Cancelled);
@@ -80,27 +126,24 @@ fn trim_as(from: &Path, to: &Path, start: u64, end: u64, job: &Job, join: bool) 
         std::fs::rename(&tmp, to).map(|()| done).map_err(Failed::from)
     });
     if done.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::remove_file(tmp.with_extension("mp4.part"));
+        clear();
     }
     done
 }
 
-fn cut(from: &Path, to: &Path, start: u64, end: u64, job: &Job, join: bool) -> Result<(Summary, How), Failed> {
+fn cut(from: &Path, to: &Path, parts: &[Part], job: &Job, way: Way) -> Result<(Summary, How), Stopped> {
     let (movie, mut file) = Movie::open(from).map_err(|e| match e {
         Unreadable::Io(e) => Failed::Other(e.to_string()),
         Unreadable::Foreign(what) => Failed::Other(what.into()),
         Unreadable::Empty => Failed::Other("the recording holds no pictures".into()),
     })?;
-    let end = end.min(movie.length());
-    if start >= end {
-        return Err(Failed::Other("nothing is left of the recording".into()));
-    }
     let pictures = &movie.pictures;
-    let (first, last) = (movie.at_time(start), movie.at_time(end - 1));
-    job.total.store((last - first + 1) as u64, Ordering::Relaxed);
-    // when a picture of the old recording is shown in the new one
-    let time = |i: usize| pictures[i].time.max(start) - start;
+    // each part with its first and its last picture
+    let kept: Vec<(u64, u64, usize, usize)> = merged(parts, movie.length()).into_iter().map(|(start, end)| (start, end, movie.at_time(start), movie.at_time(end - 1))).collect();
+    if kept.is_empty() {
+        return Err(Failed::Other("nothing is left of the recording".into()).into());
+    }
+    job.total.store(kept.iter().map(|k| (k.3 - k.2 + 1) as u64).sum(), Ordering::Relaxed);
     let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let mut data = Vec::new();
     let mut read = |i: usize, data: &mut Vec<u8>| -> Result<(), Failed> {
@@ -112,62 +155,69 @@ fn cut(from: &Path, to: &Path, start: u64, end: u64, job: &Job, join: bool) -> R
         Ok(file.read_exact(data)?)
     };
 
-    let mut writer = None;
-    let (mut copy_from, mut how) = (first, How::Copied);
-    if !pictures[first].key {
-        // the pictures up to the next key picture are decoded, from the key picture before
-        // them, and encoded anew
-        let mut decoder = Decoder::new(&movie.track.sps, &movie.track.pps)?;
-        let (mut encoder, mut yuv) = (None, Yuv::default());
-        let mut until = (first + 1..=last).find(|i| pictures[*i].key).unwrap_or(last + 1);
-        how = How::Joined;
-        let mut i = movie.key_before(first);
-        while i < until {
-            read(i, &mut data)?;
-            let picture = decoder.decode(&data, pictures[i].key)?.ok_or_else(|| "the decoder gave no picture".to_string())?;
-            if i >= first {
+    let join = way != Way::Encode;
+    let (mut writer, mut decoder, mut encoder, mut yuv) = (None, None, None, Yuv::default());
+    let (mut how, mut compared) = (How::Copied, false);
+    // how long the parts written so far are: where the next one starts in the new recording
+    let mut written = 0;
+    for (start, end, first, last) in kept {
+        // when a picture of the old recording is shown in the new one
+        let time = |i: usize| written + pictures[i].time.max(start) - start;
+        let mut copy_from = first;
+        if !join || !pictures[first].key {
+            // the pictures up to the next key picture are decoded, from the key picture
+            // before them, and encoded anew; with no copies to follow, all of the part is
+            let until = if join { (first + 1..=last).find(|i| pictures[*i].key).unwrap_or(last + 1) } else { last + 1 };
+            how = if join { How::Joined } else { How::Encoded };
+            let dec = match &mut decoder {
+                Some(d) => d,
+                None => decoder.insert(Decoder::new(&movie.track.sps, &movie.track.pps)?),
+            };
+            for i in movie.key_before(first)..until {
+                read(i, &mut data)?;
+                let picture = dec.decode(&data, pictures[i].key)?.ok_or_else(|| "the decoder gave no picture".to_string())?;
+                if i < first {
+                    continue;
+                }
                 let planes = picture.planes().ok_or_else(|| "the decoder gave a picture that is not whole".to_string())?;
                 if (planes.width as u32, planes.height as u32) != (movie.track.width, movie.track.height) {
-                    return Err(Failed::Other("the pictures are not of the size the recording says".into()));
+                    return Err(Failed::Other("the pictures are not of the size the recording says".into()).into());
                 }
                 planes.copy_to(&mut yuv);
                 let enc = match &mut encoder {
                     Some(e) => e,
                     None => encoder.insert(Encoder::new(yuv.width, yuv.height, 30.0)?),
                 };
-                // a key picture where the recording had one, so that going to a place in
-                // the new recording is as quick as in the old
+                // a key picture to start the part with, and one where the recording had
+                // one, so that going to a place in the new recording is as quick as in the old
                 let packet = enc.encode(&yuv, movie.millis(time(i)), i == first || pictures[i].key)?.ok_or_else(|| "the encoder left a picture out".to_string())?;
+                let (sps, pps) = enc.parameter_sets().ok_or_else(|| "the encoder gave no parameter sets".to_string())?;
+                if join && !std::mem::replace(&mut compared, true) && (way == Way::Distrust || sps != movie.track.sps || pps != movie.track.pps) {
+                    // copied pictures can come before and after these only if the encoder
+                    // describes its stream just as the recording does
+                    return Err(Stopped::Differs);
+                }
                 let w = match &mut writer {
                     Some(w) => w,
-                    None => {
-                        let (sps, pps) = enc.parameter_sets().ok_or_else(|| "the encoder gave no parameter sets".to_string())?;
-                        // copied pictures can follow only if the encoder describes its
-                        // stream just as the recording does
-                        if !join || sps != movie.track.sps || pps != movie.track.pps {
-                            (until, how) = (last + 1, How::Encoded);
-                        }
-                        let track = Track { sps: sps.to_vec(), pps: pps.to_vec(), created, ..movie.track.clone() };
-                        writer.insert(Writer::create(to, track)?)
-                    }
+                    None => writer.insert(Writer::create(to, Track { sps: sps.to_vec(), pps: pps.to_vec(), created, ..movie.track.clone() })?),
                 };
                 w.push(&packet.data, time(i), packet.key)?;
                 job.done.fetch_add(1, Ordering::Relaxed);
             }
-            i += 1;
+            copy_from = until;
         }
-        copy_from = until;
+        let w = match &mut writer {
+            Some(w) => w,
+            None => writer.insert(Writer::create(to, Track { created, ..movie.track.clone() })?),
+        };
+        for i in copy_from..=last {
+            read(i, &mut data)?;
+            w.push(&data, time(i), pictures[i].key)?;
+            job.done.fetch_add(1, Ordering::Relaxed);
+        }
+        written += end - start;
     }
-    let w = match &mut writer {
-        Some(w) => w,
-        None => writer.insert(Writer::create(to, Track { created, ..movie.track.clone() })?),
-    };
-    for i in copy_from..=last {
-        read(i, &mut data)?;
-        w.push(&data, time(i), pictures[i].key)?;
-        job.done.fetch_add(1, Ordering::Relaxed);
-    }
-    let summary = writer.take().ok_or_else(|| "nothing was written".to_string())?.finish(end - start)?;
+    let summary = writer.take().ok_or_else(|| "nothing was written".to_string())?.finish(written)?;
     Ok((summary, how))
 }
 
@@ -175,6 +225,11 @@ fn cut(from: &Path, to: &Path, start: u64, end: u64, job: &Job, join: bool) -> R
 mod tests {
     use super::*;
     use crate::player::tests::{END, KEY_EVERY, TICKS, grey, record};
+
+    /// One part of a recording, from `start` to `end`.
+    fn trim_one(from: &Path, to: &Path, start: u64, end: u64, job: &Job) -> Result<(Summary, How), Failed> {
+        trim(from, to, &[(start, end)], job)
+    }
 
     fn track() -> Track {
         Track { width: 640, height: 360, timescale: 30000, sps: vec![0x67, 66, 0xc0, 31, 1, 2, 3], pps: vec![0x68, 1, 2], created: 1_800_000_000 }
@@ -234,23 +289,34 @@ mod tests {
         record_plain(&from, true);
         // from the fourth picture to the middle of the sixth
         let job = Job::default();
-        let (summary, how) = trim(&from, &to, 5010, 7500, &job).unwrap();
+        let (summary, how) = trim_one(&from, &to, 5010, 7500, &job).unwrap();
         assert_eq!(how, How::Copied);
         assert_eq!(listed(&to), [(4, 0, 990, true), (5, 990, 1000, false), (6, 1990, 500, false)]);
         assert_eq!((summary.pictures, summary.millis), (3, 83));
         assert_eq!((job.done.load(Ordering::Relaxed), job.total.load(Ordering::Relaxed)), (3, 3));
         // inside the time of the fourth picture to the end, and past it
-        assert_eq!(trim(&from, &to, 5400, 999_999, &Job::default()).unwrap().1, How::Copied);
+        assert_eq!(trim_one(&from, &to, 5400, 999_999, &Job::default()).unwrap().1, How::Copied);
         assert_eq!(listed(&to), [(4, 0, 600, true), (5, 600, 1000, false), (6, 1600, 1000, false), (7, 2600, 1500, true)]);
         // the whole of it: the same pictures at the same times
-        trim(&from, &to, 0, 9500, &Job::default()).unwrap();
+        trim_one(&from, &to, 0, 9500, &Job::default()).unwrap();
         assert_eq!(listed(&to), listed(&from));
         // from the very time a key picture comes at, to the very time the next picture does
-        assert_eq!(trim(&from, &to, 5000, 7000, &Job::default()).unwrap().1, How::Copied);
+        assert_eq!(trim_one(&from, &to, 5000, 7000, &Job::default()).unwrap().1, How::Copied);
         assert_eq!(listed(&to), [(4, 0, 1000, true), (5, 1000, 1000, false)]);
         // one picture, and that not whole
-        trim(&from, &to, 8400, 9000, &Job::default()).unwrap();
+        trim_one(&from, &to, 8400, 9000, &Job::default()).unwrap();
         assert_eq!(listed(&to), [(7, 0, 600, true)]);
+        // parts out of the middle, each starting on a key picture: one after the other
+        let (summary, how) = trim(&from, &to, &[(0, 1500), (5000, 6500), (8000, 9000)], &Job::default()).unwrap();
+        assert_eq!(how, How::Copied);
+        assert_eq!(listed(&to), [(1, 0, 1000, true), (2, 1000, 500, false), (4, 1500, 1000, true), (5, 2500, 500, false), (7, 3000, 1000, true)]);
+        assert_eq!((summary.pictures, summary.millis), (5, 133));
+        // in any order, with parts that overlap or hold nothing
+        trim(&from, &to, &[(8000, 9000), (5000, 6000), (0, 1500), (5500, 6500), (700, 700), (1000, 1200)], &Job::default()).unwrap();
+        assert_eq!(listed(&to).len(), 5);
+        // parts that touch are one part: nothing is taken out between them
+        trim(&from, &to, &[(0, 2500), (2500, 6000), (6000, 9500)], &Job::default()).unwrap();
+        assert_eq!(listed(&to), listed(&from));
         // the new file is a finished one, and nothing else is left beside it
         assert_eq!(&std::fs::read(&to).unwrap()[4..12], b"ftypisom");
         assert_eq!(files(to.parent().unwrap()), ["cut.mp4", "recording.mp4"]);
@@ -262,11 +328,14 @@ mod tests {
         let from = temp("fragments");
         let to = from.with_file_name("cut.mp4");
         record_plain(&from, false);
-        assert_eq!(trim(&from, &to, 5100, 7200, &Job::default()).unwrap().1, How::Copied);
+        assert_eq!(trim_one(&from, &to, 5100, 7200, &Job::default()).unwrap().1, How::Copied);
         assert_eq!(listed(&to), [(4, 0, 900, true), (5, 900, 1000, false), (6, 1900, 200, false)]);
+        let parts = from.with_file_name("parts.mp4");
+        assert_eq!(trim(&from, &parts, &[(0, 1500), (5000, 7000)], &Job::default()).unwrap().1, How::Copied);
+        assert_eq!(listed(&parts), [(1, 0, 1000, true), (2, 1000, 500, false), (4, 1500, 1000, true), (5, 2500, 1000, false)]);
         // and the cut can be cut again
         let again = from.with_file_name("again.mp4");
-        trim(&to, &again, 0, 1200, &Job::default()).unwrap();
+        trim_one(&to, &again, 0, 1200, &Job::default()).unwrap();
         assert_eq!(listed(&again), [(4, 0, 900, true), (5, 900, 300, false)]);
         tidy(&from);
     }
@@ -277,17 +346,19 @@ mod tests {
         let to = from.with_file_name("cut.mp4");
         record_plain(&from, true);
         // nothing between the two times
-        assert!(matches!(trim(&from, &to, 6000, 6000, &Job::default()), Err(Failed::Other(_))));
-        assert!(matches!(trim(&from, &to, 12_000, 15_000, &Job::default()), Err(Failed::Other(_))));
+        assert!(matches!(trim_one(&from, &to, 6000, 6000, &Job::default()), Err(Failed::Other(_))));
+        assert!(matches!(trim_one(&from, &to, 12_000, 15_000, &Job::default()), Err(Failed::Other(_))));
+        assert!(matches!(trim(&from, &to, &[], &Job::default()), Err(Failed::Other(_))));
+        assert!(matches!(trim(&from, &to, &[(3000, 2000), (9500, 9900)], &Job::default()), Err(Failed::Other(_))));
         // called off
         let job = Job::default();
         job.cancel.store(true, Ordering::Relaxed);
-        assert!(matches!(trim(&from, &to, 0, 9500, &job), Err(Failed::Cancelled)));
+        assert!(matches!(trim_one(&from, &to, 0, 9500, &job), Err(Failed::Cancelled)));
         // not a recording, and no file at all
-        assert!(matches!(trim(&to.with_file_name("none.mp4"), &to, 0, 3000, &Job::default()), Err(Failed::Other(_))));
+        assert!(matches!(trim_one(&to.with_file_name("none.mp4"), &to, 0, 3000, &Job::default()), Err(Failed::Other(_))));
         // a start between key pictures needs the codec, and the bytes of this test are no
         // video: whichever of the two stops it, nothing is left behind
-        assert!(matches!(trim(&from, &to, 1200, 9000, &Job::default()), Err(Failed::Other(_))));
+        assert!(matches!(trim_one(&from, &to, 1200, 9000, &Job::default()), Err(Failed::Other(_))));
         assert_eq!(files(to.parent().unwrap()), ["recording.mp4"]);
         tidy(&from);
     }
@@ -312,6 +383,23 @@ mod tests {
             .collect()
     }
 
+    /// What a cut of the recording made by `record` should show, for parts given in
+    /// thirtieths of a second: which picture, when, for how long, and whether as a key one.
+    fn expected(parts: &[(u64, u64)]) -> Vec<(usize, u64, u64, bool)> {
+        let at = |tick: u64| TICKS.iter().rposition(|t| *t <= tick).unwrap();
+        let (mut out, mut written) = (Vec::new(), 0);
+        for &(start, end) in parts {
+            let (first, last) = (at(start), at(end - 1));
+            for i in first..=last {
+                let (a, b) = (TICKS[i].max(start), TICKS.get(i + 1).copied().unwrap_or(END).min(end));
+                // a key picture starts each part, and stays one where the recording had one
+                out.push((i, (written + a - start) * 1000, (b - a) * 1000, i == first || i % KEY_EVERY == 0));
+            }
+            written += end - start;
+        }
+        out
+    }
+
     /// The cuts below are made with the real library:
     /// `SKRINCHIK_DATA_DIR=<folder with codecs/> cargo test trim -- --ignored`.
     #[test]
@@ -321,73 +409,90 @@ mod tests {
         let to = from.with_file_name("cut.mp4");
         record(&from, 320, 240);
         // a thirtieth of a second is a thousand units
-        let units = |tick: u64| tick * 1000;
-        // from the start of picture `first` (or `into` thirtieths into its time) to the end
-        // of picture `last` (or so many thirtieths before it)
-        let cases: [(usize, u64, usize, u64); 9] = [
+        let units = |parts: &[(u64, u64)]| parts.iter().map(|p| (p.0 * 1000, p.1 * 1000)).collect::<Vec<_>>();
+        let next = |i: usize| TICKS.get(i + 1).copied().unwrap_or(END);
+        let cases: Vec<Vec<(u64, u64)>> = vec![
             // inside the second for which the fourth picture stays, to the end
-            (3, 10, 13, 0),
+            vec![(TICKS[3] + 10, END)],
             // one picture before a key picture
-            (4, 0, 13, 0),
-            (9, 0, 12, 0),
+            vec![(TICKS[4], END)],
+            vec![(TICKS[9], next(12))],
             // in the last stretch between key pictures
-            (11, 0, 13, 2),
+            vec![(TICKS[11], END - 2)],
             // start and end between the same two key pictures
-            (6, 0, 8, 0),
-            (1, 0, 3, 20),
+            vec![(TICKS[6], next(8))],
+            vec![(TICKS[1], next(3) - 20)],
             // one picture, and that not whole
-            (8, 5, 8, 5),
+            vec![(TICKS[8] + 5, next(8) - 5)],
             // the end inside the second for which the ninth picture stays
-            (2, 0, 8, 12),
-            (7, 0, 10, 0),
+            vec![(TICKS[2], next(8) - 12)],
+            vec![(TICKS[7], next(10))],
+            // a start on a key picture
+            vec![(TICKS[5], next(11))],
+            // two parts out of the second for which one picture stays
+            vec![(13, 18), (23, 28)],
+            // a part that lies between two key pictures, then one that starts on one
+            vec![(35, 37), (68, 71)],
+            // the middle cut out in two places; only the last part starts between key pictures
+            vec![(0, 2), (34, 36), (69, 75)],
+            vec![(1, 3), (36, 68), (70, 75)],
+            // every part starts on a key picture
+            vec![(0, 2), (34, 36), (68, 75)],
         ];
-        for join in [true, false] {
-            for (first, into, last, short) in cases {
-                let start = TICKS[first] + into;
-                let end = TICKS.get(last + 1).copied().unwrap_or(END) - short;
-                let (summary, how) = trim_as(&from, &to, units(start), units(end), &Job::default(), join).unwrap();
-                let got = watched(&to);
-                assert_eq!(how, if !join { How::Encoded } else { How::Joined }, "{first}+{into}..{last}-{short}");
-                assert_eq!(got.len(), last - first + 1, "{first}+{into}..{last}-{short}: {got:?}");
-                assert_eq!(summary.pictures, got.len());
-                for (n, (shade, time, duration, key)) in got.iter().enumerate() {
-                    let i = first + n;
-                    let what = format!("picture {i} of {first}+{into}..{last}-{short}, join {join}: {got:?}");
-                    assert!(shade.abs_diff(grey(i)) <= 6, "{what}");
-                    let (from_tick, to_tick) = (TICKS[i].max(start), TICKS.get(i + 1).copied().unwrap_or(END).min(end));
-                    assert_eq!((*time, *duration as u64), ((from_tick - start) * 1000, (to_tick - from_tick) * 1000), "{what}");
-                    assert_eq!(*key, n == 0 || i % KEY_EVERY == 0, "{what}");
+        for way in [Way::Join, Way::Encode, Way::Distrust] {
+            for parts in &cases {
+                let name = format!("{parts:?}, way {}", way as u8);
+                let (summary, how) = trim_as(&from, &to, &units(parts), &Job::default(), way).unwrap();
+                let (got, want) = (watched(&to), expected(parts));
+                let copies = want.iter().enumerate().all(|(n, w)| w.3 == (w.0 % KEY_EVERY == 0) || (n > 0 && want[n - 1].0 + 1 == w.0));
+                assert_eq!(how, if way == Way::Encode { How::Encoded } else if copies { How::Copied } else if way == Way::Join { How::Joined } else { How::Encoded }, "{name}");
+                assert_eq!((got.len(), summary.pictures), (want.len(), want.len()), "{name}: {got:?}");
+                for ((shade, time, duration, key), (i, at, stays, is_key)) in got.iter().zip(&want) {
+                    assert!(shade.abs_diff(grey(*i)) <= 6, "picture {i} of {name}: {got:?}");
+                    assert_eq!((*time, *duration as u64, *key), (*at, *stays, *is_key), "picture {i} of {name}: {got:?}");
                 }
-                assert_eq!(summary.millis, (end - start) * 1000 / 30);
+                assert_eq!(summary.millis, parts.iter().map(|p| p.1 - p.0).sum::<u64>() * 1000 / 30, "{name}");
             }
         }
-        // a start on a key picture needs no encoding, whatever the end
-        assert_eq!(trim(&from, &to, units(TICKS[5]), units(TICKS[12]), &Job::default()).unwrap().1, How::Copied);
-        assert_eq!(watched(&to).iter().map(|p| p.3).collect::<Vec<_>>(), [true, false, false, false, false, true, false]);
-        // a cut of a cut
-        trim(&from, &to, units(TICKS[3] + 10), units(TICKS[12]), &Job::default()).unwrap();
+        // parts that touch are one part, and so are parts that overlap, in any order
+        trim(&from, &to, &units(&[(1, 70)]), &Job::default()).unwrap();
+        let whole = watched(&to);
+        for parts in [vec![(1, 35), (35, 70)], vec![(40, 70), (1, 35), (30, 50)], vec![(1, 2), (2, 36), (36, 37), (37, 70)]] {
+            assert_eq!(trim(&from, &to, &units(&parts), &Job::default()).unwrap().1, How::Joined);
+            assert_eq!(watched(&to), whole, "{parts:?}");
+        }
+        // a cut of a cut: of the third to the seventh picture and the tenth to the last, the
+        // fourth to the sixth and the last three
+        trim(&from, &to, &units(&[(2, 36), (67, 72)]), &Job::default()).unwrap();
         let again = from.with_file_name("again.mp4");
-        // its first picture stays for twenty thirtieths of a second, and the next for one
-        let (_, how) = trim(&to, &again, units(20), units(9999), &Job::default()).unwrap();
+        let (_, how) = trim(&to, &again, &units(&[(1, 33), (36, 39)]), &Job::default()).unwrap();
         assert_eq!(how, How::Joined);
-        assert_eq!(watched(&again).len(), 8);
+        let got = watched(&again);
+        assert_eq!(got.len(), 6, "{got:?}");
+        for (p, i) in got.iter().zip([3, 4, 5, 11, 12, 13]) {
+            assert!(p.0.abs_diff(grey(i)) <= 8, "picture {i}: {got:?}");
+        }
+        assert_eq!(got.iter().map(|p| p.3).collect::<Vec<_>>(), [true, false, true, true, false, false]);
         assert_eq!(files(to.parent().unwrap()), ["again.mp4", "cut.mp4", "recording.mp4"]);
         tidy(&from);
     }
 
-    /// Cuts the file `SKRINCHIK_TEST_MOVIE` from and to the thousandths of a second given
-    /// as `SKRINCHIK_TEST_CUT=start,end` into `SKRINCHIK_TEST_OUT`, to be looked at with
-    /// another program.
+    /// Writes the parts of the file `SKRINCHIK_TEST_MOVIE` given in thousandths of a second
+    /// as `SKRINCHIK_TEST_CUT=start,end;start,end` into `SKRINCHIK_TEST_OUT`, to be looked
+    /// at with another program.
     #[test]
     #[ignore]
     fn cuts_a_file() {
         let Ok(movie) = std::env::var("SKRINCHIK_TEST_MOVIE") else { return };
         let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
-        let cut = var("SKRINCHIK_TEST_CUT");
-        let (start, end) = cut.split_once(',').unwrap();
-        let join = std::env::var_os("SKRINCHIK_TEST_ENCODE_ALL").is_none();
-        let units = |millis: &str| Movie::open(Path::new(&movie)).unwrap().0.units(millis.parse().unwrap());
-        let (summary, how) = trim_as(Path::new(&movie), Path::new(&var("SKRINCHIK_TEST_OUT")), units(start), units(end), &Job::default(), join).unwrap();
+        let (source, _) = Movie::open(Path::new(&movie)).unwrap();
+        let parts: Vec<Part> = var("SKRINCHIK_TEST_CUT").split(';').map(|p| p.split_once(',').unwrap()).map(|(a, b)| (source.units(a.parse().unwrap()), source.units(b.parse().unwrap()))).collect();
+        let way = match (std::env::var_os("SKRINCHIK_TEST_ENCODE_ALL"), std::env::var_os("SKRINCHIK_TEST_DISTRUST")) {
+            (Some(_), _) => Way::Encode,
+            (None, Some(_)) => Way::Distrust,
+            (None, None) => Way::Join,
+        };
+        let (summary, how) = trim_as(Path::new(&movie), Path::new(&var("SKRINCHIK_TEST_OUT")), &parts, &Job::default(), way).unwrap();
         println!("cut: {how:?}, {} pictures, {} ms, {} bytes", summary.pictures, summary.millis, summary.bytes);
     }
 }

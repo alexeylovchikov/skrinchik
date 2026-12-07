@@ -1,15 +1,17 @@
-//! The window a recording is watched in: its picture, a time line to go along it and the
-//! buttons to play it. Only recordings made by this program are opened. The start and the
-//! end of a recording can be cut off here too, into a new file beside it.
+//! A recording in the window: its picture where a screenshot's would be, under it the time
+//! line with the parts of the recording that are kept, and under that the buttons to play
+//! it, to cut it in parts, to take parts out and to save what is left as a new file. Only
+//! recordings made by this program are opened.
 
 use crate::codec;
+use crate::cuts::{Part, Parts};
 use crate::i18n::{tr, trf};
 use crate::movie::Unreadable;
 use crate::player::{Player, Unopened};
-use crate::record_view::{clock, free_path};
+use crate::record_view::free_path;
 use crate::trim::{Failed, Job, trim};
 use crate::widgets::*;
-use egui::{Align2, Color32, CornerRadius, Id, Key, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, pos2, vec2};
+use egui::{Align2, Color32, CornerRadius, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use egui_phosphor::regular as ic;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -30,26 +32,30 @@ struct Showing {
     /// None when the window only shows what it looks like, for the pictures of the program.
     player: Option<Player>,
     texture: Option<TextureHandle>,
-    /// The time line is held by the pointer, and playing was on when it was taken hold of.
-    held: Option<bool>,
+    /// What the pointer holds on the time line.
+    hold: Option<Hold>,
     /// Where the pointer last sent the recording, not to send it there again.
     sent: Option<u64>,
     /// What a window without a player shows: where it stands, its length, whether it plays.
     pretend: (u64, u64, bool),
-    /// The start and the end are being cut off.
-    cut: Option<Cut>,
+    /// The step the times of the pictures are counted in: the parts start and end on it.
+    grid: u64,
+    /// The parts of the recording that are kept.
+    parts: Parts,
+    /// The part that was clicked on: the one that Delete takes out.
+    picked: Option<usize>,
     saving: Option<Saving>,
 }
 
-/// The part of a recording that is to be kept, in units of its track.
-struct Cut {
-    from: u64,
-    to: u64,
-    /// The pointer holds one of the two ends: the later one if true.
-    grip: Option<bool>,
+enum Hold {
+    /// The recording follows the pointer; playing was on when it was taken hold of.
+    Place { playing: bool },
+    /// The start of a part (or its end) follows the pointer; the parts as they were before.
+    Edge { part: usize, end: bool, before: Vec<Part> },
 }
 
-/// A cut that is being written to a file of its own. Dropping it calls the writing off.
+/// What is left of a recording, being written to a file of its own. Dropping it calls the
+/// writing off.
 struct Saving {
     job: Arc<Job>,
     done: mpsc::Receiver<Result<(), Failed>>,
@@ -67,10 +73,35 @@ impl Drop for Saving {
 /// What a window without a player counts the time in.
 const PRETEND_SCALE: u64 = 30_000;
 
-/// `0:03.27`: a time to the hundredth of a second, to tell two pictures apart.
-fn exact(units: u64, scale: u64) -> String {
-    let c = units * 100 / scale.max(1);
-    format!("{}:{:02}.{:02}", c / 6000, c / 100 % 60, c % 100)
+/// The strip at the top of the window that the recording leaves free: the window is dragged
+/// by it, and its three buttons at the right stay in use.
+const STRIP: f32 = 46.0;
+const BUTTONS: f32 = 122.0;
+/// The row of buttons at the bottom, where a picture has its own.
+const ROW: f32 = 58.0;
+/// The time line above it: the times, and under them one lane for each thing that is laid
+/// along the recording. There is one lane now, for the parts that are kept.
+const RULER: f32 = 24.0;
+const LANE: f32 = 44.0;
+const LANES: f32 = 1.0;
+/// How near to an end of a part the pointer takes hold of that end.
+const NEAR: f32 = 7.0;
+/// The colour of the parts that are kept.
+const KEPT: Color32 = Color32::from_rgb(0x2f, 0xb8, 0x76);
+const KEPT_PICKED: Color32 = Color32::from_rgb(0x45, 0xd0, 0x8c);
+
+/// `0:03.2`, or `1:02:03.2` from an hour on: a time to the tenth of a second.
+fn tenths(units: u64, scale: u64) -> String {
+    let t = units * 10 / scale.max(1);
+    let (s, t) = (t / 10, t % 10);
+    if s >= 3600 { format!("{}:{:02}:{:02}.{t}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}.{t}", s / 60, s % 60) }
+}
+
+/// How far apart, in seconds, the times written along a time line are, when a second takes
+/// `wide` points: the smallest round step that leaves room for the words.
+fn step_for(wide: f32) -> f64 {
+    const STEPS: [f64; 14] = [0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0];
+    STEPS.into_iter().find(|s| *s as f32 * wide >= 64.0).unwrap_or(3600.0)
 }
 
 /// The name for the file a cut of the recording `path` goes to: the same name with a word
@@ -82,39 +113,33 @@ fn cut_name(path: &Path) -> String {
     trf("{} (Trimmed)", &[&base])
 }
 
-/// The strip at the top of the window that the recording leaves free: the window is dragged
-/// by it, and its three buttons at the right stay in use, so that the window can be made
-/// larger to watch.
-const STRIP: f32 = 46.0;
-const BUTTONS: f32 = 122.0;
-/// The height of the row that is there while the ends of a recording are being cut off.
-const CUT_ROW: f32 = 44.0;
-/// How wide the handle at each end of the part that is kept is.
-const GRIP: f32 = 8.0;
-/// The colour of the frame around the part that is kept.
-const KEPT: Color32 = Color32::from_rgb(0xf5, 0xc2, 0x3d);
-
-/// Darkens the window behind the recording and keeps the pointer off what is there, all but
-/// the window's own buttons.
-fn backdrop(ctx: &egui::Context, full: Rect) {
-    let top = Rect::from_min_max(full.min, pos2(full.right() - BUTTONS, full.top() + STRIP));
-    let rest = Rect::from_min_max(pos2(full.left(), full.top() + STRIP), full.max);
+/// Darkens the panel at the left and keeps the pointer off it: its tools are for pictures.
+/// The window can still be dragged by the top of it.
+fn shield(ctx: &egui::Context, side: Rect) {
+    let top = Rect::from_min_max(side.min, pos2(side.right(), side.top() + STRIP));
+    let rest = Rect::from_min_max(pos2(side.left(), side.top() + STRIP), side.max);
     let dark = Color32::from_black_alpha(120);
     egui::Area::new(Id::new("video-shade-top")).order(egui::Order::Middle).fixed_pos(top.min).show(ctx, |ui| {
         let (r, resp) = ui.allocate_exact_size(top.size(), Sense::click_and_drag());
         ui.painter().rect_filled(r, CornerRadius::ZERO, dark);
-        if resp.drag_started() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-        }
-        if resp.double_clicked() {
-            let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed));
-        }
+        drag_window(ctx, &resp);
     });
     egui::Area::new(Id::new("video-shade")).order(egui::Order::Middle).fixed_pos(rest.min).show(ctx, |ui| {
         let (r, _) = ui.allocate_exact_size(rest.size(), Sense::click_and_drag());
         ui.painter().rect_filled(r, CornerRadius::ZERO, dark);
     });
+}
+
+/// The window follows the pointer that drags this, and a double click makes it as large as
+/// the screen, or as it was.
+fn drag_window(ctx: &egui::Context, resp: &egui::Response) {
+    if resp.drag_started() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+    }
+    if resp.double_clicked() {
+        let maxed = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maxed));
+    }
 }
 
 pub enum Event {
@@ -129,8 +154,14 @@ impl State {
         self.showing.is_some()
     }
 
-    /// The first picture of a recording that was opened has not come yet, or a cut of it is
-    /// being written.
+    /// How much of the bottom of the window the time line and the buttons of a recording
+    /// take: what is said to the user is shown above them.
+    pub fn bottom(&self) -> f32 {
+        if self.open() { ROW + 8.0 + RULER + LANE * LANES + 10.0 } else { 0.0 }
+    }
+
+    /// The first picture of a recording that was opened has not come yet, or what is left of
+    /// it is being written.
     pub fn busy(&self) -> bool {
         self.showing.as_ref().is_some_and(|s| (s.player.is_some() && s.texture.is_none()) || s.saving.as_ref().is_some_and(|v| v.pretend.is_none()))
     }
@@ -143,7 +174,16 @@ impl State {
         };
         let why = match Player::open(path, wake) {
             Ok(player) => {
-                self.showing = Some(Showing { path: path.to_path_buf(), player: Some(player), texture: None, held: None, sent: None, pretend: (0, 0, false), cut: None, saving: None });
+                // the keys are the recording's from now on, not a field's of the panel
+                ctx.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
+                // no part is shorter than a tenth of a second, or than one picture
+                let grid = player.grid();
+                let parts = Parts::whole(player.whole(), (player.scale() / 10).max(grid));
+                self.showing = Some(Showing { path: path.to_path_buf(), player: Some(player), texture: None, hold: None, sent: None, pretend: (0, 0, false), grid, parts, picked: None, saving: None });
                 return None;
             }
             Err(Unopened::NoCodec) => {
@@ -176,11 +216,21 @@ impl State {
     }
 
     /// Shows the window as it looks with a recording in it, for a picture of the program:
-    /// standing still, `playing`, with its ends being cut off (`trim`) or the cut being
-    /// written (`saving`).
+    /// standing still, `playing`, with parts cut out of it (`trim`) or with what is left
+    /// being written (`saving`).
     pub fn show_as(&mut self, what: &str) {
-        let pretend = (27 * PRETEND_SCALE, 83 * PRETEND_SCALE, what == "playing");
-        let cut = matches!(what, "trim" | "saving").then_some(Cut { from: 12 * PRETEND_SCALE + 8100, to: 61 * PRETEND_SCALE, grip: None });
+        let second = PRETEND_SCALE;
+        let pretend = (27 * second, 83 * second, what == "playing");
+        let mut parts = Parts::whole(pretend.1, second / 10);
+        let mut picked = None;
+        if matches!(what, "trim" | "saving") {
+            for at in [9 * second + 8100, 22 * second, 31 * second, 58 * second] {
+                parts.split(at);
+            }
+            parts.remove(0);
+            parts.remove(1);
+            picked = (what == "trim").then_some(1);
+        }
         let saving = (what == "saving").then(|| {
             let (tx, done) = mpsc::channel();
             let job = Arc::new(Job::default());
@@ -188,16 +238,16 @@ impl State {
             job.total.store(100, Ordering::Relaxed);
             Saving { job, done, to: PathBuf::new(), pretend: Some(tx) }
         });
-        self.showing = Some(Showing { path: PathBuf::from(format!("{}.mp4", trf("Recording {}", &[&"14-05-09"]))), player: None, texture: None, held: None, sent: None, pretend, cut, saving });
+        self.showing = Some(Showing { path: PathBuf::from(format!("{}.mp4", trf("Recording {}", &[&"14-05-09"]))), player: None, texture: None, hold: None, sent: None, pretend, grid: second / 30, parts, picked, saving });
     }
 
-    /// Looks whether the cut that is being written is done: the new recording is shown then.
+    /// Looks whether what is being written is done: the new recording is shown then.
     fn saved(&mut self, ctx: &egui::Context) -> Option<Event> {
         let sh = self.showing.as_mut()?;
         let saving = sh.saving.as_ref()?;
         let why = match saving.done.try_recv() {
             Err(mpsc::TryRecvError::Empty) => {
-                // the bar that shows how far it is goes on
+                // the count of how far it is goes on
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 return None;
             }
@@ -217,17 +267,17 @@ impl State {
         why.map(|why| Event::Toast(trf("Couldn't save the recording: {}", &[&why])))
     }
 
-    /// Starts writing the part of the recording that is kept to a new file beside it.
+    /// Starts writing the parts of the recording that are kept to a new file beside it.
     fn save(sh: &mut Showing, ctx: &egui::Context) -> Option<Event> {
-        let (cut, player) = (sh.cut.as_ref()?, sh.player.as_ref()?);
+        let player = sh.player.as_ref()?;
         player.pause();
         let to = free_path(sh.path.parent()?, &cut_name(&sh.path));
         let job = Arc::new(Job::default());
         let (tx, done) = mpsc::channel();
         let work = {
-            let (from, to, job, ctx, part) = (sh.path.clone(), to.clone(), job.clone(), ctx.clone(), (cut.from, cut.to));
+            let (from, to, job, ctx, parts) = (sh.path.clone(), to.clone(), job.clone(), ctx.clone(), sh.parts.merged());
             move || {
-                let _ = tx.send(trim(&from, &to, part.0, part.1, &job).map(|_| ()));
+                let _ = tx.send(trim(&from, &to, &parts, &job).map(|_| ()));
                 ctx.request_repaint();
             }
         };
@@ -238,7 +288,8 @@ impl State {
         None
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, full: Rect) -> Option<Event> {
+    /// The recording in the window `full`, beside the panel at its left that is `side` wide.
+    pub fn ui(&mut self, ui: &mut Ui, full: Rect, side: f32) -> Option<Event> {
         let ctx = ui.ctx().clone();
         let mut event = self.saved(&ctx);
         let sh = self.showing.as_mut()?;
@@ -269,257 +320,315 @@ impl State {
             Some(p) => (p.place(), p.whole(), p.playing(), p.scale()),
             None => (sh.pretend.0, sh.pretend.1, sh.pretend.2, PRETEND_SCALE),
         };
-        let millis = |units: u64| units * 1000 / scale;
         let size = match (&sh.player, &sh.texture) {
             (Some(p), _) => vec2(p.size().0 as f32, p.size().1 as f32),
             (None, Some(t)) => vec2(t.resolution()[0] as f32, t.resolution()[1] as f32),
             (None, None) => vec2(16.0, 9.0),
         };
-        // the shortest part that can be kept: a tenth of a second
-        let least = (scale / 10).clamp(1, length.max(1));
         let saving = sh.saving.is_some();
+        let self_bottom = ROW + 8.0 + RULER + LANE * LANES + 10.0;
+        // a part starts and ends where a picture may come, so that none is left for a
+        // sliver of its time
+        let grid = sh.grid.max(1);
+        let snap = |units: u64| ((units + grid / 2) / grid * grid).min(length);
+        let cut_at = snap(at);
 
-        backdrop(&ctx, full);
-        let rect = Rect::from_min_max(pos2(full.left() + 20.0, full.top() + STRIP), full.max - vec2(20.0, 20.0));
+        // what the keys ask for
         let (mut close, mut toggle, mut go): (bool, bool, Option<u64>) = (false, false, None);
         let (mut step, mut escape, mut save) = (0i64, false, false);
+        let (mut split, mut remove, mut undo, mut redo) = (false, false, false, false);
+        let (mut start_here, mut end_here) = (false, false);
         if !ctx.text_edit_focused() {
-            ctx.input(|i| {
+            // a key with Ctrl is taken before the same key without, and with Shift before
+            // without: the plainer one would answer to both
+            let (plain, command, shift) = (Modifiers::NONE, Modifiers::COMMAND, Modifiers::SHIFT);
+            ctx.input_mut(|i| {
                 escape = i.key_pressed(Key::Escape);
                 if saving {
                     return;
                 }
                 toggle = i.key_pressed(Key::Space);
-                // a picture at a time, or five seconds with Shift
+                // five seconds with Shift, a picture at a time without
                 for (key, by) in [(Key::ArrowLeft, -1i64), (Key::ArrowRight, 1)] {
-                    if i.key_pressed(key) {
-                        if i.modifiers.shift {
-                            go = Some((at as i64 + by * 5 * scale as i64).clamp(0, length as i64) as u64);
-                        } else {
-                            step = by;
-                        }
+                    if i.consume_key(shift, key) {
+                        go = Some((at as i64 + by * 5 * scale as i64).clamp(0, length as i64) as u64);
+                    } else if i.consume_key(plain, key) {
+                        step = by;
                     }
                 }
-                // to the two ends: of the part that is kept, while the ends are being cut off
-                let ends = sh.cut.as_ref().map_or((0, length), |c| (c.from, c.to - 1));
                 if i.key_pressed(Key::Home) {
-                    go = Some(ends.0);
+                    go = Some(0);
                 }
                 if i.key_pressed(Key::End) {
-                    go = Some(ends.1);
+                    go = Some(length);
                 }
-                if let Some(cut) = &mut sh.cut {
-                    // the picture on the screen becomes the first one kept, or the last
-                    if i.key_pressed(Key::I) {
-                        cut.from = at.min(cut.to - least);
-                    }
-                    if i.key_pressed(Key::O) {
-                        let (came, next) = sh.player.as_ref().map_or((0, at), |p| p.picture(at));
-                        cut.to = (if at == came { next } else { at }).max(cut.from + least).min(length);
-                    }
-                    save = i.key_pressed(Key::Enter);
-                }
+                redo = i.consume_key(command | shift, Key::Z) || i.consume_key(command, Key::Y);
+                undo = i.consume_key(command, Key::Z);
+                save = i.consume_key(command, Key::S) || i.key_pressed(Key::Enter);
+                split = i.consume_key(plain, Key::S);
+                remove = i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace);
+                start_here = i.consume_key(plain, Key::I);
+                end_here = i.consume_key(plain, Key::O);
             });
         }
-        // Esc gives up what was begun last: the writing, the cutting, the watching
-        if std::mem::take(&mut escape) {
+        // Esc gives up what was begun last: the writing, the choice of a part, the watching.
+        // What was cut is not given up by a key that is pressed so easily: the button does that
+        if escape {
             if saving {
                 sh.saving = None;
-            } else if sh.cut.take().is_none() {
-                close = true;
+            } else if sh.picked.take().is_none() {
+                if sh.parts.cuts() {
+                    event = Some(Event::Toast(tr("The cuts are not saved: the Close button gives them up").into()));
+                } else {
+                    close = true;
+                }
             }
         }
         let saving = sh.saving.is_some();
+
+        // the panel at the left is drawn, but its tools are for pictures
+        shield(&ctx, Rect::from_min_max(full.min, pos2(full.left() + side, full.bottom())));
+        let area = Rect::from_min_max(pos2(full.left() + side, full.top()), full.max);
+        let painter = ui.painter().clone();
+        painter.rect_filled(area, CornerRadius::ZERO, CANVAS);
+        let _ = ui.interact(area, Id::new("video-area"), Sense::click());
+
+        // the top strip: the window is dragged by it, and it names the file
+        let strip = Rect::from_min_max(area.min, pos2(area.right() - BUTTONS, area.top() + STRIP));
+        drag_window(&ctx, &ui.interact(strip, Id::new("video-drag"), Sense::click_and_drag()));
+        let name = sh.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let title = painter.layout_no_wrap(name, bold(15.0), TEXT);
+        let title_at = pos2((area.center().x - title.size().x / 2.0).max(strip.left() + 16.0), area.top() + STRIP / 2.0 - title.size().y / 2.0);
+        painter.with_clip_rect(strip.shrink2(vec2(12.0, 0.0))).galley(title_at, title, TEXT);
+
+        // from the bottom up: the row of buttons, the time line, and the picture above them
+        let row_y = area.bottom() - 12.0 - 23.0;
+        let band = Rect::from_min_max(pos2(area.left(), area.bottom() - self_bottom), pos2(area.right(), area.bottom() - ROW));
+        painter.rect_filled(band, CornerRadius::ZERO, Color32::from_rgb(0x25, 0x25, 0x29));
+        painter.hline(band.x_range(), band.top() + 0.5, Stroke::new(1.0, Color32::from_rgb(0x34, 0x34, 0x38)));
+        painter.hline(band.x_range(), band.bottom() - 0.5, Stroke::new(1.0, Color32::from_rgb(0x34, 0x34, 0x38)));
+
+        // the picture: as large as there is room for, but never larger than it was recorded
+        let room = Rect::from_min_max(pos2(area.left() + 20.0, area.top() + STRIP), pos2(area.right() - 20.0, band.top() - 14.0));
+        let ppp = ctx.pixels_per_point();
+        let fit = (room.width() / size.x).min(room.height() / size.y).min(1.0 / ppp).max(0.0);
+        let shown = Rect::from_center_size(room.center(), size * fit);
+        if let Some(p) = &sh.player {
+            p.set_view((shown.width() * ppp).round() as usize, (shown.height() * ppp).round() as usize);
+        }
+        if let Some(t) = &sh.texture {
+            painter.image(t.id(), shown, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        if room.is_positive() && ui.interact(room, Id::new("video-picture"), Sense::click()).clicked() && !saving {
+            toggle = true;
+        }
+
+        // the time line: the times along the top, the parts that are kept in the lane
+        let line = Rect::from_min_max(pos2(band.left() + 20.0, band.top() + 8.0), pos2(band.right() - 20.0, band.bottom() - 10.0));
+        let ruler = Rect::from_min_max(line.min, pos2(line.right(), line.top() + RULER));
+        let lane = Rect::from_min_max(pos2(line.left(), ruler.bottom()), line.max);
         let mut released = None;
-        egui::Area::new(Id::new("video")).order(egui::Order::Foreground).fixed_pos(rect.min).show(&ctx, |ui| {
-            let (r, _) = ui.allocate_exact_size(rect.size(), Sense::click());
-            let painter = ui.painter().clone();
-            painter.rect_filled(r, CornerRadius::same(14), Color32::from_rgb(0x24, 0x24, 0x28));
-            painter.rect_stroke(r, CornerRadius::same(14), Stroke::new(1.0, Color32::from_rgb(0x44, 0x44, 0x48)), StrokeKind::Inside);
-
-            // the name of the file and the button that closes the window
-            let name = sh.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let title = painter.layout_no_wrap(name, bold(15.0), TEXT);
-            let title_at = pos2(r.center().x - title.size().x.min(r.width() - 120.0) / 2.0, r.top() + 24.0 - title.size().y / 2.0);
-            painter.with_clip_rect(Rect::from_min_max(pos2(r.left() + 60.0, r.top()), pos2(r.right() - 60.0, r.top() + 48.0))).galley(title_at, title, TEXT);
-            if round_icon_button(ui, Rect::from_center_size(pos2(r.right() - 28.0, r.top() + 24.0), vec2(26.0, 26.0)), Id::new("video-x"), ic::X, 13.0, false, Some(Color32::from_rgb(0x3a, 0x3a, 0x3e)), true).on_hover_text(tr("Close")).clicked() {
-                close = true;
+        if line.width() > 40.0 && length > 0 {
+            let x_of = |units: u64| line.left() + line.width() * (units as f32 / length as f32).clamp(0.0, 1.0);
+            let time_of = |x: f32| (((x - line.left()) / line.width()).clamp(0.0, 1.0) as f64 * length as f64).round() as u64;
+            // the times, as far apart as the words need
+            let every = step_for(line.width() * scale as f32 / length as f32);
+            let mut n = 0u64;
+            loop {
+                let units = (n as f64 * every * scale as f64).round() as u64;
+                if units > length {
+                    break;
+                }
+                let x = x_of(units).round();
+                painter.vline(x, ruler.bottom() - 8.0..=ruler.bottom() - 2.0, Stroke::new(1.0, SWITCH_OFF));
+                let words = if every < 1.0 { tenths(units, scale) } else { crate::record_view::clock(units * 1000 / scale) };
+                if x + 50.0 < line.right() || units == 0 {
+                    painter.text(pos2(x + 5.0, ruler.top() + 8.0), Align2::LEFT_CENTER, words, regular(11.0), DIM);
+                }
+                n += 1;
             }
-
-            // the picture: as large as there is room for, but never larger than it was
-            // recorded; cutting the ends off takes a row of its own under it
-            let below = if sh.cut.is_some() { 64.0 + CUT_ROW } else { 64.0 };
-            let room = Rect::from_min_max(pos2(r.left() + 16.0, r.top() + 48.0), pos2(r.right() - 16.0, r.bottom() - below));
-            painter.rect_filled(room, CornerRadius::same(8), Color32::from_rgb(0x12, 0x12, 0x14));
-            let ppp = ctx.pixels_per_point();
-            let scale_shown = (room.width() / size.x).min(room.height() / size.y).min(1.0 / ppp).max(0.0);
-            let shown = Rect::from_center_size(room.center(), size * scale_shown);
-            if let Some(p) = &sh.player {
-                p.set_view((shown.width() * ppp).round() as usize, (shown.height() * ppp).round() as usize);
-            }
-            if let Some(t) = &sh.texture {
-                painter.image(t.id(), shown, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-            }
-            if ui.interact(room, Id::new("video-picture"), Sense::click()).clicked() && !saving {
-                toggle = true;
-            }
-
-            // the row for cutting the ends off: what is kept, and the two ways out of it
-            if let Some(cut) = &sh.cut {
-                let y = r.bottom() - 64.0 - CUT_ROW / 2.0 + 4.0;
-                let button = |n: f32| Rect::from_center_size(pos2(r.right() - 16.0 - 55.0 - 118.0 * n, y), vec2(110.0, 30.0));
-                if let Some(saving) = &sh.saving {
-                    let label = painter.text(pos2(r.left() + 18.0, y), Align2::LEFT_CENTER, tr("Saving the recording…"), regular(13.0), TEXT);
-                    let (done, total) = (saving.job.done.load(Ordering::Relaxed), saving.job.total.load(Ordering::Relaxed));
-                    let bar = Rect::from_min_max(pos2(label.right() + 16.0, y - 2.0), pos2(button(0.0).left() - 18.0, y + 2.0));
-                    if bar.width() > 20.0 {
-                        painter.rect_filled(bar, CornerRadius::same(2), SWITCH_OFF);
-                        let part = if total > 0 { (done as f32 / total as f32).clamp(0.0, 1.0) } else { 0.0 };
-                        painter.rect_filled(Rect::from_min_max(bar.min, pos2(bar.left() + bar.width() * part, bar.bottom())), CornerRadius::same(2), ACCENT);
-                    }
-                    if pill_button(ui, button(0.0), Id::new("video-cut-stop"), tr("Cancel"), None, BTN, BTN_HOVER, 15.0).clicked() {
-                        escape = true;
-                    }
-                } else {
-                    let label = painter.text(pos2(r.left() + 18.0, y), Align2::LEFT_CENTER, tr("Keep"), regular(13.0), DIM);
-                    let part = painter.text(pos2(label.right() + 10.0, y), Align2::LEFT_CENTER, format!("{} – {}", exact(cut.from, scale), exact(cut.to, scale)), semibold(13.0), TEXT);
-                    if part.right() + 90.0 < button(1.0).left() {
-                        painter.text(pos2(part.right() + 14.0, y), Align2::LEFT_CENTER, exact(cut.to - cut.from, scale), regular(13.0), DIM);
-                    }
-                    if pill_button(ui, button(1.0), Id::new("video-cut-cancel"), tr("Cancel"), None, BTN, BTN_HOVER, 15.0).clicked() {
-                        escape = true;
-                    }
-                    // nothing to save while nothing is cut off
-                    let cuts = cut.from > 0 || cut.to < length;
-                    let (fill, hover) = if cuts { (ACCENT, ACCENT_HOVER) } else { (STEP, STEP) };
-                    if pill_button(ui, button(0.0), Id::new("video-cut-save"), tr("Save"), None, fill, hover, 15.0).clicked() && cuts {
-                        save = true;
+            // what is cut out stays in sight as an empty lane; what is kept lies in it
+            painter.rect_filled(lane, CornerRadius::same(8), Color32::from_rgb(0x1a, 0x1a, 0x1d));
+            for (i, &(from, to)) in sh.parts.list().iter().enumerate() {
+                let (a, b) = (x_of(from), x_of(to));
+                let part = Rect::from_min_max(pos2(a + 1.0, lane.top() + 2.0), pos2((b - 1.0).max(a + 2.0), lane.bottom() - 2.0));
+                let picked = sh.picked == Some(i);
+                painter.rect_filled(part, CornerRadius::same(7), if picked { KEPT_PICKED } else { KEPT });
+                if picked {
+                    painter.rect_stroke(part, CornerRadius::same(7), Stroke::new(2.0, TEXT), StrokeKind::Inside);
+                }
+                if part.width() > 26.0 {
+                    // a mark at each end: the ends can be dragged
+                    for x in [part.left() + 6.0, part.right() - 6.0] {
+                        painter.line_segment([pos2(x, part.center().y - 7.0), pos2(x, part.center().y + 7.0)], Stroke::new(2.0, Color32::from_black_alpha(90)));
                     }
                 }
-            }
-
-            // play or stop, the time, the time line, and the ways on from here
-            let y = r.bottom() - 32.0;
-            let (glyph, hint) = if playing { (ic::PAUSE, tr("Pause")) } else { (ic::PLAY, tr("Play")) };
-            if round_icon_button(ui, Rect::from_center_size(pos2(r.left() + 36.0, y), vec2(36.0, 36.0)), Id::new("video-play"), glyph, 17.0, false, Some(ACCENT), !saving).on_hover_text(hint).clicked() {
-                toggle = true;
-            }
-            let time = painter.text(pos2(r.left() + 64.0, y), Align2::LEFT_CENTER, format!("{} / {}", clock(millis(at)), clock(millis(length))), regular(13.0), TEXT);
-            let buttons = [(ic::SCISSORS, tr("Trim"), "video-cut"), (ic::ARROW_SQUARE_OUT, tr("Open in Another Program"), "video-out"), (ic::FOLDER_OPEN, tr("Show in Folder"), "video-folder")];
-            for (i, (glyph, hint, id)) in buttons.into_iter().enumerate() {
-                let at = pos2(r.right() - 34.0 - 38.0 * (buttons.len() - 1 - i) as f32, y);
-                let on = i == 0 && sh.cut.is_some();
-                if !round_icon_button(ui, Rect::from_center_size(at, vec2(32.0, 32.0)), Id::new(id), glyph, 16.0, on, None, !(saving && i == 0)).on_hover_text(hint).clicked() {
-                    continue;
+                if part.width() > 84.0 {
+                    painter.with_clip_rect(part).text(pos2(part.left() + 16.0, part.center().y), Align2::LEFT_CENTER, tenths(to - from, scale), semibold(13.0), Color32::from_rgb(0x0c, 0x2a, 0x1c));
                 }
-                if i == 0 {
-                    // the whole recording to begin with; once more, and nothing is cut off
-                    sh.cut = match sh.cut {
-                        Some(_) => None,
-                        None => Some(Cut { from: 0, to: length, grip: None }),
+            }
+            // where the recording stands
+            let head = x_of(at).round();
+            painter.vline(head, ruler.top() + 6.0..=lane.bottom() + 3.0, Stroke::new(2.0, TEXT));
+            painter.rect_filled(Rect::from_center_size(pos2(head, ruler.top() + 6.0), vec2(10.0, 12.0)), CornerRadius::same(3), TEXT);
+
+            // the pointer: an end of a part is taken hold of near it, the recording anywhere else
+            let resp = ui.interact(line.expand2(vec2(10.0, 4.0)), Id::new("video-line"), Sense::click_and_drag());
+            let edge_at = |p: Pos2, parts: &Parts| -> Option<(usize, bool)> {
+                if p.y < lane.top() {
+                    return None;
+                }
+                let mut best: Option<(f32, usize, bool)> = None;
+                for (i, &(from, to)) in parts.list().iter().enumerate() {
+                    for (end, x) in [(false, x_of(from)), (true, x_of(to))] {
+                        let d = (p.x - x).abs();
+                        // where two parts touch, the pointer's side says whose end it is
+                        let mine = if end { p.x <= x } else { p.x >= x };
+                        if d <= NEAR && best.is_none_or(|(bd, ..)| d < bd || (d == bd && mine)) {
+                            best = Some((d, i, end));
+                        }
+                    }
+                }
+                best.map(|(_, i, end)| (i, end))
+            };
+            if !saving && sh.hold.is_none() && resp.hover_pos().is_some_and(|p| edge_at(p, &sh.parts).is_some()) {
+                ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            if resp.is_pointer_button_down_on() && !saving {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    if sh.hold.is_none() {
+                        sh.hold = Some(match edge_at(p, &sh.parts) {
+                            Some((part, end)) => Hold::Edge { part, end, before: sh.parts.list().to_vec() },
+                            None => Hold::Place { playing },
+                        });
+                    }
+                    let under = time_of(p.x);
+                    let to = match &sh.hold {
+                        Some(Hold::Edge { part, end, .. }) => {
+                            ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                            sh.parts.move_edge(*part, *end, snap(under));
+                            sh.picked = Some(*part);
+                            // the first picture that is kept, or the last, is the one to look at
+                            let (from, to) = sh.parts.list()[*part];
+                            if *end { to - 1 } else { from }
+                        }
+                        _ => under,
                     };
-                    continue;
+                    if sh.sent != Some(to) {
+                        (sh.sent, go) = (Some(to), Some(to));
+                    }
                 }
-                let target = if i == 1 { Some(sh.path.as_path()) } else { sh.path.parent() };
+            } else if let Some(hold) = sh.hold.take() {
+                sh.sent = None;
+                match hold {
+                    Hold::Place { playing } => released = Some(playing),
+                    Hold::Edge { before, .. } => sh.parts.settle(before),
+                }
+            }
+            // a click chooses the part under it, or none
+            if resp.clicked() && !saving {
+                sh.picked = resp.interact_pointer_pos().filter(|p| p.y >= lane.top()).and_then(|p| sh.parts.at(time_of(p.x)));
+            }
+        }
+
+        // the row of buttons: play and the time, the tools, and at the right what is done
+        // with the whole recording
+        let button = |ui: &mut Ui, c: Pos2, id: &str, glyph: &str, enabled: bool, tip: &str| -> bool {
+            round_icon_button(ui, Rect::from_center_size(c, vec2(32.0, 32.0)), Id::new(id), glyph, 18.0, false, None, enabled).on_hover_text(tip).clicked()
+        };
+        let group = |ui: &mut Ui, left: f32, n: usize| -> Rect {
+            let r = Rect::from_min_size(pos2(left, row_y - 23.0), vec2(14.0 + 34.0 * n as f32, 46.0));
+            ui.painter().rect_filled(r, CornerRadius::same(12), PILL);
+            ui.painter().rect_stroke(r, CornerRadius::same(12), Stroke::new(1.0, Color32::from_rgb(0x30, 0x30, 0x34)), StrokeKind::Inside);
+            r
+        };
+        let (glyph, hint) = if playing { (ic::PAUSE, tr("Pause")) } else { (ic::PLAY, tr("Play")) };
+        if round_icon_button(ui, Rect::from_center_size(pos2(area.left() + 13.0 + 20.0, row_y), vec2(40.0, 40.0)), Id::new("video-play"), glyph, 18.0, false, Some(ACCENT), !saving).on_hover_text(hint).clicked() {
+            toggle = true;
+        }
+        let words = match &sh.saving {
+            Some(saving) => {
+                let (done, total) = (saving.job.done.load(Ordering::Relaxed), saving.job.total.load(Ordering::Relaxed));
+                format!("{} {}%", tr("Saving the recording…"), if total > 0 { (done * 100 / total).min(100) } else { 0 })
+            }
+            None => format!("{} / {}", tenths(at, scale), tenths(length, scale)),
+        };
+        let time = painter.text(pos2(area.left() + 64.0, row_y), Align2::LEFT_CENTER, words, regular(13.0), TEXT);
+
+        let tools = group(ui, time.right() + 16.0, 2);
+        let can_split = !saving && sh.parts.clone().split(cut_at);
+        if button(ui, pos2(tools.left() + 24.0, row_y), "video-split", ic::SCISSORS, can_split, tr("Cut in Two Here (S)")) {
+            split = true;
+        }
+        let can_remove = !saving && sh.picked.is_some() && sh.parts.list().len() > 1;
+        if button(ui, pos2(tools.left() + 58.0, row_y), "video-remove", ic::TRASH, can_remove, tr("Take the Part Out (Delete)")) {
+            remove = true;
+        }
+
+        let file = group(ui, area.right() - 12.0 - 116.0, 3);
+        for (i, (glyph, hint, id)) in [(ic::ARROW_SQUARE_OUT, tr("Open in Another Program"), "video-out"), (ic::FOLDER_OPEN, tr("Show in Folder"), "video-folder")].into_iter().enumerate() {
+            if button(ui, pos2(file.left() + 24.0 + 34.0 * i as f32, row_y), id, glyph, true, hint) {
+                let target = if i == 0 { Some(sh.path.as_path()) } else { sh.path.parent() };
                 if !target.is_some_and(crate::app::open_with_system) {
                     event = Some(Event::Toast(tr("Couldn't open the recording").into()));
                 }
             }
-            let line = Rect::from_min_max(pos2(time.right().max(r.left() + 150.0) + 18.0, y - 14.0), pos2(r.right() - 34.0 - 38.0 * (buttons.len() - 1) as f32 - 34.0, y + 14.0));
-            if line.width() > 20.0 {
-                // the ends of the part that is kept reach a little past the line
-                let resp = ui.interact(line.expand2(vec2(GRIP + 4.0, 0.0)), Id::new("video-line"), Sense::click_and_drag());
-                let x_of = |units: u64| line.left() + line.width() * if length > 0 { (units as f32 / length as f32).clamp(0.0, 1.0) } else { 0.0 };
-                let knob = pos2(x_of(at), y);
-                let track = Rect::from_min_max(pos2(line.left(), y - 2.0), pos2(line.right(), y + 2.0));
-                match &sh.cut {
-                    None => {
-                        painter.rect_filled(track, CornerRadius::same(2), SWITCH_OFF);
-                        painter.rect_filled(Rect::from_min_max(track.min, pos2(knob.x, track.bottom())), CornerRadius::same(2), ACCENT);
-                    }
-                    Some(cut) => {
-                        // what is cut off is dark; what is kept stands in a frame with a
-                        // handle at each end
-                        let (a, b) = (x_of(cut.from), x_of(cut.to));
-                        painter.rect_filled(track, CornerRadius::same(2), Color32::from_rgb(0x3a, 0x3a, 0x3e));
-                        painter.rect_filled(Rect::from_min_max(pos2(a, track.top()), pos2(b, track.bottom())), CornerRadius::ZERO, SWITCH_OFF);
-                        if knob.x > a {
-                            painter.rect_filled(Rect::from_min_max(pos2(a, track.top()), pos2(knob.x.min(b), track.bottom())), CornerRadius::ZERO, ACCENT);
-                        }
-                        for top in [y - 11.0, y + 9.0] {
-                            painter.rect_filled(Rect::from_min_max(pos2(a, top), pos2(b, top + 2.0)), CornerRadius::ZERO, KEPT);
-                        }
-                        for (end, x) in [(false, a - GRIP), (true, b)] {
-                            let handle = Rect::from_min_max(pos2(x, y - 11.0), pos2(x + GRIP, y + 11.0));
-                            let round = if end { CornerRadius { nw: 0, sw: 0, ne: 4, se: 4 } } else { CornerRadius { nw: 4, sw: 4, ne: 0, se: 0 } };
-                            painter.rect_filled(handle, round, if cut.grip == Some(end) { Color32::WHITE } else { KEPT });
-                            painter.line_segment([pos2(handle.center().x, y - 4.0), pos2(handle.center().x, y + 4.0)], Stroke::new(1.5, Color32::from_black_alpha(150)));
-                        }
-                    }
+        }
+        if button(ui, pos2(file.left() + 92.0, row_y), "video-x", ic::X, true, tr("Close")) {
+            close = true;
+        }
+        let history = group(ui, file.left() - 13.0 - 82.0, 2);
+        if button(ui, pos2(history.left() + 24.0, row_y), "video-undo", ic::ARROW_U_UP_LEFT, !saving && sh.parts.can_undo(), tr("Undo (Ctrl+Z)")) {
+            undo = true;
+        }
+        if button(ui, pos2(history.left() + 58.0, row_y), "video-redo", ic::ARROW_U_UP_RIGHT, !saving && sh.parts.can_redo(), tr("Redo (Ctrl+Shift+Z)")) {
+            redo = true;
+        }
+        // what is left is saved as a new recording; there is nothing to save while nothing
+        // is cut out
+        let cuts = sh.parts.cuts();
+        let pill = Rect::from_min_max(pos2((history.left() - 13.0 - 110.0).max(tools.right() + 8.0), row_y - 17.0), pos2(history.left() - 13.0, row_y + 17.0));
+        if pill.width() > 60.0 {
+            if saving {
+                if pill_button(ui, pill, Id::new("video-save-stop"), tr("Cancel"), None, BTN, BTN_HOVER, 17.0).clicked() {
+                    sh.saving = None;
                 }
-                if sh.cut.is_some() {
-                    // a thin mark, so that the handle it stands at stays in sight
-                    painter.rect_filled(Rect::from_center_size(knob, vec2(3.0, 28.0)), CornerRadius::same(1), TEXT);
-                } else {
-                    painter.circle_filled(knob, if resp.hovered() || sh.held.is_some() { 8.0 } else { 6.5 }, TEXT);
-                }
-                // the recording follows the pointer for as long as the button is down, and
-                // stands still meanwhile
-                if resp.is_pointer_button_down_on() && !saving {
-                    if let Some(p) = resp.interact_pointer_pos() {
-                        if sh.held.is_none() {
-                            sh.held = Some(playing);
-                            // taken hold of at one of the two ends, that end follows instead
-                            if let Some(cut) = &mut sh.cut {
-                                let (a, b) = (x_of(cut.from) - GRIP / 2.0, x_of(cut.to) + GRIP / 2.0);
-                                let near = |x: f32| (p.x - x).abs() <= GRIP / 2.0 + 5.0;
-                                cut.grip = match (near(a), near(b)) {
-                                    (true, true) => Some((p.x - b).abs() < (p.x - a).abs()),
-                                    (true, false) => Some(false),
-                                    (false, true) => Some(true),
-                                    (false, false) => None,
-                                };
-                            }
-                        }
-                        let under = (((p.x - line.left()) / line.width()).clamp(0.0, 1.0) as f64 * length as f64).round() as u64;
-                        let to = match &mut sh.cut {
-                            Some(cut) if cut.grip == Some(false) => {
-                                cut.from = under.min(cut.to - least);
-                                cut.from
-                            }
-                            // the last picture that is kept is the one to look at
-                            Some(cut) if cut.grip == Some(true) => {
-                                cut.to = under.max(cut.from + least).min(length);
-                                cut.to - 1
-                            }
-                            _ => under,
-                        };
-                        if sh.sent != Some(to) {
-                            (sh.sent, go) = (Some(to), Some(to));
-                        }
-                    }
-                } else if let Some(was_playing) = sh.held.take() {
-                    sh.sent = None;
-                    // an end that was moved leaves the recording standing at it
-                    if sh.cut.as_mut().and_then(|c| c.grip.take()).is_none() {
-                        released = Some(was_playing);
-                    }
+            } else {
+                let (fill, hover) = if cuts { (ACCENT, ACCENT_HOVER) } else { (STEP, STEP) };
+                if pill_button(ui, pill, Id::new("video-save"), tr("Save"), None, fill, hover, 17.0).clicked() {
+                    save = true;
                 }
             }
-        });
-
-        // the buttons of the row say the same as the keys
-        if escape && sh.saving.is_some() {
-            sh.saving = None;
-        } else if escape {
-            sh.cut = None;
         }
-        if save && sh.saving.is_none() && sh.cut.as_ref().is_some_and(|c| c.from > 0 || c.to < length) {
-            event = Self::save(sh, &ctx).or(event);
+
+        // what was asked for is done to the parts, then to the recording
+        if !saving {
+            if split && sh.parts.split(cut_at) {
+                sh.picked = None;
+            }
+            if remove && sh.picked.is_some_and(|i| sh.parts.remove(i)) {
+                sh.picked = None;
+            }
+            if (undo && sh.parts.undo()) || (redo && sh.parts.redo()) {
+                sh.picked = None;
+            }
+            // the picture on the screen becomes the first one of its part, or the last
+            if start_here && sh.parts.start_here(cut_at) {
+                sh.picked = None;
+            }
+            if end_here {
+                let (came, next) = sh.player.as_ref().map_or((0, cut_at), |p| p.picture(cut_at));
+                if sh.parts.end_here(if cut_at == came { next } else { cut_at }) {
+                    sh.picked = None;
+                }
+            }
+            if save && cuts && sh.saving.is_none() {
+                event = Self::save(sh, &ctx).or(event);
+            }
         }
         if let Some(player) = &sh.player {
-            player.play_only(sh.cut.as_ref().map(|c| (c.from, c.to)));
-            if (sh.held.is_some() || sh.saving.is_some()) && playing {
+            player.keep(&sh.parts.merged());
+            if (sh.hold.is_some() || sh.saving.is_some()) && playing {
                 player.pause();
             }
             if step != 0 {
@@ -532,18 +641,41 @@ impl State {
             // let go at the very end, the recording stays there and does not start over
             if released == Some(true) && player.place() < player.whole() {
                 player.play();
-            } else if toggle && sh.held.is_none() && sh.saving.is_none() {
+            } else if toggle && sh.hold.is_none() && sh.saving.is_none() {
                 if playing { player.pause() } else { player.play() }
             }
             if player.playing() {
                 // the time line and the clock go on between two pictures of a still screen
-                let pixels = (full.width() * ctx.pixels_per_point()).max(1.0) as u64;
-                ctx.request_repaint_after(std::time::Duration::from_millis((millis(length) / pixels).clamp(33, 250)));
+                let pixels = (area.width() * ctx.pixels_per_point()).max(1.0) as u64;
+                ctx.request_repaint_after(std::time::Duration::from_millis((length * 1000 / scale / pixels).clamp(33, 100)));
             }
         }
         if close {
             self.showing = None;
         }
         event
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_are_written_to_the_tenth_of_a_second() {
+        assert_eq!(tenths(0, 30_000), "0:00.0");
+        assert_eq!(tenths(54 * 30_000 + 29_999, 30_000), "0:54.9");
+        assert_eq!(tenths(83 * 30_000, 30_000), "1:23.0");
+        assert_eq!(tenths(3723 * 30_000 + 15_000, 30_000), "1:02:03.5");
+    }
+
+    #[test]
+    fn the_times_along_the_line_leave_room_for_their_words() {
+        // five seconds in 560 points, a minute, an hour
+        assert_eq!(step_for(560.0 / 5.0), 1.0);
+        assert_eq!(step_for(560.0 / 60.0), 10.0);
+        assert_eq!(step_for(560.0 / 3600.0), 600.0);
+        assert_eq!(step_for(2000.0), 0.1);
+        assert_eq!(step_for(0.001), 3600.0);
     }
 }

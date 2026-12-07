@@ -2637,14 +2637,21 @@ impl eframe::App for App {
         let full = ui.max_rect();
         ui.painter().rect_filled(full, CornerRadius::ZERO, CANVAS);
 
-        if self.base.is_none() {
+        let sidebar = Rect::from_min_size(full.min, vec2(SIDEBAR_W, full.height()));
+        if self.video.open() {
+            // a recording takes the place of the picture, with or without one open; the
+            // panel at the left is there, and the recording keeps the pointer off it
+            self.sidebar_ui(ui, sidebar);
+        } else if self.base.is_none() {
             self.welcome_ui(ui, full);
         } else {
-            let sidebar = Rect::from_min_size(full.min, vec2(SIDEBAR_W, full.height()));
             let canvas = Rect::from_min_max(pos2(full.left() + SIDEBAR_W, full.top()), full.max);
             self.canvas_ui(ui, canvas);
             self.sidebar_ui(ui, sidebar);
         }
+        // under the window's own buttons, which it leaves room for
+        let event = self.video.ui(ui, full, SIDEBAR_W);
+        self.video_event(event);
         self.window_buttons(ui, full);
         self.popovers(ui);
         self.text_popover(ui);
@@ -2652,8 +2659,6 @@ impl eframe::App for App {
         self.models_ui(ui, full);
         self.history_ui(ui, full);
         self.dialogs(ui, full);
-        let event = self.video.ui(ui, full);
-        self.video_event(event);
         self.countdown_ui(ui, full);
         if let Some(event) = self.rec.ui(ui, full) {
             self.record_event(ui.ctx(), event);
@@ -5826,11 +5831,12 @@ impl App {
             return;
         }
         let msg = msg.clone();
-        let canvas_left = if self.base.is_some() { full.left() + SIDEBAR_W } else { full.left() };
+        let canvas_left = if self.base.is_some() || self.video.open() { full.left() + SIDEBAR_W } else { full.left() };
         let cx = (canvas_left + full.right()) / 2.0;
         let g = ui.painter().layout_no_wrap(msg, bold(14.0), TEXT);
         let w = g.size().x + 76.0;
-        let r = Rect::from_center_size(pos2(cx, full.bottom() - 36.0), vec2(w, 44.0));
+        // above the time line and the buttons of a recording, when one is open
+        let r = Rect::from_center_size(pos2(cx, full.bottom() - 36.0 - self.video.bottom()), vec2(w, 44.0));
         let painter = egui::Area::new(Id::new("toast")).order(egui::Order::Tooltip).fixed_pos(r.min).interactable(false).show(ui.ctx(), |ui| {
             ui.allocate_exact_size(r.size(), Sense::hover());
             ui.painter().clone()

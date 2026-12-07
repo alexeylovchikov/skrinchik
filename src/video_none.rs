@@ -24,6 +24,10 @@ impl State {
         false
     }
 
+    pub fn bottom(&self) -> f32 {
+        0.0
+    }
+
     pub fn show(&mut self, _ctx: &egui::Context, _path: &Path) -> Option<Event> {
         None
     }
@@ -36,7 +40,7 @@ impl State {
 
     pub fn show_as(&mut self, _what: &str) {}
 
-    pub fn ui(&mut self, _ui: &mut Ui, _full: Rect) -> Option<Event> {
+    pub fn ui(&mut self, _ui: &mut Ui, _full: Rect, _side: f32) -> Option<Event> {
         None
     }
 }
