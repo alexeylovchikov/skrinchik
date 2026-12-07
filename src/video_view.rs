@@ -1191,10 +1191,6 @@ impl State {
             ui.painter().rect_stroke(r, CornerRadius::same(12), Stroke::new(1.0, Color32::from_rgb(0x30, 0x30, 0x34)), StrokeKind::Inside);
             r
         };
-        let (glyph, hint) = if playing { (ic::PAUSE, tr("Pause")) } else { (ic::PLAY, tr("Play")) };
-        if round_icon_button(ui, Rect::from_center_size(pos2(area.left() + 13.0 + 20.0, row_y), vec2(40.0, 40.0)), Id::new("video-play"), glyph, 18.0, false, Some(ACCENT), !saving).on_hover_text(hint).clicked() {
-            toggle = true;
-        }
         let words = match &sh.saving {
             Some(saving) => {
                 let (done, total) = (saving.job.done.load(Ordering::Relaxed), saving.job.total.load(Ordering::Relaxed));
@@ -1202,7 +1198,7 @@ impl State {
             }
             None => format!("{} / {}", tenths(at, scale), tenths(length, scale)),
         };
-        let time = painter.text(pos2(area.left() + 64.0, row_y), Align2::LEFT_CENTER, words, regular(13.0), TEXT);
+        let words = painter.layout_no_wrap(words, regular(13.0), TEXT);
 
         // the scissors and the bin act on the note that is chosen, or else on the parts
         let note = match sh.picked {
@@ -1211,9 +1207,9 @@ impl State {
         };
         let in_note = note.filter(|id| sh.edit.notes.get(*id).is_some_and(|n| n.span.0 <= cut_at && cut_at < n.span.1));
         // while something is written they have nothing to do, and Cancel takes their place
-        let mut tools_right = time.right() + 8.0;
+        let mut tools_right = area.left();
         if !saving {
-            let tools = group(ui, time.right() + 14.0, 4);
+            let tools = group(ui, area.left() + 12.0, 4);
             tools_right = tools.right();
             let can_split = !framing && in_note.map_or_else(|| sh.edit.parts.clone().split(cut_at), |id| sh.edit.notes.splits(id, cut_at));
             if button(ui, pos2(tools.left() + 24.0, row_y), "video-split", ic::SCISSORS, can_split, tr("Cut in Two Here (S)")) {
@@ -1244,6 +1240,18 @@ impl State {
             }
             sh.ask = None;
         }
+
+        // play and the time stand in the middle of the row, as far as the tools at the left
+        // and what stands at the right leave them room
+        let wide = 51.0 + words.size().x;
+        let most = area.right() - 12.0 - 82.0 - 10.0 - 82.0 - 10.0 - 110.0 - 12.0 - wide;
+        let left = (area.center().x - wide / 2.0).min(most).max(tools_right + 12.0);
+        let (glyph, hint) = if playing { (ic::PAUSE, tr("Pause")) } else { (ic::PLAY, tr("Play")) };
+        if round_icon_button(ui, Rect::from_center_size(pos2(left + 20.0, row_y), vec2(40.0, 40.0)), Id::new("video-play"), glyph, 18.0, false, Some(ACCENT), !saving).on_hover_text(hint).clicked() {
+            toggle = true;
+        }
+        painter.galley(pos2(left + 51.0, row_y - words.size().y / 2.0), words, TEXT);
+        let tools_right = left + wide;
 
         let file = group(ui, area.right() - 12.0 - 82.0, 2);
         // a GIF, a smaller copy or a picture for the editor, and the file itself in another
