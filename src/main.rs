@@ -19,8 +19,12 @@ mod models;
 #[cfg(target_os = "linux")]
 mod movie;
 #[cfg(target_os = "linux")]
+mod notes;
+#[cfg(target_os = "linux")]
 mod mp4;
 mod ocr;
+#[cfg(target_os = "linux")]
+mod overlay;
 mod picker;
 #[cfg(target_os = "linux")]
 mod pipewire;

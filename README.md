@@ -51,8 +51,15 @@ The name is the Russian diminutive of "screenshot".
   picture to start and to end with). To take a piece out of the middle, cut the strip in
   two before and after it with the scissors (or S) where the recording stands, click on
   the piece and press Delete; Ctrl+Z goes back on any of it. Playing passes over what is
-  cut out, and **Save** writes what is left to a new file beside the recording, which
-  itself stays as it is. See [Screen recording](#screen-recording).
+  cut out. The tools of a screenshot draw over a recording too: stop it where a note is to
+  appear and draw on the picture — the pencil, texts, lines, arrows, frames, ovals, the
+  highlighter and the numbered marks. What is drawn there is a note with a blue strip of its
+  own on the time line, three seconds long at first: drag the strip or its ends to say when
+  it is seen, cut it in two with the scissors, click on it and press Delete to take it out.
+  While the recording stands in a note, what is drawn is added to that note and its shapes
+  are moved and changed as on a screenshot. **Save** writes what is left, with the notes
+  drawn into the pictures, to a new file beside the recording, which itself stays as it
+  is. See [Screen recording](#screen-recording).
 - **Backgrounds** — none, a solid colour, a gradient (linear, radial or conic) or an image,
   with presets for gradients and images.
 - **Framing** — padding, corner radius, shadow, rotation, auto balance and fixed aspect
@@ -342,6 +349,19 @@ one, encoded anew — about two seconds of it at most; the rest is still a copy.
 starts and ends at the very pictures that were chosen. While the cut is tried out in the
 window, a heavy recording may stand still for a moment where a piece is passed over; the
 file that is saved plays through.
+
+A note drawn over a recording is seen from the start of its strip to the end of it, and no
+two notes are seen at once: where one ends the next may begin. To change a note for a part
+of its time only, cut its strip in two there and change one half. The notes are drawn into
+the pictures only when the file is saved, and what is in the pictures cannot be taken off
+them again, so the recording that was opened is the one to keep for another go; the saved
+file, opened, has no notes to move. Under a note, and from its end up to the next picture
+that is whole in itself, the pictures are encoded anew (a note of three seconds costs about
+five seconds of that); the rest of the recording is still copied as it is. Blurring and
+healing need the picture under them and are left out over a recording, and so are inserted
+images and cutting a band out; the highlighter lays its colour over the picture and does
+not darken it as on a screenshot. While a recording is open, S, I and O are its own keys, so
+the Select and Oval tools are taken with 0 and 6.
 
 ## Keyboard shortcuts
 

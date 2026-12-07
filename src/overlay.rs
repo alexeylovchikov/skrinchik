@@ -1,0 +1,185 @@
+//! What is drawn over a recording, laid on its pictures as they are written to a new file.
+//!
+//! The drawing comes as a picture of the recording's size, clear where nothing is drawn. It is
+//! laid on a picture of the recording as that picture is handed to the encoder, brightness and
+//! colour apart, so the picture is never turned into red, green and blue and back: what the
+//! drawing does not touch stays to the last bit what it was.
+
+use crate::codec::Yuv;
+
+/// A drawing made ready to be laid on pictures: for the box of the picture that it touches,
+/// how much of the picture stays under each pixel and what the drawing adds to it.
+pub struct Layer {
+    /// The box, in pixels of the picture; every side of it is even.
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    /// For each pixel of the box, how much of the picture's brightness stays (of 255), and
+    /// the brightness the drawing adds.
+    stays: Vec<u8>,
+    adds: Vec<u8>,
+    /// The same for the colour, which a picture holds once for every four pixels.
+    stays_c: Vec<u8>,
+    adds_u: Vec<u8>,
+    adds_v: Vec<u8>,
+}
+
+impl Layer {
+    /// The drawing `rgba`, `width` by `height` pixels of four bytes, the colours already
+    /// multiplied by how solid the pixel is (as tiny-skia holds them). `None` when nothing
+    /// is drawn at all.
+    pub fn new(rgba: &[u8], width: usize, height: usize) -> Option<Layer> {
+        if rgba.len() < width * height * 4 {
+            return None;
+        }
+        // a picture of the recording has even sides; a column or a line too many is left out
+        let (width, height, stride) = (width & !1, height & !1, width * 4);
+        let solid = |x: usize, y: usize| rgba[y * stride + x * 4 + 3] > 0;
+        let top = (0..height).find(|&y| (0..width).any(|x| solid(x, y)))?;
+        let bottom = (top..height).rev().find(|&y| (0..width).any(|x| solid(x, y))).unwrap_or(top);
+        let left = (0..width).find(|&x| (top..=bottom).any(|y| solid(x, y))).unwrap_or(0);
+        let right = (left..width).rev().find(|&x| (top..=bottom).any(|y| solid(x, y))).unwrap_or(left);
+        let (x, y) = (left & !1, top & !1);
+        let (w, h) = ((right + 2 & !1) - x, (bottom + 2 & !1) - y);
+        let mut l = Layer { x, y, w, h, stays: vec![255; w * h], adds: vec![0; w * h], stays_c: vec![255; w * h / 4], adds_u: vec![0; w * h / 4], adds_v: vec![0; w * h / 4] };
+        // the colours of HD video (BT.709) in the narrow range, as the recorder makes them;
+        // the black of that range (16, and 128 for no colour) counts for as much of a pixel
+        // as the drawing covers of it
+        for row in (0..h).step_by(2) {
+            for col in (0..w).step_by(2) {
+                let (mut sr, mut sg, mut sb, mut sa) = (0i64, 0i64, 0i64, 0i64);
+                for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                    let p = &rgba[(y + row + dy) * stride + (x + col + dx) * 4..][..4];
+                    let (r, g, b, a) = (p[0] as i64, p[1] as i64, p[2] as i64, p[3] as i64);
+                    let i = (row + dy) * w + col + dx;
+                    l.stays[i] = 255 - a as u8;
+                    l.adds[i] = ((11967 * r + 40253 * g + 4064 * b + (a * (16 << 16) + 127) / 255 + 32768) >> 16).clamp(0, 255) as u8;
+                    sr += r;
+                    sg += g;
+                    sb += b;
+                    sa += a;
+                }
+                let i = row / 2 * (w / 2) + col / 2;
+                let grey = (sa * (128 << 18) + 510) / 1020;
+                l.stays_c[i] = 255 - ((sa + 2) / 4) as u8;
+                l.adds_u[i] = ((-6596 * sr - 22188 * sg + 28784 * sb + grey + (1 << 17)) >> 18).clamp(0, 255) as u8;
+                l.adds_v[i] = ((28784 * sr - 26144 * sg - 2640 * sb + grey + (1 << 17)) >> 18).clamp(0, 255) as u8;
+            }
+        }
+        Some(l)
+    }
+
+    /// Lays the drawing on a picture. A picture smaller than the drawing takes the part of
+    /// it that it has room for.
+    pub fn lay(&self, yuv: &mut Yuv) {
+        let (width, height) = (yuv.width, yuv.height);
+        let (y_len, c_len) = (width * height, width / 2 * (height / 2));
+        if yuv.data.len() < y_len + 2 * c_len || self.x >= width || self.y >= height {
+            return;
+        }
+        let (w, h) = (self.w.min(width - self.x) & !1, self.h.min(height - self.y) & !1);
+        let mix = |under: &mut u8, stays: u8, adds: u8| *under = ((*under as u32 * stays as u32 + 127) / 255 + adds as u32).min(255) as u8;
+        let (ys, cs) = yuv.data.split_at_mut(y_len);
+        for row in 0..h {
+            let under = &mut ys[(self.y + row) * width + self.x..][..w];
+            for (col, under) in under.iter_mut().enumerate() {
+                mix(under, self.stays[row * self.w + col], self.adds[row * self.w + col]);
+            }
+        }
+        let (us, vs) = cs.split_at_mut(c_len);
+        for row in 0..h / 2 {
+            let at = (self.y / 2 + row) * (width / 2) + self.x / 2;
+            for col in 0..w / 2 {
+                let i = row * (self.w / 2) + col;
+                mix(&mut us[at + col], self.stays_c[i], self.adds_u[i]);
+                mix(&mut vs[at + col], self.stays_c[i], self.adds_v[i]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::convert;
+
+    /// A picture of one colour, as the encoder takes it.
+    fn picture(w: usize, h: usize, rgb: [u8; 3]) -> Yuv {
+        let mut yuv = Yuv::default();
+        let data: Vec<u8> = (0..w * h).flat_map(|_| [rgb[0], rgb[1], rgb[2], 255]).collect();
+        convert(&data, w, h, w * 4, false, (w, h, 1), &mut yuv);
+        yuv
+    }
+
+    /// A drawing with the box from `(x0, y0)` up to `(x1, y1)` filled with a colour that is
+    /// `a` of 255 solid.
+    fn drawn(w: usize, h: usize, (x0, y0, x1, y1): (usize, usize, usize, usize), rgb: [u8; 3], a: u8) -> Vec<u8> {
+        let mut out = vec![0u8; w * h * 4];
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = &mut out[(y * w + x) * 4..][..4];
+                for k in 0..3 {
+                    p[k] = ((rgb[k] as u32 * a as u32 + 127) / 255) as u8;
+                }
+                p[3] = a;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_solid_drawing_takes_the_place_of_the_picture_under_it() {
+        let (w, h) = (32, 16);
+        let mut yuv = picture(w, h, [90, 90, 90]);
+        let before = yuv.data.clone();
+        let red = [0xe0, 0x1b, 0x24];
+        Layer::new(&drawn(w, h, (8, 4, 20, 10), red, 255), w, h).unwrap().lay(&mut yuv);
+        let want = picture(w, h, red);
+        for y in 0..h {
+            for x in 0..w {
+                let (i, c) = (y * w + x, w * h + y / 2 * (w / 2) + x / 2);
+                let inside = (8..20).contains(&x) && (4..10).contains(&y);
+                let from = if inside { &want.data } else { &before };
+                assert_eq!((yuv.data[i], yuv.data[c], yuv.data[c + w * h / 4]), (from[i], from[c], from[c + w * h / 4]), "at {x}, {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_see_through_drawing_is_mixed_with_the_picture() {
+        let (w, h) = (16, 16);
+        let (under, over, a) = ([40u8, 120, 200], [0xf6u8, 0xd3, 0x2d], 102u32);
+        let mut yuv = picture(w, h, under);
+        Layer::new(&drawn(w, h, (0, 0, w, h), over, a as u8), w, h).unwrap().lay(&mut yuv);
+        let mixed: Vec<u8> = (0..3).map(|k| ((over[k] as u32 * a + under[k] as u32 * (255 - a) + 127) / 255) as u8).collect();
+        let want = picture(w, h, [mixed[0], mixed[1], mixed[2]]);
+        for (i, (got, want)) in yuv.data.iter().zip(&want.data).enumerate() {
+            assert!(got.abs_diff(*want) <= 2, "byte {i}: {got}, not {want}");
+        }
+    }
+
+    #[test]
+    fn what_the_drawing_does_not_touch_stays_as_it_was() {
+        let (w, h) = (16, 12);
+        let mut yuv = picture(w, h, [200, 60, 30]);
+        let before = yuv.data.clone();
+        // one pixel, at an odd place: its three neighbours in the box of four are clear
+        let layer = Layer::new(&drawn(w, h, (5, 7, 6, 8), [255, 255, 255], 255), w, h).unwrap();
+        assert_eq!((layer.x, layer.y, layer.w, layer.h), (4, 6, 2, 2));
+        layer.lay(&mut yuv);
+        let changed: Vec<usize> = (0..yuv.data.len()).filter(|i| yuv.data[*i] != before[*i]).collect();
+        // its brightness, and the colour of the four it is one of
+        assert_eq!(changed, [7 * w + 5, w * h + 3 * (w / 2) + 2, w * h + w * h / 4 + 3 * (w / 2) + 2]);
+        assert_eq!(yuv.data[7 * w + 5], 235);
+        // a quarter of the way from the colour under it to no colour
+        let (u, v) = (before[w * h + 3 * (w / 2) + 2] as i32, before[w * h + w * h / 4 + 3 * (w / 2) + 2] as i32);
+        assert!((yuv.data[changed[1]] as i32 - (u * 3 + 128) / 4).abs() <= 1 && (yuv.data[changed[2]] as i32 - (v * 3 + 128) / 4).abs() <= 1);
+        // nothing drawn is no layer; a drawing larger than the picture is laid as far as it goes
+        assert!(Layer::new(&vec![0; w * h * 4], w, h).is_none());
+        assert!(Layer::new(&[0; 8], w, h).is_none());
+        let mut small = picture(8, 8, [10, 10, 10]);
+        Layer::new(&drawn(w, h, (2, 2, 16, 12), [255, 255, 255], 255), w, h).unwrap().lay(&mut small);
+        assert_eq!((small.data[0], small.data[2 * 8 + 2], small.data[7 * 8 + 7]), (picture(8, 8, [10, 10, 10]).data[0], 235, 235));
+    }
+}

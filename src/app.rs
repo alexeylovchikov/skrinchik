@@ -73,6 +73,22 @@ struct Uncloak {
     until: std::time::Instant,
 }
 
+/// The picture that was open when a recording took its place, with all that belongs to it.
+/// While the recording is there the editor holds a clear sheet of the recording's size, on
+/// which is drawn what is shown over it; the picture comes back when the recording goes.
+struct Aside {
+    base: Option<[u32; 2]>,
+    shapes: Vec<Shape>,
+    crop: Option<Frame>,
+    sheet: Color32,
+    settings: Settings,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    project: Option<Project>,
+    zoom: f32,
+    pan: Vec2,
+}
+
 struct Snapshot {
     base: [u32; 2],
     shapes: Vec<Shape>,
@@ -408,6 +424,8 @@ pub struct App {
     /// The window a recording is watched in, and a recording that is to be opened in it.
     video: crate::video_view::State,
     to_watch: Option<PathBuf>,
+    /// The picture put aside for the recording on the screen, and which recording that is.
+    video_doc: Option<(u64, Aside)>,
     /// Running in the background, as last read or set; `None` where it is not supported.
     bg_prefs: Option<background::Prefs>,
     prefs: preferences::Preferences,
@@ -552,6 +570,7 @@ impl App {
             rec: Default::default(),
             video: Default::default(),
             to_watch: None,
+            video_doc: None,
             bg_prefs: background::supported().then(background::Prefs::load),
             prefs: preferences::Preferences::load(),
             prefs_win: preferences::Window::default(),
@@ -734,6 +753,8 @@ impl App {
                 s if s.starts_with("record-") => self.rec.show_as(&s["record-".len()..]),
                 // a recording being watched ("video"), and being played ("video-playing")
                 s if s.starts_with("video") => self.video.show_as(s.strip_prefix("video-").unwrap_or("")),
+                // a recording opened over the picture that is open, as from the Open File window
+                s if s.starts_with("watch=") => self.to_watch = Some(PathBuf::from(&s["watch=".len()..])),
                 "menu" => {
                     self.pop = Some((Pop::Menu, pos2(126.0, 46.0)));
                 }
@@ -811,6 +832,9 @@ impl App {
     /// Opens a picture in place of the open one. With `keep` it becomes a project of the
     /// history (the built-in sample does not).
     fn set_image(&mut self, img: RgbaImage, name: String, location: String, dir: Option<PathBuf>, keep: bool) {
+        // a picture takes the place of a recording, and of the picture put aside for it
+        self.video.close();
+        self.video_left();
         if self.history_root.is_some() {
             // the picture it takes the place of stays in the history, with what was drawn on it
             self.leave_project();
@@ -1682,6 +1706,194 @@ impl App {
     }
 
     /// Records the screen into a video file, named by the time it was started at.
+    /// Puts the open picture aside for a recording.
+    fn put_aside(&mut self) -> Aside {
+        self.finish_text();
+        // the picture is in the history as it is now: nothing that is drawn over the
+        // recording is to get there
+        self.save_project();
+        Aside {
+            base: self.base.take(),
+            shapes: std::mem::take(&mut self.shapes),
+            crop: self.crop.take(),
+            sheet: self.sheet,
+            settings: self.settings.clone(),
+            undo: std::mem::take(&mut self.undo),
+            redo: std::mem::take(&mut self.redo),
+            project: self.project.take(),
+            zoom: self.zoom,
+            pan: self.pan,
+        }
+    }
+
+    /// Nothing is begun on the sheet: no shape is held, chosen or being written.
+    fn let_go(&mut self) {
+        self.selected = None;
+        self.editing_text = None;
+        self.fresh_censor = None;
+        self.drag = None;
+        self.stroke_done.clear();
+    }
+
+    /// The recording is gone: the picture that was put aside for it is back.
+    fn video_left(&mut self) {
+        let Some((_, aside)) = self.video_doc.take() else { return };
+        self.let_go();
+        self.base = aside.base;
+        self.shapes = aside.shapes;
+        self.crop = aside.crop;
+        self.sheet = aside.sheet;
+        self.settings = aside.settings;
+        self.undo = aside.undo;
+        self.redo = aside.redo;
+        self.project = aside.project;
+        self.zoom = aside.zoom;
+        self.pan = aside.pan;
+        self.pop = None;
+        self.dropper = false;
+        self.dirty = true;
+    }
+
+    /// Once a frame while a recording is on the screen: the editor holds a clear sheet of the
+    /// recording's size, and on it the shapes of the note that is shown at this time. What
+    /// was changed on the sheet goes to the recording, and the shapes of another note come
+    /// when the recording has gone on to it.
+    fn video_frame(&mut self) {
+        if !self.video.open() {
+            self.video_left();
+            return;
+        }
+        let serial = self.video.serial();
+        if self.video_doc.as_ref().map(|d| d.0) != Some(serial) {
+            // another recording than a frame ago, or the first: a new sheet
+            let aside = match self.video_doc.take() {
+                Some((_, aside)) => aside,
+                None => self.put_aside(),
+            };
+            let [w, h] = self.video.size().unwrap_or([2, 2]);
+            self.let_go();
+            self.base = Some([w.max(1), h.max(1)]);
+            self.shapes.clear();
+            self.crop = None;
+            self.sheet = Color32::TRANSPARENT;
+            // the sheet is shown and written as it is, with nothing around it
+            self.settings = Settings { mode: BgMode::None, auto_balance: false, ..Settings::default() };
+            self.undo.clear();
+            self.redo.clear();
+            self.crop_mode = None;
+            self.obj_crop = None;
+            self.cut = None;
+            self.pop = None;
+            self.dropper = false;
+            self.zoom = 1.0;
+            self.pan = Vec2::ZERO;
+            // these two work on the picture under them, which the sheet does not have
+            if matches!(self.tool, Tool::Censor | Tool::Heal) {
+                self.tool = Tool::Select;
+            }
+            self.dirty = true;
+            self.video_doc = Some((serial, aside));
+        }
+        if self.video.leaving() {
+            // what is begun is finished on the note it was begun on
+            self.finish_text();
+            self.drag = None;
+            self.stroke_done.clear();
+        }
+        // the steps back are the recording's: it has parts to go back on as well
+        let steps: Vec<Vec<Shape>> = self.undo.drain(..).map(|s| s.shapes).collect();
+        self.redo.clear();
+        let (given, event) = self.video.exchange(steps, &mut self.shapes, self.dirty);
+        if given {
+            self.let_go();
+            self.dirty = true;
+        }
+        self.video_event(event);
+    }
+
+    /// The keys of the tools while a recording is on the screen. They are looked at before
+    /// the recording looks at the keys, and those that are used here are not left for it.
+    /// The letters S, O and I are the recording's (cut here, end here, start here), so the
+    /// tools they choose for a picture are chosen with their numbers.
+    fn video_keys(&mut self, ctx: &egui::Context) {
+        let (plain, command) = (egui::Modifiers::NONE, egui::Modifiers::COMMAND);
+        let take = |mods: egui::Modifiers, key: Key| ctx.input_mut(|i| i.consume_key(mods, key));
+        // Esc ends the text that is being written, and nothing of the recording's (the field
+        // it is written in has let go of the keys by the time Esc is seen here)
+        if self.editing_text.is_some() && take(plain, Key::Escape) {
+            self.finish_text();
+        }
+        if ctx.text_edit_focused() || self.video.locked() {
+            return;
+        }
+        if take(command, Key::D) {
+            self.duplicate_selected();
+        }
+        for (key, front) in [(Key::CloseBracket, true), (Key::OpenBracket, false)] {
+            if take(command, key) {
+                self.restack_selected(front);
+            }
+        }
+        for (key, by) in [(Key::Plus, 1.2), (Key::Equals, 1.2), (Key::Minus, 0.8)] {
+            if take(command, key) {
+                self.zoom_by(by);
+            }
+        }
+        if take(command, Key::Num0) {
+            self.zoom = 1.0;
+            self.pan = Vec2::ZERO;
+        }
+        // Esc gives up what the tools have open before the recording gives up anything
+        if (self.dropper || self.pop.is_some() || self.selected.is_some()) && take(plain, Key::Escape) {
+            if self.dropper {
+                self.dropper = false;
+            } else if self.pop.is_some() {
+                self.pop = None;
+            } else {
+                self.selected = None;
+            }
+        }
+        // a shape that is selected goes before a part or a note that is chosen
+        if self.selected.is_some() && (take(plain, Key::Delete) | take(plain, Key::Backspace)) {
+            self.delete_selected();
+        }
+        for (key, step) in [(Key::CloseBracket, 1.0), (Key::OpenBracket, -1.0)] {
+            if !matches!(self.tool, Tool::Select | Tool::Text) && take(plain, key) {
+                let s = &mut self.tool_size[self.tool as usize];
+                *s = (s.round() + step).clamp(SIZE_MIN, SIZE_MAX);
+                self.restroke();
+            }
+        }
+        let tools: [(&[Key], Tool); 9] = [
+            (&[Key::Num0], Tool::Select),
+            (&[Key::Num1, Key::P, Key::D], Tool::Pen),
+            (&[Key::Num2, Key::T], Tool::Text),
+            (&[Key::Num3, Key::L], Tool::Line),
+            (&[Key::Num4, Key::A], Tool::Arrow),
+            (&[Key::Num5, Key::R], Tool::Rect),
+            (&[Key::Num6], Tool::Oval),
+            (&[Key::Num7, Key::H], Tool::Highlighter),
+            (&[Key::Num9, Key::N], Tool::Number),
+        ];
+        for (keys, tool) in tools {
+            if keys.iter().any(|key| take(plain, *key)) {
+                self.set_tool(tool);
+            }
+        }
+        // an object is copied and laid on the sheet again; a picture from the clipboard is not
+        for ev in ctx.input(|i| i.events.clone()) {
+            match ev {
+                egui::Event::Copy => {
+                    self.copy_selected();
+                }
+                egui::Event::Paste(_) | egui::Event::PasteImage(_) => {
+                    self.paste_object();
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn start_recording(&mut self, ctx: &egui::Context) {
         if self.countdown.is_some() || self.capture_rx.is_some() || self.picker.is_some() || self.video.open() {
             return;
@@ -2073,9 +2285,18 @@ impl App {
         if !r.contains(p) {
             return None;
         }
-        let x = (((p.x - r.left()) / r.width()) * img.width() as f32) as u32;
-        let y = (((p.y - r.top()) / r.height()) * img.height() as f32) as u32;
+        let (across, down) = ((p.x - r.left()) / r.width(), (p.y - r.top()) / r.height());
+        let x = (across * img.width() as f32) as u32;
+        let y = (down * img.height() as f32) as u32;
         let px = img.get_pixel(x.min(img.width() - 1), y.min(img.height() - 1));
+        if self.video.open() {
+            // the sheet over a recording is clear: what is seen is what is drawn, on the
+            // picture of the recording
+            let under = self.video.colour_at(across, down)?;
+            let solid = px[3] as u32;
+            let mix = |over: u8, under: u8| ((over as u32 * solid + under as u32 * (255 - solid) + 127) / 255) as u8;
+            return Some(Color32::from_rgb(mix(px[0], under.r()), mix(px[1], under.g()), mix(px[2], under.b())));
+        }
         Some(Color32::from_rgb(px[0], px[1], px[2]))
     }
 
@@ -2107,8 +2328,12 @@ impl App {
             }
             return;
         }
-        // the windows of a recording take the keys they need themselves
+        // the windows of a recording take the keys they need themselves; the tools that
+        // draw over a recording have theirs first
         if self.rec.open() || self.video.open() {
+            if self.video.open() && !self.rec.open() {
+                self.video_keys(ctx);
+            }
             return;
         }
         let typing = ctx.text_edit_focused();
@@ -2406,6 +2631,7 @@ impl eframe::App for App {
         // a recording that is going on is ended and its file put in order
         self.rec.finish_now();
         self.video.close();
+        self.video_left();
         self.finish_text();
         self.save_project();
         if let Some(s) = &self.saver {
@@ -2631,6 +2857,7 @@ impl eframe::App for App {
             return;
         }
         self.max_texture = ctx.input(|i| i.max_texture_side).clamp(256, MAX_SHEET as usize) as i32;
+        self.video_frame();
         self.refresh_texture(&ctx);
         self.history_tick(&ctx);
 
@@ -2639,8 +2866,11 @@ impl eframe::App for App {
 
         let sidebar = Rect::from_min_size(full.min, vec2(SIDEBAR_W, full.height()));
         if self.video.open() {
-            // a recording takes the place of the picture, with or without one open; the
-            // panel at the left is there, and the recording keeps the pointer off it
+            // a recording takes the place of the picture, with or without one open: the
+            // sheet over it is drawn on with the tools of the panel, between the name of the
+            // recording and its time line
+            let canvas = Rect::from_min_max(pos2(full.left() + SIDEBAR_W, full.top() + self.video.top()), pos2(full.right(), full.bottom() - self.video.bottom()));
+            self.canvas_ui(ui, canvas);
             self.sidebar_ui(ui, sidebar);
         } else if self.base.is_none() {
             self.welcome_ui(ui, full);
@@ -2909,6 +3139,34 @@ impl App {
         let ctx = ui.ctx().clone();
         ui.painter().rect_filled(rect, CornerRadius::ZERO, SIDEBAR);
         ui.painter().vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0, Color32::from_rgb(0x1d, 0x1d, 0x22)));
+        // beside a recording the panel has the tools that draw over it and nothing else: what
+        // is done with a picture (opening one, its background, its file) waits until the
+        // recording is closed
+        if self.video.open() {
+            self.drag_region(ui, Rect::from_min_max(rect.min, pos2(rect.right() - 1.0, rect.top() + HEADER_H)), "side-drag");
+            ui.painter().text(pos2(rect.left() + 150.0, rect.top() + 22.0), Align2::CENTER_CENTER, APP_NAME, bold(15.0), TEXT);
+            let mid = Rect::from_min_max(pos2(rect.left(), rect.top() + HEADER_H), pos2(rect.right() - 1.0, rect.bottom()));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(mid).layout(egui::Layout::top_down(egui::Align::Min)));
+            child.set_clip_rect(mid);
+            egui::ScrollArea::vertical().id_salt("sidebar-scroll").auto_shrink([false, false]).show(&mut child, |ui| {
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                let full_w = ui.available_width();
+                ui.horizontal(|ui| {
+                    ui.add_space(11.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(full_w - 22.0);
+                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                        ui.add_space(6.0);
+                        self.tools_section(ui);
+                        ui.add_space(8.0);
+                        let hint = tr("Stop the recording where a note is to appear and draw on the picture. The note gets a strip on the time line: drag the strip or its ends to set when it shows.");
+                        ui.add(egui::Label::new(egui::RichText::new(hint).font(regular(13.0)).color(DIM)).wrap());
+                        ui.add_space(14.0);
+                    });
+                });
+            });
+            return;
+        }
         // header
         self.drag_region(ui, Rect::from_min_max(pos2(rect.left() + 102.0, rect.top()), pos2(rect.right() - 46.0, rect.top() + HEADER_H)), "side-drag");
         if round_icon_button(ui, Rect::from_center_size(rect.min + vec2(22.0, 22.0), vec2(34.0, 34.0)), Id::new("h-open"), ic::FOLDER_OPEN, 18.0, false, None, true)
@@ -2990,31 +3248,36 @@ impl App {
         let (grid, _) = ui.allocate_exact_size(vec2(w, 147.0), Sense::hover());
         let glyphs = [ic::CURSOR, ic::PENCIL_SIMPLE, ic::TEXT_AA, ic::LINE_SEGMENT, ic::ARROW_UP_RIGHT, ic::SQUARE, ic::CIRCLE, ic::HIGHLIGHTER, ic::CHECKERBOARD, ic::NUMBER_CIRCLE_ONE];
         let step = (w - 40.0) / 4.0;
+        // over a recording: the tools that work on the picture under them, or add to the
+        // sheet or take from it, are not for the clear sheet that lies on it
+        let video = self.video.open();
         for (i, t) in Tool::GRID.iter().enumerate() {
             let (col, row) = (i % 5, i / 5);
             let c = pos2(grid.left() + 20.0 + col as f32 * step, grid.top() + 24.5 + row as f32 * 49.0);
             let r = Rect::from_center_size(c, vec2(40.0, 40.0));
-            let resp = round_icon_button(ui, r, Id::new(("tool", i)), glyphs[i], 19.0, self.tool == *t && self.cut.is_none(), None, true);
+            let resp = round_icon_button(ui, r, Id::new(("tool", i)), glyphs[i], 19.0, self.tool == *t && self.cut.is_none(), None, !(video && *t == Tool::Censor));
             if resp.clicked() {
                 self.set_tool(*t);
             }
-            resp.on_hover_text(format!("{} ({})", tr(t.name()), t.key_hint()));
+            // the letters S, O and I are the recording's there
+            let keys = if video { t.key_hint().split(" / ").next().unwrap_or_default() } else { t.key_hint() };
+            resp.on_hover_text(format!("{} ({})", tr(t.name()), keys));
         }
         // the third row adds something at once instead of choosing a tool
         let c = pos2(grid.left() + 20.0, grid.top() + 24.5 + 2.0 * 49.0);
-        let resp = round_icon_button(ui, Rect::from_center_size(c, vec2(40.0, 40.0)), Id::new("tool-insert"), ic::IMAGE, 19.0, false, None, true);
+        let resp = round_icon_button(ui, Rect::from_center_size(c, vec2(40.0, 40.0)), Id::new("tool-insert"), ic::IMAGE, 19.0, false, None, !video);
         if resp.clicked() {
             self.insert_image_dialog();
         }
         resp.on_hover_text(tr("Insert Image (I)"));
         let c = pos2(grid.left() + 20.0 + step, grid.top() + 24.5 + 2.0 * 49.0);
-        let resp = round_icon_button(ui, Rect::from_center_size(c, vec2(40.0, 40.0)), Id::new("tool-cut"), ic::SCISSORS, 19.0, self.cut.is_some(), None, true);
+        let resp = round_icon_button(ui, Rect::from_center_size(c, vec2(40.0, 40.0)), Id::new("tool-cut"), ic::SCISSORS, 19.0, self.cut.is_some(), None, !video);
         if resp.clicked() {
             self.toggle_cut();
         }
         resp.on_hover_text(tr("Cut Out (X)"));
         let c = pos2(grid.left() + 20.0 + 2.0 * step, grid.top() + 24.5 + 2.0 * 49.0);
-        let resp = round_icon_button(ui, Rect::from_center_size(c, vec2(40.0, 40.0)), Id::new("tool-heal"), ic::BANDAIDS, 19.0, self.tool == Tool::Heal && self.cut.is_none(), None, true);
+        let resp = round_icon_button(ui, Rect::from_center_size(c, vec2(40.0, 40.0)), Id::new("tool-heal"), ic::BANDAIDS, 19.0, self.tool == Tool::Heal && self.cut.is_none(), None, !video);
         if resp.clicked() {
             self.set_tool(Tool::Heal);
         }
@@ -3737,9 +4000,11 @@ impl App {
         let ctx = ui.ctx().clone();
         // canvas interaction first, so floating controls added later sit on top of it
         let cresp = ui.interact(area, Id::new("canvas"), Sense::click_and_drag());
+        // a recording is under the sheet: it has a strip of its own to drag the window by
+        let video = self.video.open();
         // window drag strip at the top, only where the picture isn't (last frame's position)
         let strip_bottom = if self.img_rect.is_positive() && self.img_rect.top() < area.top() + 40.0 { self.img_rect.top().max(area.top()) } else { area.top() + 40.0 };
-        if strip_bottom > area.top() + 4.0 {
+        if strip_bottom > area.top() + 4.0 && !video {
             self.drag_region(ui, Rect::from_min_max(area.min, pos2(area.right() - 120.0, strip_bottom)), "canvas-drag");
         }
 
@@ -3765,11 +4030,19 @@ impl App {
         // on whole screen pixels, or a picture at its real size comes out blurred
         let min = ((center - size / 2.0).to_vec2() * ppp).round() / ppp;
         self.img_rect = Rect::from_min_size(min.to_pos2(), size);
-        if self.sheet.a() < 255 {
+        if self.sheet.a() < 255 && !video {
             // a clear sheet is shown as a chequered one, to tell it from a dark picture
             checker(ui, self.img_rect.intersect(area), 9.0, 0);
         }
         let painter = ui.painter().with_clip_rect(area);
+        if video {
+            // the picture of the recording, and over it the clear sheet with what is drawn
+            self.video.picture(&painter, self.img_rect, ppp);
+            // it stands still while something is done on it
+            if cresp.is_pointer_button_down_on() {
+                self.video.pause();
+            }
+        }
         painter.image(tex.id(), self.img_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
 
         // zoom & pan with the wheel
@@ -3782,7 +4055,10 @@ impl App {
             }
         }
 
-        if self.crop_mode.is_some() {
+        if video && self.video.locked() {
+            // the recording is being written with what is drawn: nothing more is drawn now
+            self.annotation_overlay(ui, area);
+        } else if self.crop_mode.is_some() {
             self.crop_ui(ui, area, &cresp);
         } else if self.obj_crop.is_some() {
             self.obj_crop_ui(ui, area, &cresp);
@@ -3796,7 +4072,10 @@ impl App {
             self.annotate_input(ui, &cresp);
             self.annotation_overlay(ui, area);
         }
-        self.canvas_toolbars(ui, area);
+        // the recording has its own row of buttons under its time line
+        if !video {
+            self.canvas_toolbars(ui, area);
+        }
     }
 
     fn annotate_input(&mut self, ui: &mut Ui, resp: &egui::Response) {
@@ -4079,7 +4358,8 @@ impl App {
                 if matches!(pieces[0], Shape::Pen { .. }) {
                     let b = pieces.iter().map(|s| s.bounds()).reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]).unwrap();
                     let grown = grown_frame(self.frame(), b);
-                    if grown != self.frame() {
+                    // the sheet over a recording is as large as its pictures and stays so
+                    if grown != self.frame() && !self.video.open() {
                         self.dialog = Some(Dialog::GrowSheet(grown));
                     }
                 }
@@ -4104,7 +4384,7 @@ impl App {
                     // the sheet should grow to show it whole
                     if matches!(shape, Shape::Pen { .. } | Shape::Line { .. } | Shape::Arrow { .. } | Shape::Rect { .. } | Shape::Oval { .. }) {
                         let grown = grown_frame(self.frame(), shape.bounds());
-                        if grown != self.frame() {
+                        if grown != self.frame() && !self.video.open() {
                             self.dialog = Some(Dialog::GrowSheet(grown));
                         }
                     }

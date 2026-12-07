@@ -1,6 +1,6 @@
 //! The parts of a recording that are kept while it is being cut: where each one starts and
-//! ends, what may be done to them, and the way back from each change. Times are in units of
-//! the recording's track.
+//! ends and what may be done to them, and the way back from each change made to a recording.
+//! Times are in units of the recording's track.
 
 /// A part that is kept: from a time up to, but not including, another.
 pub type Part = (u64, u64);
@@ -29,14 +29,12 @@ pub struct Parts {
     length: u64,
     least: u64,
     list: Vec<Part>,
-    undo: Vec<Vec<Part>>,
-    redo: Vec<Vec<Part>>,
 }
 
 impl Parts {
     /// The whole recording as one part.
     pub fn whole(length: u64, least: u64) -> Parts {
-        Parts { length, least: least.clamp(1, length.max(1)), list: vec![(0, length)], undo: Vec::new(), redo: Vec::new() }
+        Parts { length, least: least.clamp(1, length.max(1)), list: vec![(0, length)] }
     }
 
     pub fn list(&self) -> &[Part] {
@@ -58,13 +56,12 @@ impl Parts {
         self.list.iter().position(|p| p.0 <= time && time < p.1)
     }
 
-    /// Puts a new list in the place of the old one, which can be come back to.
+    /// Puts a new list in the place of the old one, and says whether it is another.
     fn change(&mut self, list: Vec<Part>) -> bool {
         if list == self.list {
             return false;
         }
-        self.undo.push(std::mem::replace(&mut self.list, list));
-        self.redo.clear();
+        self.list = list;
         true
     }
 
@@ -110,8 +107,7 @@ impl Parts {
     }
 
     /// Moves the start of a part (or its end) to `time`, as far as its own other end and the
-    /// part beside it let it go. Nothing is remembered: `settle` does that when the pointer
-    /// lets go.
+    /// part beside it let it go.
     pub fn move_edge(&mut self, i: usize, end: bool, time: u64) {
         let Some(&(from, to)) = self.list.get(i) else { return };
         if end {
@@ -122,13 +118,33 @@ impl Parts {
             self.list[i].0 = time.clamp(room.min(to - self.least), to - self.least);
         }
     }
+}
 
-    /// After an edge was moved: the list as it was `before` can be come back to.
-    pub fn settle(&mut self, before: Vec<Part>) {
-        if before != self.list {
-            self.undo.push(before);
-            self.redo.clear();
+/// The way back from each change, and forward again: what was there before every change that
+/// was made, and what was gone back from.
+pub struct Steps<T> {
+    undo: Vec<T>,
+    redo: Vec<T>,
+}
+
+impl<T> Default for Steps<T> {
+    fn default() -> Self {
+        Steps { undo: Vec::new(), redo: Vec::new() }
+    }
+}
+
+impl<T> Steps<T> {
+    /// No more steps back than this are kept.
+    const MOST: usize = 100;
+
+    /// A change was made: what was there `before` it can be come back to, and what was gone
+    /// back from cannot be made again.
+    pub fn remember(&mut self, before: T) {
+        self.undo.push(before);
+        if self.undo.len() > Self::MOST {
+            self.undo.remove(0);
         }
+        self.redo.clear();
     }
 
     pub fn can_undo(&self) -> bool {
@@ -139,16 +155,18 @@ impl Parts {
         !self.redo.is_empty()
     }
 
-    pub fn undo(&mut self) -> bool {
-        let Some(list) = self.undo.pop() else { return false };
-        self.redo.push(std::mem::replace(&mut self.list, list));
-        true
+    /// One step back from what there is `now`: what was there before the last change.
+    pub fn undo(&mut self, now: T) -> Option<T> {
+        let before = self.undo.pop()?;
+        self.redo.push(now);
+        Some(before)
     }
 
-    pub fn redo(&mut self) -> bool {
-        let Some(list) = self.redo.pop() else { return false };
-        self.undo.push(std::mem::replace(&mut self.list, list));
-        true
+    /// The step that was gone back from last, made again.
+    pub fn redo(&mut self, now: T) -> Option<T> {
+        let after = self.redo.pop()?;
+        self.undo.push(now);
+        Some(after)
     }
 }
 
@@ -170,7 +188,7 @@ mod tests {
     #[test]
     fn a_part_is_cut_in_two_and_one_of_them_taken_out() {
         let mut p = Parts::whole(1000, 10);
-        assert!(!p.cuts() && !p.can_undo());
+        assert!(!p.cuts());
         assert!(p.split(300) && p.split(700));
         assert_eq!(p.list(), [(0, 300), (300, 700), (700, 1000)]);
         // nothing is taken out yet
@@ -191,23 +209,45 @@ mod tests {
     #[test]
     fn every_change_can_be_gone_back_on_and_made_again() {
         let mut p = Parts::whole(1000, 10);
-        p.split(300);
-        p.split(700);
-        p.remove(1);
-        assert!(p.undo());
+        let mut steps = Steps::default();
+        // each change with what was there before it
+        for change in [|p: &mut Parts| p.split(300), |p: &mut Parts| p.split(700), |p: &mut Parts| p.remove(1)] {
+            let before = p.clone();
+            assert!(change(&mut p));
+            steps.remember(before);
+        }
+        p = steps.undo(p.clone()).unwrap();
         assert_eq!(p.list(), [(0, 300), (300, 700), (700, 1000)]);
-        assert!(p.undo() && p.undo() && !p.undo());
+        p = steps.undo(p.clone()).unwrap();
+        p = steps.undo(p.clone()).unwrap();
+        assert!(steps.undo(p.clone()).is_none() && !steps.can_undo() && steps.can_redo());
         assert_eq!(p.list(), [(0, 1000)]);
-        assert!(p.redo() && p.redo() && p.redo() && !p.redo());
+        for _ in 0..3 {
+            p = steps.redo(p.clone()).unwrap();
+        }
+        assert!(steps.redo(p.clone()).is_none());
         assert_eq!(p.list(), [(0, 300), (700, 1000)]);
         // a new change after going back: what was gone back on cannot be made again
-        p.undo();
-        assert!(p.remove(0) && !p.can_redo());
+        p = steps.undo(p.clone()).unwrap();
+        let before = p.clone();
+        assert!(p.remove(0));
+        steps.remember(before);
+        assert!(!steps.can_redo() && steps.can_undo());
         assert_eq!(p.list(), [(300, 700), (700, 1000)]);
-        // what changes nothing is not remembered
+        // what changes nothing says so, and is nothing to remember
         let before = p.clone();
         assert!(!p.split(5000) && !p.remove(9));
         assert_eq!(p, before);
+        // only so many steps are kept
+        let mut many = Steps::default();
+        for n in 0..250 {
+            many.remember(n);
+        }
+        let mut back = Vec::new();
+        while let Some(n) = many.undo(0) {
+            back.push(n);
+        }
+        assert_eq!((back.len(), back[0], back[99]), (100, 249, 150));
     }
 
     #[test]
@@ -216,7 +256,6 @@ mod tests {
         p.split(300);
         p.split(700);
         p.remove(1);
-        let before = p.list().to_vec();
         // the end of the first part: into the gap, up to the next part, back to its own start
         p.move_edge(0, true, 450);
         assert_eq!(p.list(), [(0, 450), (700, 1000)]);
@@ -233,18 +272,9 @@ mod tests {
         p.move_edge(1, true, 5000);
         p.move_edge(0, false, 0);
         assert_eq!(p.list(), [(0, 10), (990, 1000)]);
+        // a part that is not there
         p.move_edge(9, true, 5);
-        // one step back for the whole of the move
-        assert!(!p.can_redo());
-        p.settle(before.clone());
-        assert!(p.undo());
-        assert_eq!(p.list(), before);
-        // a move that ends where it began is nothing to go back on
-        let undos = p.clone();
-        p.move_edge(0, true, 400);
-        p.move_edge(0, true, 300);
-        p.settle(before);
-        assert_eq!(p, undos);
+        assert_eq!(p.list(), [(0, 10), (990, 1000)]);
     }
 
     #[test]
@@ -264,9 +294,10 @@ mod tests {
         assert!(p.start_here(300));
         assert_eq!(p.list(), [(300, 950)]);
         // never shorter than the least, never into the next part
+        let before = p.clone();
         assert!(p.start_here(949));
         assert_eq!(p.list(), [(940, 950)]);
-        p.undo();
+        p = before;
         p.split(600);
         assert!(p.end_here(900));
         assert_eq!(p.list(), [(300, 600), (600, 900)]);
