@@ -4490,6 +4490,7 @@ dependencies = [
  "embed-manifest",
  "embed-resource",
  "image",
+ "libc",
  "pollster 0.4.0",
  "raw-window-handle",
  "rfd",

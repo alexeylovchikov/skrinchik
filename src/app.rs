@@ -1,10 +1,11 @@
 use crate::i18n::{tr, trf};
 use crate::render::*;
 use crate::widgets::*;
-use crate::{APP_NAME, background, capture, cover, models, ocr, picker, preferences, sample, snippet};
+use crate::{APP_NAME, background, capture, cover, history, models, ocr, picker, preferences, sample, snippet};
 use egui::{Align2, Color32, CornerRadius, Id, Key, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2, pos2, vec2};
 use egui_phosphor::regular as ic;
 use image::RgbaImage;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -237,6 +238,37 @@ struct SnippetState {
     pop: Option<u8>,
 }
 
+/// The open picture as a project of the history.
+struct Project {
+    id: String,
+    created: u64,
+    /// The pictures it has, and the files they are kept in.
+    names: Vec<history::Named>,
+    /// The number the next picture file takes.
+    next: u32,
+    /// `project.json` as it was last handed over to be written.
+    saved: String,
+}
+
+/// A project as the list shows it.
+struct Card {
+    name: String,
+    tex: Option<TextureHandle>,
+}
+
+/// What the History window asks before it deletes.
+enum Confirm {
+    /// One project: its folder and its name.
+    Delete(String, String),
+    Clear,
+}
+
+#[derive(Default)]
+struct HistoryWin {
+    open: bool,
+    confirm: Option<Confirm>,
+}
+
 pub struct App {
     /// The size of the sheet as it was opened; `None` while nothing is open. The picture
     /// itself is the first of `shapes`, an object like any other.
@@ -255,6 +287,26 @@ pub struct App {
     file_name: String,
     file_location: String,
     file_dir: Option<PathBuf>,
+
+    /// Where the history is kept; `None` when the program has no folder for it.
+    history_root: Option<PathBuf>,
+    /// Writes projects to the history, on a thread of its own.
+    saver: Option<history::Saver>,
+    /// The open picture, if it is in the history.
+    project: Option<Project>,
+    /// When the picture was last drawn anew, until it is written to the history.
+    changed_at: Option<std::time::Instant>,
+    /// The projects of the history, the newest first.
+    history: Vec<history::Entry>,
+    /// The names and the small pictures of the projects shown so far.
+    cards: HashMap<String, Card>,
+    history_win: HistoryWin,
+    /// The undo steps of the last few projects left in this window, for coming back to them.
+    undo_stash: Vec<(String, Vec<Snapshot>, Vec<Snapshot>)>,
+    /// The last writing to the history failed, and the user has been told.
+    history_failed: bool,
+    /// Whether the window had the keyboard a frame ago.
+    was_focused: bool,
 
     tool: Tool,
     tool_color: [Color32; 11],
@@ -394,6 +446,13 @@ impl App {
         let mut settings = Settings::default();
         settings.bg_image = Some(bg_presets[0].clone());
 
+        // a run that takes a picture of the window keeps out of the user's history
+        let history_root = if screenshot.is_some() && std::env::var_os("SKRINCHIK_DATA_DIR").is_none() { None } else { history::root() };
+        let saver = history_root.is_some().then(|| {
+            let ctx = cc.egui_ctx.clone();
+            history::Saver::new(move || ctx.request_repaint())
+        });
+
         let mut app = App {
             base: None,
             shapes: Vec::new(),
@@ -406,6 +465,16 @@ impl App {
             file_name: String::new(),
             file_location: String::new(),
             file_dir: None,
+            history_root,
+            saver,
+            project: None,
+            changed_at: None,
+            history: Vec::new(),
+            cards: HashMap::new(),
+            history_win: HistoryWin::default(),
+            undo_stash: Vec::new(),
+            history_failed: false,
+            was_focused: true,
             tool: Tool::Select,
             tool_color,
             tool_size,
@@ -490,6 +559,7 @@ impl App {
             models::sweep_partial(dir, std::time::Duration::from_secs(3600));
         }
         app.refresh_installed();
+        app.refresh_history();
         if let Some(p) = open_path {
             app.open_path(&p);
         }
@@ -501,7 +571,7 @@ impl App {
         }
         if let Some(path) = screenshot {
             if app.base.is_none() {
-                app.set_image(sample::sample_image(), tr("Sample").into(), tr("Built-in").into(), None);
+                app.set_image(sample::sample_image(), tr("Sample").into(), tr("Built-in").into(), None, false);
             }
             // "press 400,300; move 420,330; release; key Enter": the pointer and the keys worked
             // without a hand, for checking what a still picture of the window cannot show
@@ -540,6 +610,12 @@ impl App {
                 "update-none" => self.update.show_as("none"),
                 "update-error" => self.update.show_as("error"),
                 "models" => self.open_models(None),
+                "history" => self.open_history(),
+                // the question before the whole history is deleted
+                "history-clear" => {
+                    self.open_history();
+                    self.history_win.confirm = Some(Confirm::Clear);
+                }
                 "prefs" => self.prefs_win.open = true,
                 "prefs-help" => {
                     self.prefs_win.open = true;
@@ -696,8 +772,13 @@ impl App {
 
     // ------------------------------------------------------------ document ops
 
-    fn set_image(&mut self, img: RgbaImage, name: String, location: String, dir: Option<PathBuf>) {
-        if self.base.is_some() {
+    /// Opens a picture in place of the open one. With `keep` it becomes a project of the
+    /// history (the built-in sample does not).
+    fn set_image(&mut self, img: RgbaImage, name: String, location: String, dir: Option<PathBuf>, keep: bool) {
+        if self.history_root.is_some() {
+            // the picture it takes the place of stays in the history, with what was drawn on it
+            self.leave_project();
+        } else if self.base.is_some() {
             self.push_undo();
         }
         // the picture is laid on a sheet of its own size as the first object
@@ -720,6 +801,12 @@ impl App {
         self.zoom = 1.0;
         self.pan = Vec2::ZERO;
         self.dirty = true;
+        if keep && self.history_root.is_some() {
+            let created = history::now();
+            self.project = Some(Project { id: history::new_id(created), created, names: Vec::new(), next: 0, saved: String::new() });
+            // at once: the picture is in the history before anything is drawn on it
+            self.save_project();
+        }
     }
 
     fn open_path(&mut self, p: &std::path::Path) {
@@ -728,7 +815,7 @@ impl App {
                 let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| tr("Image").into());
                 let dir = p.parent().map(|d| d.to_path_buf());
                 let loc = dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
-                self.set_image(img.to_rgba8(), name, loc, dir);
+                self.set_image(img.to_rgba8(), name, loc, dir, true);
             }
             Err(e) => self.show_toast(trf("Couldn't open the image: {}", &[&e])),
         }
@@ -983,7 +1070,7 @@ impl App {
                 if as_object {
                     self.insert_picture(rgba);
                 } else {
-                    self.set_image(rgba, tr("Pasted Image").into(), tr("Clipboard").into(), None);
+                    self.set_image(rgba, tr("Pasted Image").into(), tr("Clipboard").into(), None, true);
                 }
                 return true;
             }
@@ -1061,6 +1148,257 @@ impl App {
         } else {
             self.show_toast(trf("Saved to {}", &[&p.display()]));
         }
+    }
+
+    // ------------------------------------------------------------ history
+
+    /// What would be written of the open picture now, if it is a project. Pictures new to it
+    /// are given files.
+    fn project_job(&mut self) -> Option<history::Job> {
+        use history::{Bg, Blob, Named};
+        let root = self.history_root.as_ref()?;
+        let base = self.base?;
+        let proj = self.project.as_mut()?;
+        let mut names: Vec<Named> = Vec::new();
+        for s in &self.shapes {
+            let Shape::Image { pic, .. } = s else { continue };
+            let same = |n: &Named| matches!(&n.blob, Blob::Pic(p) if Arc::ptr_eq(p, pic));
+            if names.iter().any(&same) {
+                continue;
+            }
+            let known = proj.names.iter().find(|n| same(n)).map(|n| n.file.clone());
+            let fresh = known.is_none();
+            let file = known.unwrap_or_else(|| {
+                proj.next += 1;
+                format!("p{}.png", proj.next - 1)
+            });
+            names.push(Named { blob: Blob::Pic(pic.clone()), file, fresh });
+        }
+        // a background of the program's own is kept by its number, the user's own in a file,
+        // and that only while it is the background
+        let bg = match &self.settings.bg_image {
+            Some(img) => match self.bg_presets.iter().position(|p| Arc::ptr_eq(p, img)) {
+                Some(i) => Bg::Preset(i),
+                None if self.settings.mode == BgMode::Image => {
+                    let same = |n: &Named| matches!(&n.blob, Blob::Bg(b) if Arc::ptr_eq(b, img));
+                    let known = proj.names.iter().find(|n| same(n)).map(|n| n.file.clone());
+                    let fresh = known.is_none();
+                    let file = known.unwrap_or_else(|| {
+                        proj.next += 1;
+                        format!("b{}.png", proj.next - 1)
+                    });
+                    names.push(Named { blob: Blob::Bg(img.clone()), file: file.clone(), fresh });
+                    Bg::File(file)
+                }
+                None => Bg::Keep,
+            },
+            None => Bg::Keep,
+        };
+        // the names are theirs from now on: only this writing puts them over what is there
+        proj.names = names.iter().map(|n| Named { fresh: false, ..n.clone() }).collect();
+        let doc = history::Doc {
+            name: self.file_name.clone(),
+            location: self.file_location.clone(),
+            dir: self.file_dir.clone(),
+            created: proj.created,
+            base,
+            crop: self.crop,
+            sheet: self.sheet,
+            shapes: self.shapes.clone(),
+            settings: self.settings.clone(),
+        };
+        let manifest = history::manifest(&doc, &names, &bg);
+        Some(history::Job { dir: root.join(&proj.id), id: proj.id.clone(), manifest, names, doc })
+    }
+
+    /// Hands the open picture over to be written to the history, if it has changed since it
+    /// last was.
+    fn save_project(&mut self) {
+        self.changed_at = None;
+        let Some(job) = self.project_job() else { return };
+        let Some(proj) = self.project.as_mut() else { return };
+        if proj.saved == job.manifest {
+            return;
+        }
+        proj.saved = job.manifest.clone();
+        if let Some(s) = &self.saver {
+            s.save(job);
+        }
+    }
+
+    /// The open picture is about to give way to another: it is written to the history as it
+    /// is, and its undo steps are put aside in case it is opened again in this window.
+    fn leave_project(&mut self) {
+        self.finish_text();
+        self.save_project();
+        let (undo, redo) = (std::mem::take(&mut self.undo), std::mem::take(&mut self.redo));
+        if let Some(p) = self.project.take() {
+            self.undo_stash.retain(|s| s.0 != p.id);
+            if !undo.is_empty() || !redo.is_empty() {
+                self.undo_stash.push((p.id, undo, redo));
+                if self.undo_stash.len() > 4 {
+                    self.undo_stash.remove(0);
+                }
+            }
+        }
+    }
+
+    /// Opens a project of the history in place of the open picture.
+    fn open_project(&mut self, id: &str) {
+        let Some(root) = self.history_root.clone() else { return };
+        if self.project.as_ref().is_some_and(|p| p.id == id) {
+            return;
+        }
+        // what is on its way to the folder gets there first: it may be this very project
+        self.finish_text();
+        self.save_project();
+        if let Some(s) = &self.saver {
+            s.flush();
+        }
+        let history::Loaded { doc, names, bg, next } = match history::load(&root, id, &self.settings) {
+            Ok(l) => l,
+            Err(e) => return self.show_toast(trf("Couldn't open the picture from the history: {}", &[&e])),
+        };
+        self.leave_project();
+        self.base = Some(doc.base);
+        self.shapes = doc.shapes;
+        self.crop = doc.crop;
+        self.sheet = doc.sheet;
+        self.file_name = doc.name;
+        self.file_location = doc.location;
+        self.file_dir = doc.dir;
+        self.settings = doc.settings;
+        if let history::Bg::Preset(i) = bg {
+            if let Some(p) = self.bg_presets.get(i) {
+                self.settings.bg_image = Some(p.clone());
+            }
+        }
+        self.bg_preview_tex = None;
+        self.fresh_censor = None;
+        self.crop_mode = None;
+        self.obj_crop = None;
+        self.cut = None;
+        self.drag = None;
+        self.selected = None;
+        self.editing_text = None;
+        self.pop = None;
+        self.zoom = 1.0;
+        self.pan = Vec2::ZERO;
+        self.dirty = true;
+        self.project = Some(Project { id: id.to_string(), created: doc.created, names, next, saved: String::new() });
+        // as it is in its folder: it is written again only once it is changed
+        if let (Some(job), Some(p)) = (self.project_job(), self.project.as_mut()) {
+            p.saved = job.manifest;
+        }
+        if let Some(i) = self.undo_stash.iter().position(|s| s.0 == id) {
+            let (_, undo, redo) = self.undo_stash.remove(i);
+            self.undo = undo;
+            self.redo = redo;
+        }
+    }
+
+    /// Reads the list of the history anew; the oldest projects beyond those kept are deleted.
+    fn refresh_history(&mut self) {
+        let Some(root) = &self.history_root else { return };
+        let mut list = history::list(root);
+        if list.len() > history::KEEP {
+            history::prune(root, history::KEEP, self.project.as_ref().map(|p| p.id.as_str()));
+            list = history::list(root);
+        }
+        self.cards.retain(|id, _| list.iter().any(|e| &e.id == id));
+        self.history = list;
+    }
+
+    /// Writes the open picture to the history a moment after it was last changed, and takes
+    /// in what has been written.
+    fn history_tick(&mut self, ctx: &egui::Context) {
+        const WAIT: std::time::Duration = std::time::Duration::from_millis(800);
+        if let Some(t) = self.changed_at {
+            if self.project.is_none() {
+                self.changed_at = None;
+            } else if t.elapsed() >= WAIT && self.drag.is_none() && !ctx.input(|i| i.pointer.any_down()) {
+                self.save_project();
+            } else {
+                ctx.request_repaint_after(WAIT.saturating_sub(t.elapsed()).max(std::time::Duration::from_millis(50)));
+            }
+        }
+        // other windows write to the history too: coming back to this one shows what they did
+        let focused = ctx.input(|i| i.focused);
+        let back = focused && !self.was_focused;
+        self.was_focused = focused;
+        let done = self.saver.as_ref().map(|s| s.finished()).unwrap_or_default();
+        for (id, result) in &done {
+            self.cards.remove(id);
+            match result {
+                Ok(()) => self.history_failed = false,
+                Err(e) if !self.history_failed => {
+                    self.history_failed = true;
+                    self.show_toast(trf("Couldn't save to the history: {}", &[e]));
+                }
+                Err(_) => {}
+            }
+        }
+        if back {
+            self.cards.clear();
+        }
+        if back || !done.is_empty() {
+            self.refresh_history();
+        }
+    }
+
+    /// Deletes a project from the history, or all of them. The open picture stays in the
+    /// window, but is no longer a project if it was among them.
+    fn delete_from_history(&mut self, id: Option<&str>) {
+        let Some(root) = self.history_root.clone() else { return };
+        if id.is_none_or(|id| self.project.as_ref().is_some_and(|p| p.id == id)) {
+            self.project = None;
+            self.changed_at = None;
+        }
+        // what is on its way to the folder gets there first, or it would come back
+        if let Some(s) = &self.saver {
+            s.flush();
+        }
+        match id {
+            Some(id) => {
+                history::remove(&root, id);
+                self.undo_stash.retain(|s| s.0 != id);
+            }
+            None => {
+                history::clear(&root);
+                self.undo_stash.clear();
+            }
+        }
+        self.refresh_history();
+    }
+
+    fn open_history(&mut self) {
+        self.refresh_history();
+        self.history_win.open = true;
+        self.history_win.confirm = None;
+        self.pop = None;
+    }
+
+    fn close_history(&mut self) {
+        self.history_win.open = false;
+        self.history_win.confirm = None;
+        // the small pictures of the whole history are not kept in memory for the side panel
+        let recent: Vec<&str> = self.history.iter().take(history::RECENT).map(|e| e.id.as_str()).collect();
+        self.cards.retain(|id, _| recent.contains(&id.as_str()));
+    }
+
+    /// The name and the small picture of a project, read the first time it is shown.
+    fn history_card(&mut self, ctx: &egui::Context, id: &str) -> (String, Option<(egui::TextureId, Vec2)>) {
+        if !self.cards.contains_key(id) {
+            let Some(root) = &self.history_root else { return Default::default() };
+            let name = history::name(root, id).unwrap_or_default();
+            let tex = history::thumb(root, id).map(|img| {
+                let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+                ctx.load_texture(format!("history-{id}"), ci, egui::TextureOptions::LINEAR)
+            });
+            self.cards.insert(id.to_string(), Card { name, tex });
+        }
+        let card = &self.cards[id];
+        (card.name.clone(), card.tex.as_ref().map(|t| (t.id(), t.resolution_vec2())))
     }
 
     // ------------------------------------------------------------ text extraction
@@ -1568,6 +1906,9 @@ impl App {
             return;
         }
         self.dirty = false;
+        if self.project.is_some() {
+            self.changed_at = Some(std::time::Instant::now());
+        }
         if self.base.is_none() {
             self.texture = None;
             self.shown = None;
@@ -1644,6 +1985,13 @@ impl App {
                             Key::Y => self.do_redo(),
                             Key::A if !typing => self.start_capture(ctx),
                             Key::P => self.snippet.open = true,
+                            Key::H if !typing => {
+                                if self.history_win.open {
+                                    self.close_history();
+                                } else {
+                                    self.open_history();
+                                }
+                            }
                             Key::Comma => self.prefs_win.open = true,
                             Key::M => self.share(),
                             // with Shift the window library hands the key over as it is
@@ -1693,6 +2041,11 @@ impl App {
                                     self.close_dialog();
                                 } else if self.models_win.open {
                                     self.models_win.open = false;
+                                } else if self.history_win.open {
+                                    // the question goes first, then the window
+                                    if self.history_win.confirm.take().is_none() {
+                                        self.close_history();
+                                    }
                                 } else if self.snippet.open {
                                     self.snippet.open = false;
                                 } else {
@@ -1859,7 +2212,7 @@ impl App {
             if p.as_os_str().is_empty() {
                 if let Ok(bytes) = f.bytes() {
                     match image::load_from_memory(&bytes) {
-                        Ok(img) => self.set_image(img.to_rgba8(), tr("Dropped Image").into(), tr("Drag and drop").into(), None),
+                        Ok(img) => self.set_image(img.to_rgba8(), tr("Dropped Image").into(), tr("Drag and drop").into(), None, true),
                         Err(e) => self.show_toast(trf("Couldn't open the image: {}", &[&e])),
                     }
                 }
@@ -1901,9 +2254,18 @@ pub fn open_with_system(p: &std::path::Path) -> bool {
 // ================================================================ UI
 
 impl eframe::App for App {
+    /// What was drawn last gets to the history before the window is gone.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.finish_text();
+        self.save_project();
+        if let Some(s) = &self.saver {
+            s.flush();
+        }
+    }
+
     /// Works the pointer and the keys from the script given with a screenshot of the window
     /// (`SKRINCHIK_POINTER`), one step each frame: `move x,y`, `press x,y`, `release`, `type text`,
-    /// `away`, `key Name` (with `ctrl+` or `shift+` before the name), `copy`, `paste`, `wait`, and
+    /// `away`, `scroll dy`, `key Name` (with `ctrl+` or `shift+` before the name), `copy`, `paste`, `wait`, and
     /// `hold shift+alt` for keys kept down from then on (`hold` alone lets them go).
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         let Some(shot) = &mut self.shot else { return };
@@ -1929,6 +2291,12 @@ impl eframe::App for App {
             }
             "release" => raw.events.push(button(shot.pointer, false)),
             "away" => raw.events.push(egui::Event::PointerGone),
+            // the wheel turned: `scroll -400` moves what is under the pointer up by so many points
+            "scroll" => {
+                if let Ok(dy) = rest.trim().parse::<f32>() {
+                    raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, dy), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: egui::Modifiers::NONE });
+                }
+            }
             "copy" => raw.events.push(egui::Event::Copy),
             "paste" => raw.events.push(egui::Event::Paste(String::new())),
             "type" => raw.events.push(egui::Event::Text(rest.to_string())),
@@ -2003,7 +2371,7 @@ impl eframe::App for App {
                 match r {
                     Some(Ok(cap)) => {
                         let name = trf("Screenshot {}", &[&clock_now()]);
-                        self.set_image(cap.image, name, tr("Screenshot").into(), None);
+                        self.set_image(cap.image, name, tr("Screenshot").into(), None, true);
                     }
                     // a window opened only for this screenshot has nothing else to show
                     Some(Err(_)) if self.capture_only && self.base.is_none() => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -2072,7 +2440,7 @@ impl eframe::App for App {
                 match outcome {
                     picker::Outcome::Take(img) => {
                         let name = trf("Screenshot {}", &[&clock_now()]);
-                        self.set_image(img, name, tr("Screenshot").into(), None);
+                        self.set_image(img, name, tr("Screenshot").into(), None, true);
                     }
                     picker::Outcome::Cancel if closing => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                     picker::Outcome::Cancel => {}
@@ -2095,6 +2463,7 @@ impl eframe::App for App {
         }
         self.max_texture = ctx.input(|i| i.max_texture_side).clamp(256, MAX_SHEET as usize) as i32;
         self.refresh_texture(&ctx);
+        self.history_tick(&ctx);
 
         let full = ui.max_rect();
         ui.painter().rect_filled(full, CornerRadius::ZERO, CANVAS);
@@ -2112,6 +2481,7 @@ impl eframe::App for App {
         self.text_popover(ui);
         self.snippet_ui(ui, full);
         self.models_ui(ui, full);
+        self.history_ui(ui, full);
         self.dialogs(ui, full);
         // a run that takes a picture of the window asks GitHub nothing
         let quiet = self.shot.is_some() || cfg!(test);
@@ -2144,10 +2514,9 @@ impl eframe::App for App {
     }
 }
 
+/// The time of day on the clock of this place, for the name of a picture.
 fn clock_now() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let (h, m, s) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
-    format!("{h:02}-{m:02}-{s:02}")
+    history::clock(history::now(), history::local_offset())
 }
 
 impl App {
@@ -2262,12 +2631,19 @@ impl App {
     fn welcome_ui(&mut self, ui: &mut Ui, full: Rect) {
         let ctx = ui.ctx().clone();
         ui.painter().rect_filled(full, CornerRadius::ZERO, SIDEBAR);
-        self.drag_region(ui, Rect::from_min_max(pos2(full.left() + 44.0, full.top()), pos2(full.right() - 160.0, full.top() + HEADER_H)), "welcome-drag");
+        self.drag_region(ui, Rect::from_min_max(pos2(full.left() + 84.0, full.top()), pos2(full.right() - 160.0, full.top() + HEADER_H)), "welcome-drag");
         if round_icon_button(ui, Rect::from_center_size(full.min + vec2(22.0, 22.0), vec2(34.0, 34.0)), Id::new("w-snip"), ic::CODE, 18.0, false, None, true)
             .on_hover_text(tr("Code Snippet (Ctrl+P)"))
             .clicked()
         {
             self.snippet.open = true;
+        }
+        if !self.history.is_empty()
+            && round_icon_button(ui, Rect::from_center_size(full.min + vec2(62.0, 22.0), vec2(34.0, 34.0)), Id::new("w-history"), ic::CLOCK_COUNTER_CLOCKWISE, 18.0, false, None, true)
+                .on_hover_text(tr("History (Ctrl+H)"))
+                .clicked()
+        {
+            self.open_history();
         }
         ui.painter().text(pos2(full.center().x, full.top() + 22.0), Align2::CENTER_CENTER, APP_NAME, bold(15.0), TEXT);
         let mresp = round_icon_button(ui, Rect::from_center_size(pos2(full.right() - 140.0, full.top() + 23.0), vec2(34.0, 34.0)), Id::new("w-menu"), ic::LIST, 18.0, false, None, true);
@@ -2295,7 +2671,7 @@ impl App {
         let r3 = ui.interact(b3, Id::new("w-sample"), Sense::click());
         ui.painter().text(b3.center(), Align2::CENTER_CENTER, tr("or try a sample picture"), regular(14.0), if r3.hovered() { TEXT } else { ACCENT });
         if r3.clicked() {
-            self.set_image(sample::sample_image(), tr("Sample").into(), tr("Built-in").into(), None);
+            self.set_image(sample::sample_image(), tr("Sample").into(), tr("Built-in").into(), None, false);
         }
         ui.painter().text(
             pos2(c.x, full.bottom() - 26.0),
@@ -2361,6 +2737,7 @@ impl App {
                     self.background_section(ui);
                     self.image_options_section(ui);
                     self.file_section(ui);
+                    self.history_section(ui);
                     ui.add_space(14.0);
                 });
             });
@@ -2731,7 +3108,7 @@ impl App {
                 let prev = rows[1].shrink2(vec2(12.0, 11.0));
                 self.ensure_bg_preview(ui.ctx());
                 if let Some((_, t)) = &self.bg_preview_tex {
-                    let ts = t.size_vec2();
+                    let ts = t.resolution_vec2();
                     let s = (prev.width() / ts.x).max(prev.height() / ts.y);
                     let uvw = (prev.width() / (ts.x * s)).min(1.0);
                     let uvh = (prev.height() / (ts.y * s)).min(1.0);
@@ -2941,6 +3318,201 @@ impl App {
         }
         let size = format!("{}×{}", self.layout.out_w, self.layout.out_h);
         small(ui, rows[2], tr("Output size"), &size);
+    }
+
+    // ------------------------------------------------------------ history: the list and the window
+
+    /// The newest projects of the history, to go from one to another with a click; the rest
+    /// are in the History window.
+    fn history_section(&mut self, ui: &mut Ui) {
+        if self.history_root.is_none() || self.history.is_empty() {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        section_title(ui, tr("History"));
+        let shown: Vec<history::Entry> = self.history.iter().take(history::RECENT).cloned().collect();
+        let mut heights = vec![54.0; shown.len()];
+        heights.push(42.0);
+        let rows = card_rows(ui, &heights);
+        let (now, offset) = (history::now(), history::local_offset());
+        let mut open: Option<String> = None;
+        for (e, row) in shown.iter().zip(&rows) {
+            if !ui.is_rect_visible(*row) {
+                continue;
+            }
+            let current = self.project.as_ref().is_some_and(|p| p.id == e.id);
+            let (name, tex) = self.history_card(&ctx, &e.id);
+            let resp = ui.interact(*row, Id::new(("history-row", &e.id)), if current { Sense::hover() } else { Sense::click() });
+            let lit = row.shrink2(vec2(4.0, 4.0));
+            if current {
+                ui.painter().rect_filled(lit, CornerRadius::same(9), ACCENT.gamma_multiply(0.35));
+            } else if resp.hovered() {
+                ui.painter().rect_filled(lit, CornerRadius::same(9), BTN_HOVER);
+            }
+            let pic = Rect::from_min_size(pos2(row.left() + 10.0, row.center().y - 19.0), vec2(58.0, 38.0));
+            paint_thumb(ui, pic, tex, 6);
+            let x = pic.right() + 10.0;
+            let name = fit_tail(ui, if current { &self.file_name } else { &name }, regular(13.5), row.right() - 12.0 - x);
+            ui.painter().text(pos2(x, row.center().y - 9.0), Align2::LEFT_CENTER, name, regular(13.5), TEXT);
+            ui.painter().text(pos2(x, row.center().y + 10.0), Align2::LEFT_CENTER, history::stamp(e.created, now, offset), regular(11.5), if current { Color32::from_gray(0xd0) } else { DIM });
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                open = Some(e.id.clone());
+            }
+        }
+        if let Some(row) = rows.last() {
+            let resp = ui.interact(*row, Id::new("history-all"), Sense::click());
+            let label = if self.history.len() > history::RECENT { trf("All History ({})…", &[&self.history.len()]) } else { tr("All History…").to_string() };
+            ui.painter().text(row.center(), Align2::CENTER_CENTER, label, regular(13.5), if resp.hovered() { TEXT } else { ACCENT });
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("History (Ctrl+H)")).clicked() {
+                self.open_history();
+            }
+        }
+        if let Some(id) = open {
+            self.open_project(&id);
+        }
+    }
+
+    /// The History window: every project, sorted by how long ago it was made.
+    fn history_ui(&mut self, ui: &mut Ui, full: Rect) {
+        if !self.history_win.open {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        modal_shade(&ctx, "history-shade", full, 130);
+        let w = (full.width() - 40.0).min(700.0);
+        let h = (full.height() - 40.0).min(660.0);
+        let rect = Rect::from_center_size(full.center(), vec2(w, h));
+        let (now, offset) = (history::now(), history::local_offset());
+        let entries = self.history.clone();
+        let current = self.project.as_ref().map(|p| p.id.clone());
+        let mut close = false;
+        let mut open: Option<String> = None;
+        let mut ask: Option<Confirm> = None;
+        let mut answer: Option<bool> = None;
+        egui::Area::new(Id::new("history")).order(egui::Order::Foreground).fixed_pos(rect.min).show(&ctx, |ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+            let painter = ui.painter().clone();
+            painter.rect_filled(r, CornerRadius::same(14), Color32::from_rgb(0x24, 0x24, 0x28));
+            painter.rect_stroke(r, CornerRadius::same(14), Stroke::new(1.0, Color32::from_rgb(0x44, 0x44, 0x48)), StrokeKind::Inside);
+            painter.text(pos2(r.center().x, r.top() + 24.0), Align2::CENTER_CENTER, tr("History"), bold(15.0), TEXT);
+            if round_icon_button(ui, Rect::from_center_size(pos2(r.right() - 28.0, r.top() + 24.0), vec2(26.0, 26.0)), Id::new("history-x"), ic::X, 13.0, false, Some(Color32::from_rgb(0x3a, 0x3a, 0x3e)), true).clicked() {
+                close = true;
+            }
+            let inner = Rect::from_min_max(pos2(r.left() + 18.0, r.top() + 48.0), pos2(r.right() - 18.0, r.bottom() - 14.0));
+            let footer_h = 32.0;
+            let list = Rect::from_min_max(inner.min, pos2(inner.right(), inner.bottom() - footer_h - 10.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list).layout(egui::Layout::top_down(egui::Align::Min)));
+            child.set_clip_rect(list);
+            egui::ScrollArea::vertical().id_salt("history-list").auto_shrink([false, false]).show(&mut child, |ui| {
+                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                if entries.is_empty() {
+                    ui.add_space(list.height() / 2.0 - 30.0);
+                    ui.vertical_centered(|ui| ui.label(egui::RichText::new(tr("The history is empty.\nPictures you take, paste or open are kept here.")).font(regular(14.0)).color(DIM)));
+                    return;
+                }
+                // room is left for the scroll bar
+                let room = ui.available_width() - 12.0;
+                let gap = 12.0;
+                let cols = (((room + gap) / (150.0 + gap)).floor() as usize).max(1);
+                let card_w = (room - gap * (cols - 1) as f32) / cols as f32;
+                let pic_h = (card_w * 0.62).round();
+                let card_h = pic_h + 46.0;
+                for group in history::Group::ALL {
+                    let of_group: Vec<&history::Entry> = entries.iter().filter(|e| history::Group::of(e.created, now, offset) == group).collect();
+                    if of_group.is_empty() {
+                        continue;
+                    }
+                    let (title, _) = ui.allocate_exact_size(vec2(room, 34.0), Sense::hover());
+                    ui.painter().text(pos2(title.left(), title.center().y + 2.0), Align2::LEFT_CENTER, tr(group.title()), bold(13.5), TEXT);
+                    ui.painter().text(pos2(title.right(), title.center().y + 2.0), Align2::RIGHT_CENTER, of_group.len().to_string(), regular(12.5), DIM);
+                    for line in of_group.chunks(cols) {
+                        let (row, _) = ui.allocate_exact_size(vec2(room, card_h + gap), Sense::hover());
+                        if !ui.is_rect_visible(row) {
+                            continue;
+                        }
+                        for (k, e) in line.iter().enumerate() {
+                            let card = Rect::from_min_size(pos2(row.left() + k as f32 * (card_w + gap), row.top()), vec2(card_w, card_h));
+                            let pic = Rect::from_min_size(card.min, vec2(card_w, pic_h));
+                            let is_current = current.as_deref() == Some(e.id.as_str());
+                            let (name, tex) = self.history_card(&ctx, &e.id);
+                            let name = if is_current { self.file_name.clone() } else { name };
+                            let resp = ui.interact(card, Id::new(("history-card", &e.id)), Sense::click());
+                            let over = ui.rect_contains_pointer(card);
+                            paint_thumb(ui, pic, tex, 10);
+                            if is_current {
+                                ui.painter().rect_stroke(pic, CornerRadius::same(10), Stroke::new(2.0, ACCENT), StrokeKind::Inside);
+                            } else if over {
+                                ui.painter().rect_stroke(pic, CornerRadius::same(10), Stroke::new(2.0, TEXT), StrokeKind::Inside);
+                            }
+                            let label = fit_tail(ui, &name, regular(13.0), card_w - 4.0);
+                            ui.painter().text(pos2(card.left() + 2.0, pic.bottom() + 15.0), Align2::LEFT_CENTER, label, regular(13.0), TEXT);
+                            let when = if is_current { format!("{}  ·  {}", history::stamp(e.created, now, offset), tr("open now")) } else { history::stamp(e.created, now, offset) };
+                            ui.painter().text(pos2(card.left() + 2.0, pic.bottom() + 33.0), Align2::LEFT_CENTER, when, regular(11.5), if is_current { ACCENT_HOVER } else { DIM });
+                            if over {
+                                let bin = Rect::from_center_size(pos2(pic.right() - 20.0, pic.top() + 20.0), vec2(28.0, 28.0));
+                                if round_icon_button(ui, bin, Id::new(("history-del", &e.id)), ic::TRASH, 15.0, false, Some(Color32::from_black_alpha(190)), true).on_hover_text(tr("Delete from the history")).clicked() {
+                                    ask = Some(Confirm::Delete(e.id.clone(), name.clone()));
+                                }
+                            }
+                            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                open = Some(e.id.clone());
+                            }
+                        }
+                    }
+                }
+            });
+
+            let foot = Rect::from_min_max(pos2(inner.left(), inner.bottom() - footer_h), inner.max);
+            let wide = |ui: &Ui, text: &str| (ui.painter().layout_no_wrap(text.to_string(), bold(15.0), TEXT).size().x + 34.0).max(96.0);
+            match &self.history_win.confirm {
+                Some(c) => {
+                    let (yes, no) = (tr("Delete"), tr("Cancel"));
+                    let (yes_w, no_w) = (wide(ui, yes), wide(ui, no));
+                    let question = match c {
+                        Confirm::Delete(_, name) => trf("Delete “{}” from the history?", &[name]),
+                        Confirm::Clear => trf("Delete all {} pictures from the history? This cannot be undone.", &[&entries.len()]),
+                    };
+                    let galley = ui.painter().layout(question, regular(13.0), TEXT, foot.width() - yes_w - no_w - 26.0);
+                    ui.painter().galley(pos2(foot.left(), foot.center().y - galley.size().y / 2.0), galley, TEXT);
+                    let yes_r = Rect::from_min_max(pos2(foot.right() - yes_w, foot.top()), foot.max);
+                    let no_r = Rect::from_min_max(pos2(yes_r.left() - 8.0 - no_w, foot.top()), pos2(yes_r.left() - 8.0, foot.bottom()));
+                    if pill_button(ui, no_r, Id::new("history-no"), no, None, BTN, BTN_HOVER, 15.0).clicked() {
+                        answer = Some(false);
+                    }
+                    if pill_button(ui, yes_r, Id::new("history-yes"), yes, None, Color32::from_rgb(0xc0, 0x1c, 0x28), Color32::from_rgb(0xd6, 0x2c, 0x38), 15.0).clicked() {
+                        answer = Some(true);
+                    }
+                }
+                None => {
+                    let clear = tr("Clear History");
+                    let clear_w = if entries.is_empty() { 0.0 } else { wide(ui, clear) };
+                    let note = trf("The newest {} pictures are kept on this computer, with what is drawn on them.", &[&history::KEEP]);
+                    let galley = ui.painter().layout(note, regular(11.5), DIM, foot.width() - clear_w - 12.0);
+                    ui.painter().galley(pos2(foot.left(), foot.center().y - galley.size().y / 2.0), galley, DIM);
+                    if !entries.is_empty() && pill_button(ui, Rect::from_min_max(pos2(foot.right() - clear_w, foot.top()), foot.max), Id::new("history-clear"), clear, None, BTN, BTN_HOVER, 15.0).clicked() {
+                        ask = Some(Confirm::Clear);
+                    }
+                }
+            }
+        });
+        if ask.is_some() {
+            self.history_win.confirm = ask;
+        }
+        match answer {
+            Some(true) => match self.history_win.confirm.take() {
+                Some(Confirm::Delete(id, _)) => self.delete_from_history(Some(&id)),
+                Some(Confirm::Clear) => self.delete_from_history(None),
+                None => {}
+            },
+            Some(false) => self.history_win.confirm = None,
+            None => {}
+        }
+        if let Some(id) = open {
+            self.close_history();
+            self.open_project(&id);
+        } else if close {
+            self.close_history();
+        }
     }
 
     // ------------------------------------------------------------ canvas
@@ -3981,12 +4553,13 @@ impl App {
                 match pop {
                     Pop::Menu => {
                         let update = self.update.menu_label();
-                        let items: [(&str, &str, u8); 11] = [
+                        let items: [(&str, &str, u8); 12] = [
                             (tr("Open Image…"), "Ctrl+O", 0),
                             (tr("Paste Image"), "Ctrl+V", 1),
                             (tr("Insert Image…"), "I", 8),
                             (tr("Take a Screenshot"), "Ctrl+A", 2),
                             (tr("Code Snippet"), "Ctrl+P", 3),
+                            (tr("History"), "Ctrl+H", 11),
                             (tr("Recognition Languages"), "", 6),
                             (tr("Preferences"), "Ctrl+,", 7),
                             (tr("Keyboard Shortcuts"), "", 4),
@@ -4014,6 +4587,7 @@ impl App {
                                     8 => self.insert_image_dialog(),
                                     9 => self.dialog = Some(Dialog::Changelog),
                                     10 => self.update.from_menu(&ctx),
+                                    11 => self.open_history(),
                                     _ => self.dialog = Some(Dialog::About),
                                 }
                             }
@@ -4477,6 +5051,7 @@ impl App {
                     (tr("Copy / paste the selected annotation"), "Ctrl+C / Ctrl+V"),
                     (tr("Open in another app"), "Ctrl+M"),
                     (tr("Code snippet"), "Ctrl+P"),
+                    (tr("History"), "Ctrl+H"),
                     (tr("Preferences"), "Ctrl+,"),
                     (tr("Undo / Redo"), "Ctrl+Z / Ctrl+Shift+Z"),
                     (tr("Delete selected annotation"), "Delete"),
@@ -4968,7 +5543,7 @@ impl App {
                 line_numbers: self.snippet.line_numbers,
             });
             self.snippet.open = false;
-            self.set_image(img, trf("Snippet {}", &[&clock_now()]), tr("Code Snippet").into(), None);
+            self.set_image(img, trf("Snippet {}", &[&clock_now()]), tr("Code Snippet").into(), None, true);
             if self.settings.mode == BgMode::None {
                 self.settings.mode = BgMode::Gradient;
             }
@@ -5354,6 +5929,30 @@ fn truncate(s: &str, n: usize) -> String {
         let tail: String = s.chars().rev().take(n - 1).collect::<Vec<_>>().into_iter().rev().collect();
         format!("…{tail}")
     }
+}
+
+/// `text` with as much cut off its beginning as it takes to fit in `width`: the end of a name
+/// is what tells one picture from another.
+fn fit_tail(ui: &Ui, text: &str, font: egui::FontId, width: f32) -> String {
+    let wide = |t: &str| ui.painter().layout_no_wrap(t.to_string(), font.clone(), TEXT).size().x;
+    if wide(text) <= width {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    (1..chars.len()).map(|from| format!("…{}", chars[from..].iter().collect::<String>())).find(|t| wide(t) <= width).unwrap_or_default()
+}
+
+/// The small picture of a project, whole, in the middle of a dark box.
+fn paint_thumb(ui: &Ui, r: Rect, tex: Option<(egui::TextureId, Vec2)>, radius: u8) {
+    ui.painter().rect_filled(r, CornerRadius::same(radius), CANVAS);
+    let Some((id, size)) = tex.filter(|(_, size)| size.x >= 1.0 && size.y >= 1.0) else {
+        return icon(ui, r.center(), ic::IMAGE, (r.height() * 0.45).min(30.0), DIM);
+    };
+    let k = (r.width() / size.x).min(r.height() / size.y);
+    let fit = Rect::from_center_size(r.center(), size * k);
+    // rounded as the box is where it reaches the corners of the box
+    let round = if fit.width() >= r.width() - 1.0 && fit.height() >= r.height() - 1.0 { radius } else { radius.min(3) };
+    ui.painter().add(egui::Shape::Rect(egui::epaint::RectShape::filled(fit, CornerRadius::same(round), Color32::WHITE).with_texture(id, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)))));
 }
 
 /// Paint the outside of rounded corners with `bg`, making a rectangle look rounded.

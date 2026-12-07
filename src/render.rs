@@ -229,6 +229,25 @@ impl Picture {
         Picture { cuts: Some((paper, marks)), ..Self::from_pixmap(full) }
     }
 
+    /// What a file has to hold to bring the picture back: its pixels, without the shadows of
+    /// its cuts, and the cuts (across or down, the line, how deep, how long a shadow, ragged).
+    pub fn stored(&self) -> (RgbaImage, Vec<[i32; 5]>) {
+        let pixels = self.cuts.as_ref().map_or(&self.full, |(paper, _)| paper);
+        (from_pixmap(pixels.clone()), self.stored_cuts())
+    }
+
+    /// The cuts alone, as `stored` gives them.
+    pub fn stored_cuts(&self) -> Vec<[i32; 5]> {
+        self.cuts.iter().flat_map(|(_, marks)| marks).map(|m| [m.rows as i32, m.end, m.amp, m.len, m.grain as i32]).collect()
+    }
+
+    /// The picture that `stored` was taken from. The numbers come from a file, so they are
+    /// kept within what a sheet can be.
+    pub fn restored(img: &RgbaImage, cuts: &[[i32; 5]]) -> Picture {
+        let marks = cuts.iter().map(|c| CutMark { rows: c[0] != 0, end: c[1].clamp(0, MAX_SHEET), amp: c[2].clamp(0, MAX_SHEET), len: c[3].clamp(0, MAX_SHEET), grain: c[4] != 0 }).collect();
+        Self::cut(to_pixmap(img), marks)
+    }
+
     /// Whether nothing shows through it anywhere.
     pub fn opaque(&self) -> bool {
         self.opaque

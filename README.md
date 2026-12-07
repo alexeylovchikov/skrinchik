@@ -114,6 +114,12 @@ The name is the Russian diminutive of "screenshot".
   downloaded from inside the program, only the ones you ask for.
 - **Code snippets** — a piece of code rendered as a picture, with syntax colours for C, C++,
   Rust, Python, JavaScript, TypeScript, Go, Java, Shell and JSON, and five colour themes.
+- **History** — every picture you take, paste or open is kept as a project and written
+  again a moment after you change it, with what is drawn on it and its background. The side
+  panel shows the last ten to go from one to another with a click; the History window
+  (Ctrl+H) has them all, sorted by how long ago they were made, and deletes one or all of
+  them. The newest 200 are kept, in `history` in the program's data folder (next to the
+  language models, see below).
 - **Export** — save as PNG, JPEG or WebP, or copy to the clipboard.
 
 ## Requirements
@@ -290,6 +296,7 @@ first time you extract text with no model on the computer, that window opens by 
 | Take a screenshot | Ctrl+A |
 | Screenshot picker: a new area over the one there is | drag with the right mouse button |
 | Code snippet | Ctrl+P |
+| History | Ctrl+H |
 | Save | Ctrl+S |
 | Copy picture | Ctrl+C |
 | Copy the selected object / lay a copy of it on the sheet | Ctrl+C / Ctrl+V |

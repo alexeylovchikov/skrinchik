@@ -7,6 +7,7 @@ mod catalog;
 mod changelog;
 mod cover;
 mod heal;
+mod history;
 mod i18n;
 mod i18n_text;
 mod json;
