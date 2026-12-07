@@ -158,7 +158,7 @@ impl State {
         };
         let size = match (&sh.player, &sh.texture) {
             (Some(p), _) => vec2(p.size().0 as f32, p.size().1 as f32),
-            (None, Some(t)) => vec2(t.size()[0] as f32, t.size()[1] as f32),
+            (None, Some(t)) => vec2(t.resolution()[0] as f32, t.resolution()[1] as f32),
             (None, None) => vec2(16.0, 9.0),
         };
 
