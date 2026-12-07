@@ -103,9 +103,14 @@ fn real_env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-/// The directory the models are kept in. `SKRINCHIK_DATA_DIR` moves the app's data elsewhere.
+/// The directory of the app's data. `SKRINCHIK_DATA_DIR` moves it elsewhere.
+pub fn data_dir() -> Option<PathBuf> {
+    abs(real_env("SKRINCHIK_DATA_DIR")).or_else(|| data_dir_for(Os::current(), &real_env))
+}
+
+/// The directory the models are kept in.
 pub fn tessdata_dir() -> Option<PathBuf> {
-    abs(real_env("SKRINCHIK_DATA_DIR")).or_else(|| data_dir_for(Os::current(), &real_env)).map(|d| d.join("tessdata"))
+    data_dir().map(|d| d.join("tessdata"))
 }
 
 fn settings_path() -> Option<PathBuf> {
@@ -317,7 +322,9 @@ pub fn download(url: &str, dir: &Path, code: &str, size: u64, blob_sha1: &str, p
     res
 }
 
-fn fetch(url: &str, part: &Path, size: u64, blob_sha1: &str, progress: &Progress) -> Result<(), DownloadError> {
+/// Asks the server for `url` and hands what comes to `take`, piece by piece; how many bytes
+/// came. More than `size` bytes is taken for a damaged file.
+pub fn receive(url: &str, size: u64, progress: &Progress, take: &mut dyn FnMut(&[u8]) -> Result<(), DownloadError>) -> Result<u64, DownloadError> {
     let net = |e: ureq::Error| match e {
         ureq::Error::StatusCode(code) => DownloadError::Status(code),
         other => DownloadError::Network(other.to_string()),
@@ -337,8 +344,6 @@ fn fetch(url: &str, part: &Path, size: u64, blob_sha1: &str, progress: &Progress
         return Err(DownloadError::Status(status));
     }
     let mut body = response.body_mut().as_reader();
-    let mut file = std::fs::File::create(part).map_err(|e| DownloadError::Disk(e.to_string()))?;
-    let mut hasher = BlobHasher::new(size);
     let mut got: u64 = 0;
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -355,13 +360,27 @@ fn fetch(url: &str, part: &Path, size: u64, blob_sha1: &str, progress: &Progress
         if got > size {
             return Err(DownloadError::Damaged);
         }
-        hasher.update(&buf[..n]);
-        file.write_all(&buf[..n]).map_err(|e| DownloadError::Disk(e.to_string()))?;
+        take(&buf[..n])?;
         progress.done.store(got, Ordering::Relaxed);
     }
+    Ok(got)
+}
+
+fn fetch(url: &str, part: &Path, size: u64, blob_sha1: &str, progress: &Progress) -> Result<(), DownloadError> {
+    let mut file: Option<std::fs::File> = None;
+    let mut hasher = BlobHasher::new(size);
+    let got = receive(url, size, progress, &mut |data| {
+        // the file appears only when the server has started to send it
+        if file.is_none() {
+            file = Some(std::fs::File::create(part).map_err(|e| DownloadError::Disk(e.to_string()))?);
+        }
+        hasher.update(data);
+        file.as_mut().map_or(Ok(()), |f| f.write_all(data)).map_err(|e| DownloadError::Disk(e.to_string()))
+    })?;
     if got != size || hasher.hex() != blob_sha1 {
         return Err(if got < size { DownloadError::Network("the connection closed early".into()) } else { DownloadError::Damaged });
     }
+    let Some(file) = file else { return Err(DownloadError::Damaged) };
     file.sync_all().map_err(|e| DownloadError::Disk(e.to_string()))?;
     drop(file);
     if !looks_like_model(part) {

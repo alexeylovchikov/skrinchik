@@ -5,6 +5,8 @@ mod background;
 mod capture;
 mod catalog;
 mod changelog;
+#[cfg(target_os = "linux")]
+mod codec;
 mod cover;
 mod heal;
 mod history;
@@ -12,9 +14,21 @@ mod i18n;
 mod i18n_text;
 mod json;
 mod models;
+#[cfg(target_os = "linux")]
+mod mp4;
 mod ocr;
 mod picker;
+#[cfg(target_os = "linux")]
+mod pipewire;
 mod preferences;
+#[cfg(target_os = "linux")]
+mod record;
+// the window of a recording; where the screen cannot be recorded yet, its stand-in
+#[cfg(not(target_os = "linux"))]
+#[path = "record_none.rs"]
+mod record_view;
+#[cfg(target_os = "linux")]
+mod record_view;
 mod render;
 mod sample;
 mod snippet;

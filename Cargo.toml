@@ -45,8 +45,16 @@ windows-sys = { version = "0.61", features = [
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "0.14", default-features = false, features = ["async-io", "screenshot"] }
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "screenshot", "screencast"] }
+bzip2 = "0.6"
+# PipeWire, which hands over the pictures of a screen being recorded, is loaded when a
+# recording starts: the program is not linked with it.
+libloading = "0.8"
+# The H.264 encoder for recordings. Only its interface is built in: the encoder itself is
+# the library Cisco provides, which the program downloads from Cisco when the user asks.
+openh264 = { version = "0.9.10", default-features = false, features = ["libloading"] }
 pollster = "0.4"
+sha2 = "0.11"
 
 [profile.dev.package."*"]
 opt-level = 3

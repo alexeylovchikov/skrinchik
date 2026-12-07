@@ -1,0 +1,459 @@
+//! Recording the screen, as the user sees it (Linux): the question about the video codec
+//! before the first recording, with its download and Cisco's licence for it; the notice that
+//! a recording is going on, with the button that ends it; and what became of the recording.
+
+use crate::codec;
+use crate::i18n::{tr, trf};
+use crate::models::{DownloadError, Progress, human_size};
+use crate::preferences::{frame, header, shade};
+use crate::record::{self, Outcome, Phase};
+use crate::widgets::*;
+use egui::{Align2, Color32, CornerRadius, Id, Rect, RichText, Ui, pos2, vec2};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver};
+
+/// Whether this system's version of the program records the screen.
+pub const AVAILABLE: bool = true;
+
+const RED: Color32 = Color32::from_rgb(0xe5, 0x48, 0x4d);
+const WARN: Color32 = Color32::from_rgb(0xf0, 0x6a, 0x6a);
+
+#[derive(Default)]
+pub struct State {
+    view: View,
+    recording: Option<record::Recording>,
+    /// The file to record into once the codec is downloaded; `None` when the codec was
+    /// asked for in the preferences, with nothing to record yet.
+    pending: Option<PathBuf>,
+    /// The window was asked to get out of the way of this recording.
+    out_of_the_way: bool,
+    /// A recording that only shows itself, for a picture of the window.
+    shown: Option<(Phase, u64, u64)>,
+}
+
+#[derive(Default)]
+enum View {
+    #[default]
+    Nothing,
+    /// Whether to download the codec.
+    Ask,
+    Downloading(Arc<Progress>, Receiver<Result<(), DownloadError>>),
+    DownloadFailed(String),
+    /// Cisco's licence; `true` when it was opened from the question, to go back to it.
+    License(bool),
+    Saved { path: PathBuf, millis: u64, bytes: u64, problem: Option<String> },
+    Failed(String),
+}
+
+/// What the recording asks of the program.
+pub enum Event {
+    Toast(String),
+    /// The recording has started: the window gets out of the picture.
+    StepAside,
+    /// The recording is over: the window comes back, where the system lets it.
+    ComeBack,
+}
+
+/// `1:05`, or `1:02:03` from an hour on.
+pub fn clock(millis: u64) -> String {
+    let s = millis / 1000;
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+/// The folder recordings go to: the user's folder for videos as the system names it, or the
+/// home folder when there is none.
+pub fn videos_dir() -> Option<PathBuf> {
+    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let home = env("HOME").map(PathBuf::from).filter(|p| p.is_absolute())?;
+    let config = env("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".config"));
+    let named = std::fs::read_to_string(config.join("user-dirs.dirs")).ok().and_then(|text| videos_dir_in(&text, &home));
+    named.into_iter().chain([home.join("Videos")]).find(|d| d.is_dir()).or(Some(home))
+}
+
+/// The folder for videos in the text of `user-dirs.dirs`: `XDG_VIDEOS_DIR="$HOME/Videos"`.
+fn videos_dir_in(text: &str, home: &Path) -> Option<PathBuf> {
+    let value = text.lines().filter_map(|l| l.trim().strip_prefix("XDG_VIDEOS_DIR=")).next_back()?;
+    let value = value.trim().trim_matches('"');
+    let path = match value.strip_prefix("$HOME") {
+        Some(rest) => home.join(rest.trim_start_matches('/')),
+        None => PathBuf::from(value),
+    };
+    // the system writes the home folder itself here when the user has no folder for videos
+    (path.is_absolute() && path != home).then_some(path)
+}
+
+/// A file for a recording named `name` in `dir` that is not there yet.
+pub fn free_path(dir: &Path, name: &str) -> PathBuf {
+    let mut path = dir.join(format!("{name}.mp4"));
+    let mut n = 2;
+    while path.exists() {
+        path = dir.join(format!("{name} ({n}).mp4"));
+        n += 1;
+    }
+    path
+}
+
+impl State {
+    /// A recording is being started, made or saved.
+    pub fn active(&self) -> bool {
+        self.recording.is_some()
+    }
+
+    /// One of the windows of the recording is shown.
+    pub fn open(&self) -> bool {
+        self.active() || self.shown.is_some() || !matches!(self.view, View::Nothing)
+    }
+
+    /// Something is going on that a picture of the window waits for.
+    pub fn busy(&self) -> bool {
+        self.active() || matches!(self.view, View::Downloading(..))
+    }
+
+    /// Starts a recording into a new file named `name` in the folder for videos, after asking
+    /// for the codec if it is not there yet.
+    pub fn start(&mut self, ctx: &egui::Context, name: &str) -> Option<Event> {
+        if self.open() {
+            return None;
+        }
+        if !codec::available() {
+            return Some(Event::Toast(tr("There is no video codec for this kind of computer, so the screen cannot be recorded").into()));
+        }
+        let Some(dir) = videos_dir() else { return Some(Event::Toast(tr("There is no folder to save the recording in").into())) };
+        let path = free_path(&dir, name);
+        if codec::installed() {
+            self.begin(ctx, path);
+        } else {
+            self.pending = Some(path);
+            self.view = View::Ask;
+        }
+        None
+    }
+
+    fn begin(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.view = View::Nothing;
+        self.out_of_the_way = false;
+        let ctx = ctx.clone();
+        self.recording = Some(record::start(path, move || ctx.request_repaint()));
+    }
+
+    /// Opens the question about the codec with nothing to record after it (from the preferences).
+    pub fn ask_for_codec(&mut self) {
+        if !self.open() {
+            self.pending = None;
+            self.view = View::Ask;
+        }
+    }
+
+    pub fn show_license(&mut self) {
+        if !self.open() {
+            self.view = View::License(false);
+        }
+    }
+
+    fn download(&mut self, ctx: &egui::Context) {
+        let progress = Arc::new(Progress::default());
+        let (tx, rx) = mpsc::channel();
+        let (p, ctx) = (progress.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(codec::download(&p));
+            ctx.request_repaint();
+        });
+        self.view = View::Downloading(progress, rx);
+    }
+
+    /// Ends a recording that is going on and waits until its file is in order: the program
+    /// is closing.
+    pub fn finish_now(&mut self) {
+        if let Some(rec) = self.recording.take() {
+            rec.stop();
+            let _ = rec.done.recv_timeout(std::time::Duration::from_secs(30));
+        }
+    }
+
+    /// Takes in what the threads have finished. Runs also while the window is not shown.
+    pub fn poll(&mut self, ctx: &egui::Context) -> Vec<Event> {
+        let mut events = Vec::new();
+        if let View::Downloading(_, rx) = &self.view {
+            match rx.try_recv() {
+                Ok(Ok(())) => match self.pending.take() {
+                    Some(path) => self.begin(ctx, path),
+                    None => {
+                        self.view = View::Nothing;
+                        events.push(Event::Toast(tr("The video codec is installed").into()));
+                    }
+                },
+                Ok(Err(DownloadError::Cancelled)) => self.view = View::Ask,
+                Ok(Err(e)) => self.view = View::DownloadFailed(e.message()),
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => self.view = View::DownloadFailed(DownloadError::Network(String::new()).message()),
+            }
+        }
+        let Some(rec) = &self.recording else { return events };
+        if !self.out_of_the_way && rec.status.phase() == Phase::Recording {
+            self.out_of_the_way = true;
+            events.push(Event::StepAside);
+        }
+        let outcome = match rec.done.try_recv() {
+            Ok(outcome) => outcome,
+            Err(mpsc::TryRecvError::Empty) => return events,
+            Err(mpsc::TryRecvError::Disconnected) => Outcome::Failed(tr("The recording stopped unexpectedly").into()),
+        };
+        self.recording = None;
+        self.view = match outcome {
+            Outcome::Saved { path, millis, bytes, problem } => View::Saved { path, millis, bytes, problem },
+            Outcome::Cancelled => View::Nothing,
+            Outcome::Failed(why) => View::Failed(why),
+        };
+        events.push(Event::ComeBack);
+        events
+    }
+
+    /// A state for a picture of the window: nothing is downloaded or recorded.
+    pub fn show_as(&mut self, what: &str) {
+        let sample = || PathBuf::from("/home/user/Videos").join(format!("{}.mp4", trf("Recording {}", &[&"14-05-33"])));
+        match what {
+            "ask" => {
+                self.pending = Some(sample());
+                self.view = View::Ask;
+            }
+            "ask-prefs" => self.view = View::Ask,
+            "download-failed" => self.view = View::DownloadFailed(DownloadError::Network(String::new()).message()),
+            "license" => self.view = View::License(false),
+            "starting" => self.shown = Some((Phase::Starting, 0, 0)),
+            "going" => self.shown = Some((Phase::Recording, 83_000, 4_600_000)),
+            "saving" => self.shown = Some((Phase::Saving, 83_000, 4_600_000)),
+            "saved" => self.view = View::Saved { path: sample(), millis: 83_000, bytes: 4_600_000, problem: None },
+            "saved-short" => self.view = View::Saved { path: sample(), millis: 83_000, bytes: 4_600_000, problem: Some(trf("Couldn't write the recording: {}", &[&"No space left on device (os error 28)"])) },
+            "failed" => self.view = View::Failed(trf("The system didn't share the screen: {}", &[&"org.freedesktop.portal.Desktop: no such interface"])),
+            _ => {}
+        }
+    }
+
+    /// Draws what there is to show. A recording that is going on covers the window.
+    pub fn ui(&mut self, ui: &mut Ui, full: Rect) -> Option<Event> {
+        let ctx = ui.ctx().clone();
+        let going = self.recording.as_ref().map(|r| (r.status.phase(), r.status.millis.load(Ordering::Relaxed), r.status.bytes.load(Ordering::Relaxed))).or(self.shown);
+        if let Some((phase, millis, bytes)) = going {
+            if self.going_ui(&ctx, full, phase, millis, bytes) {
+                if let Some(r) = &self.recording {
+                    r.stop();
+                }
+            }
+            // the clock of the recording goes on
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            return None;
+        }
+        if matches!(self.view, View::Nothing) {
+            return None;
+        }
+        shade(&ctx, "record-shade", full);
+        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let w = (full.width() - 40.0).min(520.0);
+        let mut next: Option<View> = None;
+        let (mut download, mut event) = (false, None);
+        egui::Area::new(Id::new("record")).order(egui::Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(&ctx, |ui| {
+            frame().show(ui, |ui| {
+                ui.set_width(w);
+                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                ui.spacing_mut().button_padding = vec2(16.0, 7.0);
+                let say = |ui: &mut Ui, text: &str, size: f32, color: Color32| {
+                    ui.add(egui::Label::new(RichText::new(text).font(regular(size)).color(color)).wrap());
+                };
+                let button = |ui: &mut Ui, label: &str, primary: bool| {
+                    ui.add(egui::Button::new(RichText::new(label).font(bold(14.0)).color(TEXT)).fill(if primary { ACCENT } else { BTN }).corner_radius(CornerRadius::same(16)).min_size(vec2(0.0, 34.0))).clicked()
+                };
+                match &self.view {
+                    View::Nothing => {}
+                    View::Ask | View::DownloadFailed(_) => {
+                        let mut close = header(ui, tr("Video Codec for Recordings")) || esc;
+                        say(ui, &trf("To record the screen, Skrinchik needs the H.264 video codec. It is not part of the program: it is downloaded from Cisco ({}) and kept on this computer. You can remove it again in Preferences.", &[&human_size(codec::download_size())]), 14.0, TEXT);
+                        ui.add_space(4.0);
+                        // the words Cisco's licence asks for, as they are
+                        say(ui, codec::NOTICE, 13.0, DIM);
+                        if let View::DownloadFailed(why) = &self.view {
+                            ui.add_space(4.0);
+                            say(ui, why, 13.5, WARN);
+                        }
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            let label = match (&self.view, self.pending.is_some()) {
+                                (View::DownloadFailed(_), _) => tr("Try Again"),
+                                (_, true) => tr("Download and Record"),
+                                (_, false) => tr("Download"),
+                            };
+                            download = button(ui, label, true);
+                            if button(ui, tr("Licence…"), false) {
+                                next = Some(View::License(true));
+                            }
+                            close |= button(ui, tr("Cancel"), false);
+                        });
+                        if close {
+                            next = Some(View::Nothing);
+                        }
+                    }
+                    View::Downloading(progress, _) => {
+                        if header(ui, tr("Video Codec for Recordings")) || esc {
+                            progress.cancel.store(true, Ordering::Relaxed);
+                        }
+                        let (done, size) = (progress.done.load(Ordering::Relaxed), codec::download_size().max(1));
+                        say(ui, &trf("Downloading the codec from Cisco: {} of {}", &[&human_size(done), &human_size(size)]), 14.0, TEXT);
+                        ui.add_space(6.0);
+                        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), egui::Sense::hover());
+                        ui.painter().rect_filled(bar, CornerRadius::same(3), SWITCH_OFF);
+                        let part = Rect::from_min_size(bar.min, vec2(bar.width() * (done as f32 / size as f32).clamp(0.0, 1.0), bar.height()));
+                        ui.painter().rect_filled(part, CornerRadius::same(3), ACCENT);
+                        ui.add_space(12.0);
+                        if button(ui, tr("Cancel"), false) {
+                            progress.cancel.store(true, Ordering::Relaxed);
+                        }
+                        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                    }
+                    View::License(back) => {
+                        let close = header(ui, tr("Licence of the Video Codec")) || esc;
+                        egui::ScrollArea::vertical().max_height((full.height() - 190.0).clamp(140.0, 420.0)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            // Cisco's own words, which its licence asks to be shown as they are
+                            say(ui, codec::LICENSE.trim(), 12.5, TEXT);
+                        });
+                        ui.add_space(10.0);
+                        if button(ui, if *back { tr("Back") } else { tr("Close") }, false) || close {
+                            next = Some(if *back { View::Ask } else { View::Nothing });
+                        }
+                    }
+                    View::Saved { path, millis, bytes, problem } => {
+                        let mut close = header(ui, tr("Recording Saved")) || esc;
+                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        say(ui, &name, 14.5, TEXT);
+                        let folder = path.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+                        say(ui, &format!("{}  ·  {}  ·  {}", clock(*millis), human_size(*bytes), folder), 13.0, DIM);
+                        if let Some(why) = problem {
+                            ui.add_space(4.0);
+                            say(ui, why, 13.5, WARN);
+                        }
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if button(ui, tr("Play"), true) && !crate::app::open_with_system(path) {
+                                event = Some(Event::Toast(tr("Couldn't open the recording").into()));
+                            }
+                            if button(ui, tr("Show in Folder"), false) {
+                                if let Some(dir) = path.parent() {
+                                    crate::app::open_with_system(dir);
+                                }
+                            }
+                            close |= button(ui, tr("Close"), false);
+                        });
+                        if close {
+                            next = Some(View::Nothing);
+                        }
+                    }
+                    View::Failed(why) => {
+                        let mut close = header(ui, tr("The Screen Was Not Recorded")) || esc;
+                        say(ui, why, 14.0, TEXT);
+                        ui.add_space(12.0);
+                        close |= button(ui, tr("Close"), false);
+                        if close {
+                            next = Some(View::Nothing);
+                        }
+                    }
+                }
+            });
+        });
+        if download {
+            self.download(&ctx);
+        } else if let Some(v) = next {
+            if matches!(v, View::Nothing) {
+                self.pending = None;
+            }
+            self.view = v;
+        }
+        event
+    }
+
+    /// The notice over the whole window while a recording goes on; true when Stop is pressed.
+    fn going_ui(&self, ctx: &egui::Context, full: Rect, phase: Phase, millis: u64, bytes: u64) -> bool {
+        shade(ctx, "record-shade", full);
+        let size = vec2((full.width() - 40.0).min(480.0), 250.0);
+        let rect = Rect::from_center_size(full.center(), size);
+        let mut stop = false;
+        egui::Area::new(Id::new("record-going")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
+            let (r, _) = ui.allocate_exact_size(size, egui::Sense::click());
+            let p = ui.painter().clone();
+            p.rect_filled(r, CornerRadius::same(14), Color32::from_rgb(0x24, 0x24, 0x28));
+            p.rect_stroke(r, CornerRadius::same(14), egui::Stroke::new(1.0, Color32::from_rgb(0x44, 0x44, 0x48)), egui::StrokeKind::Inside);
+            let cx = r.center().x;
+            // long texts are wrapped to the width of the notice
+            let lines = |text: &str, y: f32, font: egui::FontId, color: Color32| {
+                let mut job = egui::text::LayoutJob::simple(text.to_string(), font, color, r.width() - 48.0);
+                job.halign = egui::Align::Center;
+                let galley = p.layout_job(job);
+                // a centred text is placed by its middle
+                p.galley(pos2(cx, y - galley.size().y / 2.0), galley, color);
+            };
+            match phase {
+                Phase::Starting => {
+                    egui::Spinner::new().size(34.0).color(TEXT).paint_at(ui, Rect::from_center_size(pos2(cx, r.top() + 62.0), vec2(34.0, 34.0)));
+                    lines(tr("Choose what to record"), r.top() + 118.0, bold(16.0), TEXT);
+                    lines(tr("The system asks which screen or window to share. When the recording starts, this window gets out of the way."), r.top() + 170.0, regular(13.0), DIM);
+                }
+                Phase::Recording => {
+                    let time = clock(millis);
+                    let galley = p.layout_no_wrap(time, bold(56.0), TEXT);
+                    let left = cx - (galley.size().x + 34.0) / 2.0;
+                    // the red light blinks once a second
+                    let lit = ctx.input(|i| i.time).fract() < 0.6;
+                    p.circle_filled(pos2(left + 10.0, r.top() + 60.0), 10.0, if lit { RED } else { Color32::from_rgb(0x6a, 0x2c, 0x2f) });
+                    p.galley(pos2(left + 34.0, r.top() + 60.0 - galley.size().y / 2.0), galley, TEXT);
+                    lines(&trf("The screen is being recorded  ·  {}", &[&human_size(bytes)]), r.top() + 114.0, bold(15.0), TEXT);
+                    lines(tr("To finish, press Stop here or stop sharing the screen in the system's panel."), r.top() + 150.0, regular(13.0), DIM);
+                    let b = Rect::from_center_size(pos2(cx, r.top() + 208.0), vec2(150.0, 38.0));
+                    stop = pill_button(ui, b, Id::new("record-stop"), tr("Stop"), Some(egui_phosphor::regular::STOP), RED, Color32::from_rgb(0xf0, 0x5d, 0x62), 19.0).clicked();
+                }
+                Phase::Saving => {
+                    egui::Spinner::new().size(34.0).color(TEXT).paint_at(ui, Rect::from_center_size(pos2(cx, r.top() + 92.0), vec2(34.0, 34.0)));
+                    lines(tr("Saving the recording…"), r.top() + 150.0, bold(16.0), TEXT);
+                }
+            }
+        });
+        stop
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_time_of_a_recording_is_shown_as_a_clock() {
+        assert_eq!(clock(0), "0:00");
+        assert_eq!(clock(59_999), "0:59");
+        assert_eq!(clock(83_000), "1:23");
+        assert_eq!(clock(3_723_000), "1:02:03");
+    }
+
+    #[test]
+    fn the_folder_for_videos_is_read_from_the_systems_list() {
+        let home = Path::new("/home/ann");
+        let text = "# comment\nXDG_PICTURES_DIR=\"$HOME/Pictures\"\nXDG_VIDEOS_DIR=\"$HOME/Видео\"\n";
+        assert_eq!(videos_dir_in(text, home), Some(PathBuf::from("/home/ann/Видео")));
+        assert_eq!(videos_dir_in("XDG_VIDEOS_DIR=\"/data/video\"", home), Some(PathBuf::from("/data/video")));
+        // no folder for videos: the system writes the home folder itself
+        assert_eq!(videos_dir_in("XDG_VIDEOS_DIR=\"$HOME/\"", home), None);
+        assert_eq!(videos_dir_in("XDG_VIDEOS_DIR=\"relative\"", home), None);
+        assert_eq!(videos_dir_in("XDG_MUSIC_DIR=\"$HOME/Music\"", home), None);
+    }
+
+    #[test]
+    fn a_recording_never_takes_the_name_of_a_file_that_is_there() {
+        let dir = std::env::temp_dir().join(format!("skrinchik-record-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(free_path(&dir, "Recording"), dir.join("Recording.mp4"));
+        std::fs::write(dir.join("Recording.mp4"), b"").unwrap();
+        assert_eq!(free_path(&dir, "Recording"), dir.join("Recording (2).mp4"));
+        std::fs::write(dir.join("Recording (2).mp4"), b"").unwrap();
+        assert_eq!(free_path(&dir, "Recording"), dir.join("Recording (3).mp4"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

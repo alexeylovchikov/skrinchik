@@ -73,6 +73,10 @@ impl Preferences {
 pub struct Window {
     pub open: bool,
     help: bool,
+    /// The user turned the video codec on: the program asks about it and downloads it.
+    pub wants_codec: bool,
+    /// The user asked to read the licence of the video codec.
+    pub wants_license: bool,
 }
 
 impl Window {
@@ -89,8 +93,16 @@ fn capture_command() -> String {
     format!("{exe} --capture")
 }
 
-/// Draws the window. Returns text to put on the clipboard, when the user asked to copy some.
-pub fn ui(win: &mut Window, ui: &mut Ui, full: Rect, prefs: &mut Preferences, bg: &mut Option<background::Prefs>) -> Option<String> {
+/// What the window has to say to the program.
+pub enum Told {
+    /// Text to put on the clipboard: the user asked to copy it.
+    Copy(String),
+    /// A short notice to show.
+    Notice(String),
+}
+
+/// Draws the window.
+pub fn ui(win: &mut Window, ui: &mut Ui, full: Rect, prefs: &mut Preferences, bg: &mut Option<background::Prefs>) -> Option<Told> {
     if !win.open {
         return None;
     }
@@ -104,11 +116,14 @@ pub fn ui(win: &mut Window, ui: &mut Ui, full: Rect, prefs: &mut Preferences, bg
         }
     }
     if win.help {
-        return help_ui(win, &ctx, full);
+        return help_ui(win, &ctx, full).map(Told::Copy);
     }
 
     let mut close = false;
     let mut changed = false;
+    // set only where the screen can be recorded
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut codec_removed: Option<std::io::Result<()>> = None;
     let mut bg_new = *bg;
     let w = (full.width() - 40.0).min(560.0);
     egui::Area::new(Id::new("prefs")).order(egui::Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(&ctx, |ui| {
@@ -169,6 +184,30 @@ pub fn ui(win: &mut Window, ui: &mut Ui, full: Rect, prefs: &mut Preferences, bg
                     }
                 }
 
+                #[cfg(target_os = "linux")]
+                if crate::codec::available() {
+                    ui.add_space(10.0);
+                    section_title(ui, tr("Screen Recording"));
+                    let rows = card_rows(ui, &[58.0, 58.0]);
+                    // the words Cisco's licence asks for, where the codec is turned on and off
+                    two_lines(ui, rows[0], tr("H.264 Video Codec"), crate::codec::NOTICE);
+                    let was = crate::codec::installed();
+                    let mut on = was;
+                    switch(ui, pos2(rows[0].right() - 14.0, rows[0].center().y), Id::new("prefs-codec"), &mut on);
+                    if on && !was {
+                        win.wants_codec = true;
+                    } else if was && !on {
+                        codec_removed = Some(crate::codec::remove());
+                    }
+                    let resp = ui.interact(rows[1], Id::new("prefs-codec-license"), Sense::click());
+                    hover_fill(ui, rows[1], &resp);
+                    two_lines(ui, rows[1], tr("Licence of the Codec"), tr("The terms Cisco provides it on"));
+                    icon(ui, pos2(rows[1].right() - 22.0, rows[1].center().y), ic::CARET_RIGHT, 16.0, TEXT);
+                    if resp.clicked() {
+                        win.wants_license = true;
+                    }
+                }
+
                 ui.add_space(10.0);
                 section_title(ui, tr("Save Options"));
                 let rows = card_rows(ui, &[58.0]);
@@ -210,10 +249,15 @@ pub fn ui(win: &mut Window, ui: &mut Ui, full: Rect, prefs: &mut Preferences, bg
         }
         *bg = bg_new;
     }
-    if close {
+    // the windows of the codec take the place of this one
+    if close || win.wants_codec || win.wants_license {
         win.open = false;
     }
-    None
+    match codec_removed {
+        Some(Ok(())) => Some(Told::Notice(tr("The video codec is removed").into())),
+        Some(Err(e)) => Some(Told::Notice(crate::i18n::trf("Couldn't remove the video codec: {}", &[&e]))),
+        None => None,
+    }
 }
 
 /// A row of choices at the right of the card row `r`, one of them chosen: PNG | JPEG | WebP.

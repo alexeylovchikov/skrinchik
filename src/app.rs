@@ -403,6 +403,8 @@ pub struct App {
     capture_only: bool,
     /// A screenshot asked for with a delay, while its seconds are counted down.
     countdown: Option<Countdown>,
+    /// Recording the screen: its windows and the recording that is going on.
+    rec: crate::record_view::State,
     /// Running in the background, as last read or set; `None` where it is not supported.
     bg_prefs: Option<background::Prefs>,
     prefs: preferences::Preferences,
@@ -544,6 +546,7 @@ impl App {
             show_pointer: false,
             capture_only,
             countdown: None,
+            rec: Default::default(),
             bg_prefs: background::supported().then(background::Prefs::load),
             prefs: preferences::Preferences::load(),
             prefs_win: preferences::Window::default(),
@@ -721,6 +724,9 @@ impl App {
                 }
                 // the seconds to a screenshot being counted down: long enough for the picture
                 "countdown" => self.demo_countdown = true,
+                // recording the screen: the question about the codec, a recording going on
+                // and what became of it ("record-ask", "record-going", "record-saved"...)
+                s if s.starts_with("record-") => self.rec.show_as(&s["record-".len()..]),
                 "menu" => {
                     self.pop = Some((Pop::Menu, pos2(126.0, 46.0)));
                 }
@@ -1578,7 +1584,7 @@ impl App {
     /// Whether a download or a recognition is running.
     fn busy(&self) -> bool {
         // a countdown is waited for to its end, but not the long one that only shows itself
-        self.countdown.as_ref().is_some_and(|c| c.at.saturating_duration_since(std::time::Instant::now()).as_secs() < 60) || !self.downloads.is_empty() || self.ocr_rx.is_some() || self.demo_ocr.as_ref().is_some_and(|d| !d.started)
+        self.countdown.as_ref().is_some_and(|c| c.at.saturating_duration_since(std::time::Instant::now()).as_secs() < 60) || self.rec.busy() || !self.downloads.is_empty() || self.ocr_rx.is_some() || self.demo_ocr.as_ref().is_some_and(|d| !d.started)
     }
 
     fn demo_ocr_step(&mut self, ctx: &egui::Context) {
@@ -1662,8 +1668,35 @@ impl App {
         })
     }
 
+    /// Records the screen into a video file, named by the time it was started at.
+    fn start_recording(&mut self, ctx: &egui::Context) {
+        if self.countdown.is_some() || self.capture_rx.is_some() || self.picker.is_some() {
+            return;
+        }
+        self.pop = None;
+        let name = trf("Recording {}", &[&clock_now()]);
+        if let Some(event) = self.rec.start(ctx, &name) {
+            self.record_event(ctx, event);
+        }
+    }
+
+    fn record_event(&mut self, ctx: &egui::Context, event: crate::record_view::Event) {
+        use crate::record_view::Event;
+        match event {
+            Event::Toast(t) => self.show_toast(t),
+            // a run that takes a picture of the window keeps it where it is
+            Event::StepAside if self.shot.is_none() => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+            Event::StepAside => {}
+            Event::ComeBack => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint();
+            }
+        }
+    }
+
     fn start_capture(&mut self, ctx: &egui::Context) {
-        if self.countdown.is_some() {
+        if self.countdown.is_some() || self.rec.open() {
             return;
         }
         let near = self.window_middle(ctx);
@@ -1675,7 +1708,7 @@ impl App {
     /// left: it goes out of the picture only when the time has come, as for a screenshot
     /// taken at once.
     fn start_countdown(&mut self, ctx: &egui::Context, secs: u64) {
-        if self.capture_rx.is_some() || self.picker.is_some() || self.countdown.is_some() {
+        if self.capture_rx.is_some() || self.picker.is_some() || self.countdown.is_some() || self.rec.open() {
             return;
         }
         self.pop = None;
@@ -2043,6 +2076,10 @@ impl App {
             }
             return;
         }
+        // the windows of a recording take the keys they need themselves
+        if self.rec.open() {
+            return;
+        }
         let typing = ctx.text_edit_focused();
         let events = ctx.input(|i| i.events.clone());
         let mut pasted = false;
@@ -2330,6 +2367,8 @@ pub fn open_with_system(p: &std::path::Path) -> bool {
 impl eframe::App for App {
     /// What was drawn last gets to the history before the window is gone.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // a recording that is going on is ended and its file put in order
+        self.rec.finish_now();
         self.finish_text();
         self.save_project();
         if let Some(s) = &self.saver {
@@ -2405,6 +2444,10 @@ impl eframe::App for App {
     /// Runs every frame, and also while the window is hidden during a screen capture,
     /// so the finished capture can bring the window back.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // a recording goes on and ends whether the window is shown or not
+        for event in self.rec.poll(ctx) {
+            self.record_event(ctx, event);
+        }
         if self.countdown.as_ref().is_some_and(|c| std::time::Instant::now() >= c.at) {
             let near = self.countdown.as_ref().and_then(|c| c.near);
             self.cancel_countdown();
@@ -2567,6 +2610,9 @@ impl eframe::App for App {
         self.history_ui(ui, full);
         self.dialogs(ui, full);
         self.countdown_ui(ui, full);
+        if let Some(event) = self.rec.ui(ui, full) {
+            self.record_event(ui.ctx(), event);
+        }
         // a run that takes a picture of the window asks GitHub nothing
         let quiet = self.shot.is_some() || cfg!(test);
         if let Some(notice) = self.update.tick(ui.ctx(), quiet, self.prefs.check_updates) {
@@ -2583,11 +2629,21 @@ impl eframe::App for App {
             },
             None => {}
         }
-        if let Some(t) = preferences::ui(&mut self.prefs_win, ui, full, &mut self.prefs, &mut self.bg_prefs) {
-            if let Some(cb) = self.clipboard.as_mut() {
-                let _ = cb.set_text(t);
+        match preferences::ui(&mut self.prefs_win, ui, full, &mut self.prefs, &mut self.bg_prefs) {
+            Some(preferences::Told::Copy(t)) => {
+                if let Some(cb) = self.clipboard.as_mut() {
+                    let _ = cb.set_text(t);
+                }
+                self.show_toast(tr("Command Copied"));
             }
-            self.show_toast(tr("Command Copied"));
+            Some(preferences::Told::Notice(t)) => self.show_toast(t),
+            None => {}
+        }
+        if std::mem::take(&mut self.prefs_win.wants_codec) {
+            self.rec.ask_for_codec();
+        }
+        if std::mem::take(&mut self.prefs_win.wants_license) {
+            self.rec.show_license();
         }
         self.toast_ui(ui, full);
         self.resize_edges(ui, full);
@@ -4700,7 +4756,9 @@ impl App {
                             (tr("With a 5-Second Delay"), "", 5),
                             (tr("With a 10-Second Delay"), "", 10),
                         ];
-                        ui.set_width(menu_width(ui, items.iter().map(|(label, key, _)| (*label, *key)), 0.0, 220.0));
+                        let record = tr("Record the Screen…");
+                        let rows = items.iter().map(|(label, key, _)| (*label, *key)).chain(crate::record_view::AVAILABLE.then_some((record, "")));
+                        ui.set_width(menu_width(ui, rows, 0.0, 220.0));
                         for (label, key, secs) in items {
                             if menu_item(ui, label, key) {
                                 close = true;
@@ -4708,6 +4766,13 @@ impl App {
                                     0 => self.start_capture(&ctx),
                                     _ => self.start_countdown(&ctx, secs),
                                 }
+                            }
+                        }
+                        if crate::record_view::AVAILABLE {
+                            ui.separator();
+                            if menu_item(ui, record, "") {
+                                close = true;
+                                self.start_recording(&ctx);
                             }
                         }
                     }
