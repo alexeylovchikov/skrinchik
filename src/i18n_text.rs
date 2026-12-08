@@ -185,7 +185,6 @@ pub const TEXTS: &[[&str; 3]] = &[
     ["Cut in Two Here (S)", "Разрезать здесь (S)", "Осы жерден екіге бөлу (S)"],
     ["Take the Part Out (Delete)", "Вырезать фрагмент (Delete)", "Бөлікті алып тастау (Delete)"],
     ["Remove the Note (Delete)", "Удалить пометку (Delete)", "Белгіні жою (Delete)"],
-    ["{} (Edited)", "{} (изменено)", "{} (өңделген)"],
     [
         "Draw on the picture: what is drawn is shown from there on, as long as its strip here is",
         "Нарисуйте на кадре: пометка будет видна с этого места, пока тянется её полоска здесь",

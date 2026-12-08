@@ -28,7 +28,7 @@ pub const RECENT: usize = 10;
 /// The longest side of the small picture of a project.
 const THUMB: u32 = 360;
 
-const MANIFEST: &str = "project.json";
+pub const MANIFEST: &str = "project.json";
 const THUMB_FILE: &str = "thumb.png";
 
 // ---------------------------------------------------------------- time
@@ -93,10 +93,13 @@ fn local_day(secs: u64, offset: i64) -> i64 {
     (secs as i64 + offset).div_euclid(86400)
 }
 
-/// The time of day at this place, as it is put into the name of a screenshot: `08-17-29`.
+/// The day and the time of day at this place, as they are put into the name of a screenshot
+/// or a recording: `2026-12-08-08-17-29`. The file it is saved to has that name, which sorts
+/// by when the picture was taken and is not the name of one taken on another day.
 pub fn clock(secs: u64, offset: i64) -> String {
     let t = (secs as i64 + offset).rem_euclid(86400);
-    format!("{:02}-{:02}-{:02}", t / 3600, (t / 60) % 60, t % 60)
+    let (y, m, d) = civil_from_days(local_day(secs, offset));
+    format!("{y:04}-{m:02}-{d:02}-{:02}-{:02}-{:02}", t / 3600, (t / 60) % 60, t % 60)
 }
 
 /// When a project was made, for the list: the time alone for today's, with the date before
@@ -1049,7 +1052,9 @@ mod tests {
         let day = 86400;
         let offset = 5 * 3600;
         let now = (days_from_civil(2026, 12, 7) * day + 3 * 3600 + 17 * 60) as u64;
-        assert_eq!(clock(now + 29, offset), "08-17-29");
+        assert_eq!(clock(now + 29, offset), "2026-12-07-08-17-29");
+        // the day is the day of this place: 22:00 UTC is three in the morning of the next
+        assert_eq!(clock(now + 19 * 3600, offset), "2026-12-08-03-17-00");
         let ago = |days: i64| (now as i64 - days * day) as u64;
         // made yesterday at 23:30 local time, less than nine hours ago, is yesterday's
         let late = (days_from_civil(2026, 12, 6) * day + 18 * 3600 + 30 * 60) as u64;

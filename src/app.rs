@@ -2211,12 +2211,6 @@ impl App {
         match event {
             // where what is left of the recording goes is asked as it is for a picture
             Some(Event::SaveAs { name, dir, export }) => {
-                // what is made of a recording that lies in the history is offered a place
-                // among the user's videos, not in the folder of its project
-                let dir = match (&dir, &self.history_root) {
-                    (Some(d), Some(root)) if d.starts_with(root) => crate::record_view::videos_dir(),
-                    _ => dir,
-                };
                 // a run that takes a picture of the window has nobody to answer: it is told
                 // the file with `SKRINCHIK_SAVE_AS`
                 let told = std::env::var_os("SKRINCHIK_SAVE_AS").map(PathBuf::from);

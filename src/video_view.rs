@@ -377,15 +377,6 @@ fn with_kind(path: PathBuf, kind: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// The name for the file a changed recording `path` goes to: the same name with a word that
-/// says what it is, and no second such word when it is changed once more.
-fn edited_name(path: &Path) -> String {
-    let stem = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let mark = trf("{} (Edited)", &[&""]);
-    let base = stem.find(&mark).map_or(stem.as_str(), |i| &stem[..i]);
-    trf("{} (Edited)", &[&base])
-}
-
 /// A number of its own for each recording that is shown.
 fn serial() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -500,7 +491,8 @@ impl Showing {
     }
 
     /// Something is cut off or out, played at another pace, drawn over the recording or left
-    /// out of its pictures: there is a new recording to save.
+    /// out of its pictures.
+    #[cfg(test)]
     fn changed(&self) -> bool {
         self.edit.parts.cuts() || !self.edit.parts.pace().is_empty() || !self.edit.notes.is_empty() || self.edit.crop.is_some() || !self.followed().is_empty()
     }
@@ -1093,17 +1085,22 @@ impl State {
 
     /// Asks where what is left of the recording is to be written: as a recording, or as the
     /// GIF or the smaller copy that `export` names. A name that is free beside the
-    /// recording is offered.
+    /// recording is offered; for a recording that lies in the history (in the folder of
+    /// its project, which is not the user's to keep files in) it is a name that is free in
+    /// the folder for videos.
     fn ask(sh: &Showing, export: Option<Export>) -> Event {
         if let Some(player) = &sh.player {
             player.pause();
         }
         let dir = sh.path.parent().map(Path::to_path_buf);
+        let kept = dir.as_ref().is_some_and(|d| d.join(crate::history::MANIFEST).is_file());
+        let dir = if kept { crate::record_view::videos_dir() } else { dir };
         let (beside, stem) = (dir.as_deref().unwrap_or(Path::new("")), sh.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
         let free = match export {
             Some(Export::Gif(_)) => free_file(beside, &stem, "gif"),
             Some(Export::Copy([w, h])) => free_path(beside, &format!("{stem} {w}x{h}")),
-            _ => free_path(beside, &edited_name(&sh.path)),
+            // under its own name: beside the recording itself that is the name with a number
+            _ => free_path(beside, &stem),
         };
         let name = free.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         Event::SaveAs { name, dir, export }

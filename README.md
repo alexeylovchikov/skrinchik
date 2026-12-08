@@ -449,8 +449,9 @@ that are on it drawn in, and opens it as a screenshot; it takes the place of the
 the window, and the recording is one click away in the history, as it was left.
 
 **Save** asks where to and under which name, offering the folder of the recording (the
-folder for videos when the recording lies in the history), and writes what is left to that
-file; a recording nothing was done to is written as it is. The recording stays open as it is, with its steps back, so that
+folder for videos when the recording lies in the history) and the name of the recording
+itself, which says when it was made (`Recording 2026-12-08-09-45-55`, as a screenshot is
+`Screenshot 2026-12-08-10-07-30`), and writes what is left to that file; a recording nothing was done to is written as it is. The recording stays open as it is, with its steps back, so that
 another file can be made of it after a change. What is done to a recording is not lost when
 it is closed without saving: it is kept with the recording in the history (see History
 above) and is there when the recording is opened again, from the history or from its file.
