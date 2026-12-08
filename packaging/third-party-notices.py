@@ -171,7 +171,7 @@ def main():
     w("The language models for text recognition are not part of the program: it downloads the")
     w("ones the user asks for from [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast)")
     w("(Apache License 2.0).\n")
-    w("The H.264 video codec for screen recordings on Linux is not part of the program either:")
+    w("The H.264 video codec for screen recordings is not part of the program either:")
     w("it is the OpenH264 library, which the program downloads from Cisco when the user asks for")
     w("it and which the user can remove in Preferences. OpenH264 Video Codec provided by Cisco")
     w("Systems, Inc. The terms Cisco provides it on are in")

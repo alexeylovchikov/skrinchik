@@ -195,6 +195,14 @@ mod imp {
     }
 }
 
+/// Windows: what the pointer with this handle looks like, in colours that are not multiplied
+/// by how much of a pixel they cover, and where its point lies in that picture. For a
+/// recording of the screen, which draws the pointer into its pictures itself.
+#[cfg(windows)]
+pub fn pointer_look(cursor: *mut std::ffi::c_void) -> Option<(RgbaImage, (i32, i32))> {
+    pointer::look(cursor)
+}
+
 /// Windows: the picture of the mouse pointer, read from the system.
 #[cfg(windows)]
 mod pointer {
@@ -218,8 +226,16 @@ mod pointer {
             if GetCursorInfo(&mut ci) == 0 || ci.flags & CURSOR_SHOWING == 0 || ci.hCursor.is_null() {
                 return None;
             }
+            let (image, (hot_x, hot_y)) = look(ci.hCursor)?;
+            Some(Pointer { image, x: ci.ptScreenPos.x - hot_x, y: ci.ptScreenPos.y - hot_y })
+        }
+    }
+
+    /// What this pointer looks like, and where its point lies in the picture of it.
+    pub fn look(cursor: HCURSOR) -> Option<(RgbaImage, (i32, i32))> {
+        unsafe {
             let mut ii: ICONINFO = std::mem::zeroed();
-            if GetIconInfo(ci.hCursor, &mut ii) == 0 {
+            if GetIconInfo(cursor, &mut ii) == 0 {
                 return None;
             }
             let mut bm: BITMAP = std::mem::zeroed();
@@ -235,8 +251,8 @@ mod pointer {
             }
             // Drawn once on black and once on white: the difference gives the transparency,
             // whatever kind of pointer it is.
-            let black = draw(ci.hCursor, w, h, 0x00)?;
-            let white = draw(ci.hCursor, w, h, 0xff)?;
+            let black = draw(cursor, w, h, 0x00)?;
+            let white = draw(cursor, w, h, 0xff)?;
             let mut image = RgbaImage::new(w as u32, h as u32);
             for (i, px) in image.pixels_mut().enumerate() {
                 let (b, wh) = (&black[i * 4..i * 4 + 4], &white[i * 4..i * 4 + 4]);
@@ -250,7 +266,7 @@ mod pointer {
                     image::Rgba([c(2), c(1), c(0), a as u8])
                 };
             }
-            Some(Pointer { image, x: ci.ptScreenPos.x - ii.xHotspot as i32, y: ci.ptScreenPos.y - ii.yHotspot as i32 })
+            Some((image, (ii.xHotspot as i32, ii.yHotspot as i32)))
         }
     }
 

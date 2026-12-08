@@ -11,7 +11,7 @@ The language models for text recognition are not part of the program: it downloa
 ones the user asks for from [tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast)
 (Apache License 2.0).
 
-The H.264 video codec for screen recordings on Linux is not part of the program either:
+The H.264 video codec for screen recordings is not part of the program either:
 it is the OpenH264 library, which the program downloads from Cisco when the user asks for
 it and which the user can remove in Preferences. OpenH264 Video Codec provided by Cisco
 Systems, Inc. The terms Cisco provides it on are in

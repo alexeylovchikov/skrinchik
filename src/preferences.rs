@@ -127,7 +127,7 @@ pub fn ui(win: &mut Window, ui: &mut Ui, full: Rect, prefs: &mut Preferences, bg
     let mut close = false;
     let mut changed = false;
     // set only where the screen can be recorded
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(unused_mut))]
     let mut codec_removed: Option<std::io::Result<()>> = None;
     let mut bg_new = *bg;
     let w = (full.width() - 40.0).min(560.0);
@@ -193,7 +193,7 @@ pub fn ui(win: &mut Window, ui: &mut Ui, full: Rect, prefs: &mut Preferences, bg
                     }
                 }
 
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 if crate::codec::available() {
                     ui.add_space(10.0);
                     section_title(ui, tr("Screen Recording"));

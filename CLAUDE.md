@@ -26,8 +26,9 @@ cargo clippy --offline --all-targets -- -D clippy::correctness -D clippy::suspic
 - Two OCR tests need models: `SKRINCHIK_TEST_TESSDATA=<dir with eng/rus.traineddata>`, else
   they are skipped. Ignored tests (`--ignored`) are file-level checks driven by
   `SKRINCHIK_TEST_*` variables (e.g. `trim::tests::cuts_a_file`, `record::tests::a_recording_is_written`).
-- This machine has no Windows target: Windows code (`#[cfg(windows)]`, the Windows part of `background.rs`,
-  `cover.rs`, `picker.rs` paths, `update.rs` MSI) is only compiled by the `windows` CI job.
+- The Linux machine has no Windows target: Windows code (`#[cfg(windows)]`, the Windows part of `background.rs`,
+  `cover.rs`, `picker.rs` paths, `update.rs` MSI, `wincap.rs`) is only compiled by the `windows` CI job, or on a
+  Windows machine (MSVC toolchain; plain `cargo test`, since `--offline` needs the crates fetched there once).
 - A plain `cargo run` is a real start: on a desktop with a tray the first one turns Start at
   Login on, writes `~/.config/autostart/skrinchik.desktop` pointing at `target/debug` and
   leaves a `--background` process with a tray icon. Set `SKRINCHIK_CONFIG_DIR` and
@@ -73,12 +74,16 @@ under `data_dir()/history/<unix secs>-<pid>-<n>/` with `project.json`, PNGs and 
 saved shortly after each change by a background `Saver`. A recording is a project of
 kind `"recording"` pointing at its `.mp4`.
 
-**Screen recording and the recording editor are Linux only.** On other systems
-`record_none.rs` and `video_none.rs` are compiled in place of `record_view` / `video_view`
-(`#[path]` in `main.rs`) and must keep the same public names and signatures; any method added
-to the real views needs a stub there. Pipeline: `record.rs` (xdg portal via `ashpd` →
-`pipewire.rs`, loaded with `libloading` at run time) → OpenH264 (`codec.rs`; downloaded from
-Cisco on request, checksum-checked, never shipped) → `mp4.rs` (fragmented while recording,
+**Screen recording and the recording editor are built on Linux and Windows.** On other
+systems `record_none.rs` and `video_none.rs` are compiled in place of `record_view` /
+`video_view` (`#[path]` in `main.rs`) and must keep the same public names and signatures; any
+method added to the real views needs a stub there. Pipeline: `record.rs` takes pictures
+(`screen.rs`: `Raw`, `Pointer`, `What`) from the system's source — on Linux the xdg portal
+via `ashpd` → `pipewire.rs`, loaded with `libloading` at run time; on Windows `wincap.rs`
+(Windows.Graphics.Capture through the `windows` crate, the pointer read with
+`GetCursorInfo`), after the user picked a screen or a window in `record_view`'s own list —
+→ OpenH264 (`codec.rs`; downloaded from Cisco on request, checksum-checked, never shipped)
+→ `mp4.rs` (fragmented while recording,
 rewritten plain at the end, pointer path stored in the file). Reading back: `movie.rs` (only
 files written by `mp4.rs`), `player.rs` (decode thread). Editing: `video_view.rs` (time line
 with `Span` zoom, notes lanes, parts), `cuts.rs` (kept parts + undo), `notes.rs` (shapes with a
