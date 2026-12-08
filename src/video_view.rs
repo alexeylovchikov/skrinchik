@@ -190,6 +190,8 @@ struct Showing {
     /// that what it holds was drawn over another one.
     serial: u64,
     path: PathBuf,
+    /// How many bytes the file had when it was opened.
+    weight: u64,
     /// How large the pictures of the recording are.
     size: [u32; 2],
     /// None when the window only shows what it looks like, for the pictures of the program.
@@ -430,7 +432,8 @@ impl Showing {
         let least = (scale / 10).max(grid);
         let edit = Edit { parts: Parts::whole(length, least), notes: Notes::new(length, least), crop: None };
         let trail = player.as_ref().and_then(|p| p.trail());
-        Showing { serial: serial(), path, size, player, texture: None, shown: None, large: None, trail, pixels: None, hold: None, sent: None, pretend, grid, edit, steps: Steps::default(), picked: None, out: Vec::new(), stale: true, begun: None, chosen: None, follow: 0, saving: None, stored: None, menu: false, framed: None, framing: false, ask: None }
+        let weight = player.as_ref().and_then(|_| std::fs::metadata(&path).ok()).map_or(0, |m| m.len());
+        Showing { serial: serial(), path, weight, size, player, texture: None, shown: None, large: None, trail, pixels: None, hold: None, sent: None, pretend, grid, edit, steps: Steps::default(), picked: None, out: Vec::new(), stale: true, begun: None, chosen: None, follow: 0, saving: None, stored: None, menu: false, framed: None, framing: false, ask: None }
     }
 
     /// Where the recording stands, how long it is, whether it plays, and how many units of
@@ -564,6 +567,14 @@ impl State {
     /// How large the pictures of the recording are: the size of the sheet to draw on.
     pub fn size(&self) -> Option<[u32; 2]> {
         self.showing.as_ref().map(|s| s.size)
+    }
+
+    /// What the panel says of the file of the recording: where it lies, how long it is, in
+    /// words, and how many bytes it has (none for one that is only shown as it looks).
+    pub fn about(&self) -> Option<(&Path, String, u64)> {
+        let sh = self.showing.as_ref()?;
+        let (_, length, _, scale) = sh.times();
+        Some((sh.path.as_path(), tenths(length, scale), sh.weight))
     }
 
     /// The notes on the screen are not the ones whose shapes the editor holds, or it is to

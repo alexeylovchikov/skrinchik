@@ -155,7 +155,10 @@ The name is the Russian diminutive of "screenshot".
   language models, see below). A recording of the screen is in the history too, marked with
   a small ▶, from the moment it is made or opened: its project keeps what was done to it —
   the parts, the notes, the frame, the paces, what is made of the pointer — and where its file lies, so that it opens
-  again as it was left. The file itself stays where it was saved and is not copied; deleting
+  again as it was left. Beside a recording the side panel has the same list, and what the
+  file of the recording is (its name, its folder, the size of its pictures, its length and
+  how large it is): a click goes on to another recording or back to a picture, and Ctrl+H
+  opens the History window over the recording. The file itself stays where it was saved and is not copied; deleting
   the recording from the history leaves the file alone, and a file that was moved or deleted
   cannot be opened from the history.
 - **Export** — save as PNG, JPEG or WebP, or copy to the clipboard.

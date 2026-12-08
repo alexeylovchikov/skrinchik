@@ -67,6 +67,10 @@ impl State {
         None
     }
 
+    pub fn about(&self) -> Option<(&Path, String, u64)> {
+        None
+    }
+
     pub fn leaving(&self) -> bool {
         false
     }

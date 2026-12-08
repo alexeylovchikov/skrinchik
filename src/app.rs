@@ -1340,11 +1340,22 @@ impl App {
     /// Opens a project of the history in place of the open picture.
     fn open_project(&mut self, id: &str) {
         let Some(root) = self.history_root.clone() else { return };
-        if self.open_ids().contains(&id) {
+        let watching = self.video.open();
+        let aside = self.video_doc.as_ref().and_then(|d| d.1.project.as_ref()).is_some_and(|p| p.id == id);
+        if self.open_ids().contains(&id) && !(watching && aside) {
             return;
         }
         // what is on its way to the folder gets there first: it may be this very project
         self.finish_text();
+        if watching {
+            // what is drawn over the recording goes to it before it leaves the window
+            self.video_frame();
+            if aside {
+                // the picture that was put aside for the recording comes back as it was
+                self.leave_video();
+                return;
+            }
+        }
         self.save_project();
         if let Some(s) = &self.saver {
             s.flush();
@@ -1368,6 +1379,9 @@ impl App {
             Ok(l) => l,
             Err(e) => return self.show_toast(trf("Couldn't open the picture from the history: {}", &[&e])),
         };
+        if watching {
+            self.leave_video();
+        }
         self.leave_project();
         self.base = Some(doc.base);
         self.shapes = doc.shapes;
@@ -1403,6 +1417,18 @@ impl App {
             let (_, undo, redo) = self.undo_stash.remove(i);
             self.undo = undo;
             self.redo = redo;
+        }
+    }
+
+    /// The recording gives way to a picture: what was done to it is written to its project,
+    /// and the picture that was put aside for it is back.
+    fn leave_video(&mut self) {
+        self.video.close();
+        self.film_keep(false);
+        self.film = None;
+        self.video_left();
+        if self.crop_mode.take().is_some() {
+            self.dirty = true;
         }
     }
 
@@ -1531,6 +1557,12 @@ impl App {
         if id.is_none_or(|id| self.film.as_ref().is_some_and(|f| f.id == id)) {
             self.film = None;
         }
+        // the picture put aside for a recording is not written back either
+        if let Some((_, aside)) = self.video_doc.as_mut() {
+            if id.is_none_or(|id| aside.project.as_ref().is_some_and(|p| p.id == id)) {
+                aside.project = None;
+            }
+        }
         // what is on its way to the folder gets there first, or it would come back
         if let Some(s) = &self.saver {
             s.flush();
@@ -1549,6 +1581,8 @@ impl App {
     }
 
     fn open_history(&mut self) {
+        // a recording does not play on behind the window
+        self.video.pause();
         self.refresh_history();
         self.history_win.open = true;
         self.history_win.confirm = None;
@@ -1971,6 +2005,9 @@ impl App {
                 self.toggle_crop();
             }
             return;
+        }
+        if take(command, Key::H) {
+            return self.open_history();
         }
         if take(command, Key::D) {
             self.duplicate_selected();
@@ -2513,7 +2550,17 @@ impl App {
         // draw over a recording have theirs first
         if self.rec.open() || self.video.open() {
             if self.video.open() && !self.rec.open() {
-                self.video_keys(ctx);
+                if self.history_win.open {
+                    // the History window is over the recording: Esc takes back its question,
+                    // then closes it, and no key gets to the recording under it
+                    let (esc, again) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, Key::Escape), i.consume_key(egui::Modifiers::COMMAND, Key::H)));
+                    if again || (esc && self.history_win.confirm.take().is_none()) {
+                        self.close_history();
+                    }
+                    ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { .. })));
+                } else {
+                    self.video_keys(ctx);
+                }
             }
             return;
         }
@@ -3328,9 +3375,9 @@ impl App {
         let ctx = ui.ctx().clone();
         ui.painter().rect_filled(rect, CornerRadius::ZERO, SIDEBAR);
         ui.painter().vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0, Color32::from_rgb(0x1d, 0x1d, 0x22)));
-        // beside a recording the panel has the tools that draw over it and nothing else: what
-        // is done with a picture (opening one, its background, its file) waits until the
-        // recording is closed
+        // beside a recording the panel has the tools that draw over it, what its file is and
+        // the history, to go on to another recording or to a picture; what is done with a
+        // picture only (opening one, its background) waits until the recording is closed
         if self.video.open() {
             self.drag_region(ui, Rect::from_min_max(rect.min, pos2(rect.right() - 1.0, rect.top() + HEADER_H)), "side-drag");
             ui.painter().text(pos2(rect.left() + 150.0, rect.top() + 22.0), Align2::CENTER_CENTER, APP_NAME, bold(15.0), TEXT);
@@ -3350,6 +3397,9 @@ impl App {
                         ui.add_space(8.0);
                         let hint = tr("Stop the recording where a note is to appear and draw on the picture. The note gets a strip on the time line: drag the strip or its ends to set when it shows.");
                         ui.add(egui::Label::new(egui::RichText::new(hint).font(regular(13.0)).color(DIM)).wrap());
+                        ui.add_space(8.0);
+                        self.film_section(ui);
+                        self.history_section(ui);
                         ui.add_space(14.0);
                     });
                 });
@@ -3966,26 +4016,23 @@ impl App {
     }
 
     fn file_section(&mut self, ui: &mut Ui) {
-        section_title(ui, tr("Current File"));
-        let rows = card_rows(ui, &[57.0, 57.0, 57.0]);
-        let small = |ui: &Ui, r: Rect, label: &str, value: &str| {
-            ui.painter().text(pos2(r.left() + 14.0, r.top() + 16.0), Align2::LEFT_CENTER, label, regular(11.5), DIM);
-            let v = truncate(value, 30);
-            ui.painter().text(pos2(r.left() + 14.0, r.top() + 38.0), Align2::LEFT_CENTER, v, regular(14.5), TEXT);
-        };
-        small(ui, rows[0], tr("Name"), &self.file_name);
-        small(ui, rows[1], tr("Location"), &self.file_location);
-        let fb = Rect::from_center_size(pos2(rows[1].right() - 30.0, rows[1].center().y), vec2(28.0, 28.0));
-        let enabled = self.file_dir.is_some();
-        let resp = ui.interact(fb, Id::new("open-folder"), if enabled { Sense::click() } else { Sense::hover() });
-        icon(ui, fb.center(), ic::FOLDER_OPEN, 17.0, if enabled && resp.hovered() { TEXT } else { Color32::from_white_alpha(if enabled { 160 } else { 50 }) });
-        if resp.on_hover_text(tr("Open the folder")).clicked() {
-            if let Some(d) = &self.file_dir {
-                open_with_system(d);
-            }
-        }
         let size = format!("{}×{}", self.layout.out_w, self.layout.out_h);
-        small(ui, rows[2], tr("Output size"), &size);
+        file_rows(ui, &self.file_name, &self.file_location, self.file_dir.as_deref(), tr("Output size"), &size);
+    }
+
+    /// The same of the recording on the screen: its file, where it lies, and how large and
+    /// how long it is as it was made, whatever is cut out of it here.
+    fn film_section(&mut self, ui: &mut Ui) {
+        let Some((path, length, weight)) = self.video.about() else { return };
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let dir = path.parent().filter(|d| d.is_dir());
+        let location = path.parent().map(|d| d.display().to_string()).unwrap_or_default();
+        let [w, h] = self.video.size().unwrap_or_default();
+        let mut what = format!("{w}×{h}  ·  {length}");
+        if weight > 0 {
+            what = format!("{what}  ·  {}", crate::models::human_size(weight));
+        }
+        file_rows(ui, &name, &location, dir, tr("Size and Length"), &what);
     }
 
     // ------------------------------------------------------------ history: the list and the window
@@ -3998,6 +4045,8 @@ impl App {
         }
         let ctx = ui.ctx().clone();
         section_title(ui, tr("History"));
+        // a recording that is being written stays on the screen until it is
+        let locked = self.video.locked();
         let shown: Vec<history::Entry> = self.history.iter().take(history::RECENT).cloned().collect();
         let mut heights = vec![54.0; shown.len()];
         heights.push(42.0);
@@ -4010,11 +4059,11 @@ impl App {
             }
             let current = self.open_ids().first() == Some(&e.id.as_str());
             let (name, tex, film) = self.history_card(&ctx, &e.id);
-            let resp = ui.interact(*row, Id::new(("history-row", &e.id)), if current { Sense::hover() } else { Sense::click() });
+            let resp = ui.interact(*row, Id::new(("history-row", &e.id)), if current || locked { Sense::hover() } else { Sense::click() });
             let lit = row.shrink2(vec2(4.0, 4.0));
             if current {
                 ui.painter().rect_filled(lit, CornerRadius::same(9), ACCENT.gamma_multiply(0.35));
-            } else if resp.hovered() {
+            } else if resp.hovered() && !locked {
                 ui.painter().rect_filled(lit, CornerRadius::same(9), BTN_HOVER);
             }
             let pic = Rect::from_min_size(pos2(row.left() + 10.0, row.center().y - 19.0), vec2(58.0, 38.0));
@@ -4026,11 +4075,11 @@ impl App {
             let name = fit_tail(ui, if current && !film { &self.file_name } else { &name }, regular(13.5), row.right() - 12.0 - x);
             ui.painter().text(pos2(x, row.center().y - 9.0), Align2::LEFT_CENTER, name, regular(13.5), TEXT);
             ui.painter().text(pos2(x, row.center().y + 10.0), Align2::LEFT_CENTER, history::stamp(e.created, now, offset), regular(11.5), if current { Color32::from_gray(0xd0) } else { DIM });
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            if !current && !locked && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 open = Some(e.id.clone());
             }
         }
-        if let Some(row) = rows.last() {
+        if let Some(row) = rows.last().filter(|_| !locked) {
             let resp = ui.interact(*row, Id::new("history-all"), Sense::click());
             let label = if self.history.len() > history::RECENT { trf("All History ({})…", &[&self.history.len()]) } else { tr("All History…").to_string() };
             ui.painter().text(row.center(), Align2::CENTER_CENTER, label, regular(13.5), if resp.hovered() { TEXT } else { ACCENT });
@@ -6766,6 +6815,30 @@ fn paint_thumb(ui: &Ui, r: Rect, tex: Option<(egui::TextureId, Vec2)>, radius: u
     // rounded as the box is where it reaches the corners of the box
     let round = if fit.width() >= r.width() - 1.0 && fit.height() >= r.height() - 1.0 { radius } else { radius.min(3) };
     ui.painter().add(egui::Shape::Rect(egui::epaint::RectShape::filled(fit, CornerRadius::same(round), Color32::WHITE).with_texture(id, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)))));
+}
+
+/// The three rows about the file on the screen: its name, where it lies, with a button that
+/// opens the folder, and one thing more that is said of it.
+fn file_rows(ui: &mut Ui, name: &str, location: &str, dir: Option<&std::path::Path>, label: &str, value: &str) {
+    section_title(ui, tr("Current File"));
+    let rows = card_rows(ui, &[57.0, 57.0, 57.0]);
+    let small = |ui: &Ui, r: Rect, label: &str, value: &str| {
+        ui.painter().text(pos2(r.left() + 14.0, r.top() + 16.0), Align2::LEFT_CENTER, label, regular(11.5), DIM);
+        let v = truncate(value, 30);
+        ui.painter().text(pos2(r.left() + 14.0, r.top() + 38.0), Align2::LEFT_CENTER, v, regular(14.5), TEXT);
+    };
+    small(ui, rows[0], tr("Name"), name);
+    small(ui, rows[1], tr("Location"), location);
+    let fb = Rect::from_center_size(pos2(rows[1].right() - 30.0, rows[1].center().y), vec2(28.0, 28.0));
+    let enabled = dir.is_some();
+    let resp = ui.interact(fb, Id::new("open-folder"), if enabled { Sense::click() } else { Sense::hover() });
+    icon(ui, fb.center(), ic::FOLDER_OPEN, 17.0, if enabled && resp.hovered() { TEXT } else { Color32::from_white_alpha(if enabled { 160 } else { 50 }) });
+    if resp.on_hover_text(tr("Open the folder")).clicked() {
+        if let Some(d) = dir {
+            open_with_system(d);
+        }
+    }
+    small(ui, rows[2], label, value);
 }
 
 /// The sign of a recording in the corner of its small picture.
