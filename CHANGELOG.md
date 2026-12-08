@@ -1,6 +1,22 @@
 # Changelog
 
-<!-- last-commit: cc7c03e578c2b765125afe0363214e5bb629906d -->
+<!-- last-commit: c5d571778b0b3a815aaf93377540bdb84ac081d0 -->
+
+## 0.10.0 — 2026-12-08
+
+### New
+- Linux: **Screen recording**. **Record the Screen…** in the menu of the screenshot button, and a button of its own on the start screen, records a screen or a window into an MP4 file. The system asks what to share, Skrinchik gets out of the way, and opened again it shows the time and **Stop**. The H.264 codec is the OpenH264 library, which Skrinchik downloads from Cisco on the first recording and which can be removed in **Preferences**.
+- Linux: a recording opens in Skrinchik as soon as it is stopped, where a screenshot would be, with its time line under it: `Space` plays and pauses, the arrow keys go a picture at a time and five seconds with `Shift`. **Open File** and dropping a file on the window open recordings made with Skrinchik too.
+- Linux: **Cutting a recording**: drag the ends of the green strip on the time line (or press `I` and `O`) to cut off the start and the end, cut it in two with the scissors (`S`) and take a piece out with `Delete`. `Ctrl+Z` goes back on any of it.
+- Linux: **Drawing over a recording** with the tools of a screenshot: the pen, texts, lines, arrows, rectangles, ovals, the highlighter, numbered marks and censor blocks, which pixelate what the recording shows under them as it plays. Every shape has a blue strip on the time line that says when it is seen; strips are dragged, cut and deleted, and lie in rows when shapes are seen together. The bin at the right of the bottom row takes all of them away at once.
+- Linux: **Crop** sets the frame that is kept of a recording, and the button beside it plays a part from half to four times as fast.
+- Linux: the button with the pointer shines a light on the mouse pointer in a part of a recording, or shows the picture 1.5, 2 or 3 times larger around it, following the pointer smoothly. What is drawn over the recording stays on its place in the picture and gets larger with it. This needs a recording made with this version.
+- Linux: the time line of a recording can be drawn longer, down to a mark for every single picture, with the two magnifying glasses in the bottom row or `Ctrl` and the mouse wheel over it; a bar under it moves along the line.
+- Linux: **Save**, the blue button at the bottom of the side panel, asks where to and writes what is left of a recording, with what is drawn on it, into a new MP4 file. **Export** beside it makes a GIF (at its size or three quarters, a half or a third of it) or a smaller copy, hands the picture on the screen to the editor as a screenshot (**Frame to the Editor**), or opens the file in another program or its folder.
+- Linux: recordings are kept in the **History** like screenshots, marked with a play sign, and open again as they were left: their parts, notes, frame and paces. A recording made in Skrinchik is stored with its project, and deleting it from the history deletes its file too. Beside a recording the side panel shows its file, folder, size and length, and the history.
+- A row of the history in the side panel can be deleted: its bin asks **Delete from the history?** in place of its name.
+- New screenshots and recordings are named with the day and the time: "Screenshot 2026-12-08-10-07-30", "Recording 2026-12-08-09-45-55".
+- A censor block on a screenshot shows its squares while it is being drawn, as they will come out.
 
 ## 0.9.0 — 2026-12-07
 
