@@ -62,6 +62,8 @@ pub struct State {
     /// What was done to the recording that has just left the window and was not handed over
     /// to be kept yet: which recording it was, and its `project.json`.
     parting: Option<(u64, String)>,
+    /// A window of the program is over the recording: the keys are that window's.
+    under: bool,
 }
 
 /// What is done to a recording: the parts of it that are kept and how fast each is played,
@@ -686,6 +688,12 @@ impl State {
         given
     }
 
+    /// Says whether a window of the program is over the recording: the keys are that
+    /// window's then, and none of them does anything to the recording.
+    pub fn under(&mut self, on: bool) {
+        self.under = on;
+    }
+
     /// Says whether the editor is setting the frame: the keys are its own then.
     pub fn framing(&mut self, on: bool) {
         if let Some(sh) = self.showing.as_mut() {
@@ -1214,7 +1222,7 @@ impl State {
         let (mut start_here, mut end_here) = (false, false);
         // while the frame of the pictures is being set, the keys are the editor's
         let framing = sh.framing;
-        if !ctx.text_edit_focused() && !framing {
+        if !ctx.text_edit_focused() && !framing && !self.under {
             // a key with Ctrl is taken before the same key without, and with Shift before
             // without: the plainer one would answer to both
             let (plain, command, shift) = (Modifiers::NONE, Modifiers::COMMAND, Modifiers::SHIFT);

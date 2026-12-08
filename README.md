@@ -159,7 +159,11 @@ The name is the Russian diminutive of "screenshot".
   again as it was left. Beside a recording the side panel has the same list, and what the
   file of the recording is (its name, its folder, the size of its pictures, its length and
   how large it is): a click goes on to another recording or back to a picture, and Ctrl+H
-  opens the History window over the recording. The file itself stays where it was saved and is not copied; deleting
+  opens the History window over the recording. The buttons at the top of the panel are there
+  beside a recording too: opening a file, a screenshot (at once or after some seconds),
+  another recording of the screen and the menu, where only what lays a picture on the sheet
+  is grey; what is opened or taken takes the place of the recording, whose project is written
+  first. The file itself stays where it was saved and is not copied; deleting
   the recording from the history leaves the file alone, and a file that was moved or deleted
   cannot be opened from the history.
 - **Export** — save as PNG, JPEG or WebP, or copy to the clipboard.

@@ -105,6 +105,8 @@ impl State {
 
     pub fn framing(&mut self, _on: bool) {}
 
+    pub fn under(&mut self, _on: bool) {}
+
     pub fn speed(&self) -> Option<u32> {
         None
     }

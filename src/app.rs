@@ -859,9 +859,16 @@ impl App {
     /// Opens a picture in place of the open one. With `keep` it becomes a project of the
     /// history (the built-in sample does not).
     fn set_image(&mut self, img: RgbaImage, name: String, location: String, dir: Option<PathBuf>, keep: bool) {
-        // a picture takes the place of a recording, and of the picture put aside for it
-        self.video.close();
-        self.video_left();
+        // a picture takes the place of a recording, and of the picture put aside for it;
+        // what was done to the recording is written to its project first
+        if self.video.open() {
+            self.finish_text();
+            self.video_frame();
+            self.leave_video();
+        } else {
+            self.video.close();
+            self.video_left();
+        }
         if self.history_root.is_some() {
             // the picture it takes the place of stays in the history, with what was drawn on it
             self.leave_project();
@@ -902,7 +909,7 @@ impl App {
             self.to_watch = Some(p.to_path_buf());
             return;
         }
-        self.video.close();
+        // a recording on the screen gives way only to a picture that could be opened
         match image::open(p) {
             Ok(img) => {
                 let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| tr("Image").into());
@@ -1984,6 +1991,36 @@ impl App {
         self.video.framing(self.crop_mode.is_some());
     }
 
+    /// The keys while a window of the program is over a recording: Esc closes the window
+    /// (in the History window its question first), Ctrl+H the History window. Nothing else
+    /// is done here, and the recording under the window is told to leave the keys alone.
+    fn keys_over_video(&mut self, ctx: &egui::Context) {
+        let typing = ctx.text_edit_focused();
+        let (esc, again) = ctx.input_mut(|i| (i.key_pressed(Key::Escape), i.consume_key(egui::Modifiers::COMMAND, Key::H)));
+        if again && !typing && self.history_win.open {
+            return self.close_history();
+        }
+        if !esc {
+            return;
+        }
+        if typing {
+            // a field that is written in gives up the keys first, by itself
+            if self.models_win.open {
+                self.models_win.open = false;
+            }
+        } else if self.dialog.is_some() {
+            self.close_dialog();
+        } else if self.models_win.open {
+            self.models_win.open = false;
+        } else if self.history_win.open {
+            if self.history_win.confirm.take().is_none() {
+                self.close_history();
+            }
+        } else if self.snippet.open {
+            self.snippet.open = false;
+        }
+    }
+
     /// The keys of the tools while a recording is on the screen. They are looked at before
     /// the recording looks at the keys, and those that are used here are not left for it.
     /// The letters S, O and I are the recording's (cut here, end here, start here), so the
@@ -2011,6 +2048,17 @@ impl App {
         }
         if take(command, Key::H) {
             return self.open_history();
+        }
+        // what the panel and its menu offer beside a recording has its keys here too
+        if take(command, Key::O) {
+            return self.open_dialog();
+        }
+        if take(command, Key::A) {
+            return self.start_capture(ctx);
+        }
+        if take(command, Key::Comma) {
+            self.prefs_win.open = true;
+            return;
         }
         if take(command, Key::D) {
             self.duplicate_selected();
@@ -2081,10 +2129,11 @@ impl App {
     }
 
     fn start_recording(&mut self, ctx: &egui::Context) {
-        if self.countdown.is_some() || self.capture_rx.is_some() || self.picker.is_some() || self.video.open() {
+        if self.countdown.is_some() || self.capture_rx.is_some() || self.picker.is_some() || self.video.locked() {
             return;
         }
         self.pop = None;
+        self.video.pause();
         let name = trf("Recording {}", &[&clock_now()]);
         if let Some(event) = self.rec.start(ctx, &name) {
             self.record_event(ctx, event);
@@ -2147,9 +2196,10 @@ impl App {
     }
 
     fn start_capture(&mut self, ctx: &egui::Context) {
-        if self.countdown.is_some() || self.rec.open() || self.video.open() {
+        if self.countdown.is_some() || self.rec.open() || self.video.locked() {
             return;
         }
+        self.video.pause();
         let near = self.window_middle(ctx);
         self.capture_near(ctx, near);
     }
@@ -2159,10 +2209,11 @@ impl App {
     /// left: it goes out of the picture only when the time has come, as for a screenshot
     /// taken at once.
     fn start_countdown(&mut self, ctx: &egui::Context, secs: u64) {
-        if self.capture_rx.is_some() || self.picker.is_some() || self.countdown.is_some() || self.rec.open() || self.video.open() {
+        if self.capture_rx.is_some() || self.picker.is_some() || self.countdown.is_some() || self.rec.open() || self.video.locked() {
             return;
         }
         self.pop = None;
+        self.video.pause();
         let at = std::time::Instant::now() + std::time::Duration::from_secs(secs);
         let off = Arc::new(AtomicBool::new(false));
         self.countdown = Some(Countdown { at, near: self.window_middle(ctx), off: off.clone() });
@@ -2542,6 +2593,9 @@ impl App {
     // ------------------------------------------------------------ input
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        // a window of the program over a recording has the keys: the recording gets none
+        let over = self.countdown.is_some() || self.rec.open() || self.history_win.open || self.dialog.is_some() || self.models_win.open || self.prefs_win.open || self.snippet.open || self.update.open;
+        self.video.under(over);
         // while the seconds to a screenshot are counted, the keys do nothing but call it off
         if self.countdown.is_some() {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -2553,14 +2607,8 @@ impl App {
         // draw over a recording have theirs first
         if self.rec.open() || self.video.open() {
             if self.video.open() && !self.rec.open() {
-                if self.history_win.open {
-                    // the History window is over the recording: Esc takes back its question,
-                    // then closes it, and no key gets to the recording under it
-                    let (esc, again) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, Key::Escape), i.consume_key(egui::Modifiers::COMMAND, Key::H)));
-                    if again || (esc && self.history_win.confirm.take().is_none()) {
-                        self.close_history();
-                    }
-                    ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { .. })));
+                if over {
+                    self.keys_over_video(ctx);
                 } else {
                     self.video_keys(ctx);
                 }
@@ -3378,12 +3426,40 @@ impl App {
         let ctx = ui.ctx().clone();
         ui.painter().rect_filled(rect, CornerRadius::ZERO, SIDEBAR);
         ui.painter().vline(rect.right() - 0.5, rect.y_range(), Stroke::new(1.0, Color32::from_rgb(0x1d, 0x1d, 0x22)));
+        // header: the same beside a picture and beside a recording, which gives way to what
+        // is opened or taken from here; while a recording is being written it stays
+        let free = !self.video.locked();
+        self.drag_region(ui, Rect::from_min_max(pos2(rect.left() + 102.0, rect.top()), pos2(rect.right() - 46.0, rect.top() + HEADER_H)), "side-drag");
+        if round_icon_button(ui, Rect::from_center_size(rect.min + vec2(22.0, 22.0), vec2(34.0, 34.0)), Id::new("h-open"), ic::FOLDER_OPEN, 18.0, false, None, free)
+            .on_hover_text(tr("Open File (Ctrl+O)"))
+            .clicked()
+        {
+            self.open_dialog();
+        }
+        let shot = round_icon_button(ui, Rect::from_center_size(rect.min + vec2(62.0, 22.0), vec2(34.0, 34.0)), Id::new("h-shot"), ic::SELECTION_PLUS, 18.0, false, None, free);
+        if shot.clicked() {
+            self.start_capture(&ctx);
+        }
+        // the small arrow beside it: the same with a delay
+        let later = round_icon_button(ui, Rect::from_center_size(rect.min + vec2(90.0, 22.0), vec2(20.0, 20.0)), Id::new("h-shot-later"), ic::CARET_DOWN, 12.0, self.pop.map(|p| p.0) == Some(Pop::Shot), None, free);
+        if later.clicked() {
+            self.toggle_pop(Pop::Shot, shot.rect.left_bottom() + vec2(-18.0, 6.0));
+        }
+        if self.pop.is_none() {
+            shot.on_hover_text(tr("Take a Screenshot (Ctrl+A)"));
+            later.on_hover_text(tr("Take a Screenshot with a Delay"));
+        }
+        ui.painter().text(pos2(rect.left() + 150.0, rect.top() + 22.0), Align2::CENTER_CENTER, APP_NAME, bold(15.0), TEXT);
+        let mresp = round_icon_button(ui, Rect::from_center_size(rect.min + vec2(276.0, 22.0), vec2(34.0, 34.0)), Id::new("h-menu"), ic::LIST, 19.0, false, None, true);
+        if mresp.clicked() {
+            self.toggle_pop(Pop::Menu, mresp.rect.left_bottom() + vec2(-150.0, 6.0));
+        }
+
+
         // beside a recording the panel has the tools that draw over it, what its file is and
         // the history, to go on to another recording or to a picture; what is done with a
-        // picture only (opening one, its background) waits until the recording is closed
+        // picture only (its background, saving and copying it) waits until it is closed
         if self.video.open() {
-            self.drag_region(ui, Rect::from_min_max(rect.min, pos2(rect.right() - 1.0, rect.top() + HEADER_H)), "side-drag");
-            ui.painter().text(pos2(rect.left() + 150.0, rect.top() + 22.0), Align2::CENTER_CENTER, APP_NAME, bold(15.0), TEXT);
             let mid = Rect::from_min_max(pos2(rect.left(), rect.top() + HEADER_H), pos2(rect.right() - 1.0, rect.bottom()));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(mid).layout(egui::Layout::top_down(egui::Align::Min)));
             child.set_clip_rect(mid);
@@ -3405,33 +3481,6 @@ impl App {
             });
             return;
         }
-        // header
-        self.drag_region(ui, Rect::from_min_max(pos2(rect.left() + 102.0, rect.top()), pos2(rect.right() - 46.0, rect.top() + HEADER_H)), "side-drag");
-        if round_icon_button(ui, Rect::from_center_size(rect.min + vec2(22.0, 22.0), vec2(34.0, 34.0)), Id::new("h-open"), ic::FOLDER_OPEN, 18.0, false, None, true)
-            .on_hover_text(tr("Open File (Ctrl+O)"))
-            .clicked()
-        {
-            self.open_dialog();
-        }
-        let shot = round_icon_button(ui, Rect::from_center_size(rect.min + vec2(62.0, 22.0), vec2(34.0, 34.0)), Id::new("h-shot"), ic::SELECTION_PLUS, 18.0, false, None, true);
-        if shot.clicked() {
-            self.start_capture(&ctx);
-        }
-        // the small arrow beside it: the same with a delay
-        let later = round_icon_button(ui, Rect::from_center_size(rect.min + vec2(90.0, 22.0), vec2(20.0, 20.0)), Id::new("h-shot-later"), ic::CARET_DOWN, 12.0, self.pop.map(|p| p.0) == Some(Pop::Shot), None, true);
-        if later.clicked() {
-            self.toggle_pop(Pop::Shot, shot.rect.left_bottom() + vec2(-18.0, 6.0));
-        }
-        if self.pop.is_none() {
-            shot.on_hover_text(tr("Take a Screenshot (Ctrl+A)"));
-            later.on_hover_text(tr("Take a Screenshot with a Delay"));
-        }
-        ui.painter().text(pos2(rect.left() + 150.0, rect.top() + 22.0), Align2::CENTER_CENTER, APP_NAME, bold(15.0), TEXT);
-        let mresp = round_icon_button(ui, Rect::from_center_size(rect.min + vec2(276.0, 22.0), vec2(34.0, 34.0)), Id::new("h-menu"), ic::LIST, 19.0, false, None, true);
-        if mresp.clicked() {
-            self.toggle_pop(Pop::Menu, mresp.rect.left_bottom() + vec2(-150.0, 6.0));
-        }
-
         // scrolling middle
         let mid = Rect::from_min_max(pos2(rect.left(), rect.top() + HEADER_H), pos2(rect.right() - 1.0, rect.bottom() - BOTTOM_H));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(mid).layout(egui::Layout::top_down(egui::Align::Min)));
@@ -5365,11 +5414,13 @@ impl App {
                             (tr("About"), "", 5),
                         ];
                         ui.set_width(menu_width(ui, items.iter().map(|(label, key, _)| (*label, *key)), 0.0, 220.0));
+                        // a picture is not laid over a recording
+                        let film = self.video.open();
                         for (label, key, k) in items {
                             if k == 6 || k == 4 {
                                 ui.separator();
                             }
-                            if menu_item(ui, label, key) {
+                            if menu_item_enabled(ui, label, key, !(film && matches!(k, 1 | 3 | 8))) {
                                 close = true;
                                 match k {
                                     0 => self.open_dialog(),
@@ -6554,16 +6605,21 @@ fn menu_width<'a>(ui: &Ui, rows: impl Iterator<Item = (&'a str, &'a str)>, lead:
 }
 
 fn menu_item(ui: &mut Ui, label: &str, key: &str) -> bool {
+    menu_item_enabled(ui, label, key, true)
+}
+
+fn menu_item_enabled(ui: &mut Ui, label: &str, key: &str, enabled: bool) -> bool {
     let w = ui.available_width();
-    let (r, resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
-    if resp.hovered() {
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 32.0), if enabled { Sense::click() } else { Sense::hover() });
+    if enabled && resp.hovered() {
         ui.painter().rect_filled(r, CornerRadius::same(6), Color32::from_white_alpha(14));
     }
-    ui.painter().text(pos2(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER, label, regular(14.0), TEXT);
+    let fg = if enabled { TEXT } else { Color32::from_white_alpha(70) };
+    ui.painter().text(pos2(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER, label, regular(14.0), fg);
     if !key.is_empty() {
-        ui.painter().text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, key, regular(12.5), DIM);
+        ui.painter().text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, key, regular(12.5), if enabled { DIM } else { fg });
     }
-    resp.clicked()
+    enabled && resp.clicked()
 }
 
 /// The number of the round handle that turns a text, after the eight that change its box.
