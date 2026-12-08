@@ -8,6 +8,11 @@
 //! the settings file once a second and reads it again when it has changed, ending when the
 //! user has turned off everything it is there for.
 //!
+//! While a window records the screen the icon gets a red dot, a click on it stops the
+//! recording, and the menu starts with Stop Recording: the window says it records in a file
+//! of the data folder (see `instance`), which this process looks at twice a second, and is
+//! asked to stop the way a program started again asks it for a screenshot.
+//!
 //! Without a tray on the desktop (GNOME without the AppIndicator extension) the process stays
 //! and waits for one to appear: at login it may well start before the desktop's own tray.
 
@@ -209,6 +214,10 @@ struct Tray {
     /// name a file that is gone.
     exe: PathBuf,
     icons: Vec<ksni::Icon>,
+    /// The icon with the red dot of a recording.
+    recording_icons: Vec<ksni::Icon>,
+    /// A window records the screen.
+    recording: bool,
 }
 
 impl Tray {
@@ -216,22 +225,66 @@ impl Tray {
         spawn(&self.exe, &["--capture"]);
     }
 
+    /// A click on the icon: stops the recording that goes on, else takes a screenshot.
+    fn click(&self) {
+        if self.recording {
+            stop_recording();
+        } else {
+            self.capture();
+        }
+    }
+
     fn open(&self) {
         spawn(&self.exe, &[]);
     }
 }
 
-/// The program's icon at the sizes trays draw, as ARGB in network byte order.
-fn tray_icons() -> Vec<ksni::Icon> {
+fn stop_recording() {
+    // the window answers at once; the icon changes when its file of the recording goes
+    crate::instance::stop_recording();
+}
+
+/// The program's icon at the sizes trays draw, as ARGB in network byte order; with a red dot
+/// in its lower right corner, ringed in white, for a recording.
+fn tray_icons(recording: bool) -> Vec<ksni::Icon> {
     let Ok(img) = image::load_from_memory(crate::ICON_PNG) else { return Vec::new() };
+    let img = img.to_rgba8();
     [22u32, 32, 48, 64]
         .into_iter()
         .map(|size| {
-            let small = image::imageops::resize(&img.to_rgba8(), size, size, image::imageops::FilterType::Triangle);
+            let mut small = image::imageops::resize(&img, size, size, image::imageops::FilterType::Triangle);
+            if recording {
+                red_dot(&mut small);
+            }
             let data = small.pixels().flat_map(|p| [p[3], p[0], p[1], p[2]]).collect();
             ksni::Icon { width: size as i32, height: size as i32, data }
         })
         .collect()
+}
+
+/// Lays the red dot of a recording over the lower right part of a square icon, with soft
+/// edges a pixel wide.
+fn red_dot(img: &mut image::RgbaImage) {
+    let size = img.width() as f32;
+    let (r, ring) = (size * 0.25, (size * 0.07).max(1.5));
+    let (cx, cy) = (size - r - ring, size - r - ring);
+    for (x, y, p) in img.enumerate_pixels_mut() {
+        let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+        // how much of the pixel the dot and its ring cover
+        let cover = |edge: f32| (edge - d + 0.5).clamp(0.0, 1.0);
+        let (outer, inner) = (cover(r + ring), cover(r));
+        if outer <= 0.0 {
+            continue;
+        }
+        let over = |base: [u8; 4], color: [u8; 3], a: f32| -> [u8; 4] {
+            let ba = base[3] as f32 / 255.0;
+            let oa = a + ba * (1.0 - a);
+            let mix = |c: u8, b: u8| if oa > 0.0 { ((c as f32 * a + b as f32 * ba * (1.0 - a)) / oa).round() as u8 } else { 0 };
+            [mix(color[0], base[0]), mix(color[1], base[1]), mix(color[2], base[2]), (oa * 255.0).round() as u8]
+        };
+        let ringed = over(p.0, [255, 255, 255], outer);
+        p.0 = over(ringed, [0xe5, 0x48, 0x4d], inner);
+    }
 }
 
 impl ksni::Tray for Tray {
@@ -244,34 +297,42 @@ impl ksni::Tray for Tray {
     }
 
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        self.icons.clone()
+        if self.recording { self.recording_icons.clone() } else { self.icons.clone() }
     }
 
     fn tool_tip(&self) -> ksni::ToolTip {
-        ksni::ToolTip { title: crate::APP_NAME.into(), description: crate::i18n::tr("Take a Screenshot").into(), ..Default::default() }
+        use crate::i18n::tr;
+        let about = if self.recording { tr("The Screen Is Being Recorded") } else { tr("Take a Screenshot") };
+        ksni::ToolTip { title: crate::APP_NAME.into(), description: about.into(), ..Default::default() }
     }
 
     /// A click on the icon (a double click with GNOME's extension, where one click opens the
     /// menu, which starts with the same thing).
     fn activate(&mut self, _x: i32, _y: i32) {
-        self.capture();
+        self.click();
     }
 
     /// The middle button; GNOME's extension passes it on at once, where a click with the
     /// left button opens the menu and only a double click activates.
     fn secondary_activate(&mut self, _x: i32, _y: i32) {
-        self.capture();
+        self.click();
     }
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use crate::i18n::tr;
         use ksni::menu::StandardItem;
-        vec![
+        let mut items = Vec::new();
+        if self.recording {
+            items.push(StandardItem { label: tr("Stop Recording").into(), icon_name: "media-playback-stop".into(), activate: Box::new(|_: &mut Tray| stop_recording()), ..Default::default() }.into());
+            items.push(ksni::MenuItem::Separator);
+        }
+        items.extend([
             StandardItem { label: tr("Take a Screenshot").into(), activate: Box::new(|t: &mut Tray| t.capture()), ..Default::default() }.into(),
             StandardItem { label: tr("Open Skrinchik").into(), activate: Box::new(|t: &mut Tray| t.open()), ..Default::default() }.into(),
             ksni::MenuItem::Separator,
             StandardItem { label: tr("Quit").into(), activate: Box::new(|_: &mut Tray| quit()), ..Default::default() }.into(),
-        ]
+        ]);
+        items
     }
 
     /// No tray on the desktop: wait for one rather than end.
@@ -303,13 +364,20 @@ pub fn run() {
     // goes, and a process left behind would hold the lock against the next login's
     let Ok(bus) = zbus::blocking::Connection::session() else { return };
     let Ok(dbus) = zbus::blocking::fdo::DBusProxy::new(&bus) else { return };
-    let tray = Tray { exe, icons: tray_icons() };
+    let recording = crate::instance::recording();
+    let tray = Tray { exe, icons: tray_icons(false), recording_icons: tray_icons(true), recording };
     let Ok(handle) = tray.assume_sni_available(true).spawn() else { return };
     let mut seen = settings_changed_at();
+    let mut was_recording = recording;
     for tick in 1u64.. {
-        std::thread::sleep(Duration::from_secs(1));
-        if handle.is_closed() || (tick % 5 == 0 && dbus.get_id().is_err()) {
+        std::thread::sleep(Duration::from_millis(500));
+        if handle.is_closed() || (tick % 10 == 0 && dbus.get_id().is_err()) {
             return;
+        }
+        let recording = crate::instance::recording();
+        if recording != was_recording {
+            was_recording = recording;
+            handle.update(|t| t.recording = recording);
         }
         let now = settings_changed_at();
         if now == seen {
@@ -420,7 +488,7 @@ mod tests {
 
     #[test]
     fn the_tray_icon_is_given_at_the_usual_sizes_as_argb() {
-        let icons = tray_icons();
+        let icons = tray_icons(false);
         assert_eq!(icons.iter().map(|i| i.width).collect::<Vec<_>>(), [22, 32, 48, 64]);
         for i in &icons {
             assert_eq!(i.data.len(), (i.width * i.height * 4) as usize);
@@ -430,5 +498,24 @@ mod tests {
         let big = &icons[3];
         let middle = ((32 * 64 + 32) * 4) as usize;
         assert_eq!(big.data[middle], 255, "the middle of the tile is opaque");
+    }
+
+    #[test]
+    fn a_recording_puts_a_red_dot_in_the_lower_right_corner_of_the_tray_icon() {
+        let (plain, rec) = (tray_icons(false), tray_icons(true));
+        for (p, r) in plain.iter().zip(&rec) {
+            let w = p.width as usize;
+            let at = |icon: &ksni::Icon, x: usize, y: usize| icon.data[(y * w + x) * 4..(y * w + x) * 4 + 4].to_vec();
+            // the top left is as it was
+            assert_eq!(at(p, w / 4, w / 4), at(r, w / 4, w / 4), "size {w}");
+            // the middle of the dot is opaque red: alpha, red, green, blue
+            let c = (w as f32 - w as f32 * 0.25 - (w as f32 * 0.07).max(1.5)) as usize;
+            assert_eq!(at(r, c, c), [255, 0xe5, 0x48, 0x4d], "size {w}");
+        }
+        // the largest, to look at
+        let big = &rec[3];
+        let rgba: Vec<u8> = big.data.chunks(4).flat_map(|p| [p[1], p[2], p[3], p[0]]).collect();
+        std::fs::create_dir_all("shots").unwrap();
+        image::RgbaImage::from_raw(64, 64, rgba).unwrap().save("shots/test-tray-recording.png").unwrap();
     }
 }

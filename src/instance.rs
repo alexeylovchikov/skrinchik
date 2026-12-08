@@ -9,6 +9,10 @@
 //! that is busy (recording the screen, counting down to a screenshot, writing a recording)
 //! says no, and so does no answer in time: the program then opens a window of its own, as it
 //! does when no window answers at all.
+//!
+//! A window that records the screen also writes its port and secret, with its process
+//! number, into the file `recording`, for as long as the recording goes on: the tray icon
+//! shows the recording from it and asks that very window to stop it.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -22,6 +26,7 @@ pub const SETTING: &str = "one_window";
 /// program starting itself again after an update, while the old window is still there.
 pub const NEW_WINDOW: &str = "--new-window";
 const FILE: &str = "instance";
+const RECORDING_FILE: &str = "recording";
 /// How long a program that was started waits for the window to answer. The window does not
 /// take on what it is asked once that time is over: the program has opened its own by then.
 const WAIT: Duration = Duration::from_secs(3);
@@ -36,6 +41,8 @@ pub enum Ask {
     Open(PathBuf),
     /// Only come to the front.
     Show,
+    /// Stop the recording of the screen that is going on.
+    StopRecording,
 }
 
 impl Ask {
@@ -46,6 +53,7 @@ impl Ask {
             // a name with a line break in it would not fit on one line
             Ask::Open(path) => format!("open {}", path.to_str().filter(|p| !p.contains(['\n', '\r']))?),
             Ask::Show => "show".into(),
+            Ask::StopRecording => "stop-recording".into(),
         })
     }
 
@@ -56,6 +64,7 @@ impl Ask {
             "capture" => crate::picker::parse_region(rest).map(|a| Ask::Capture(Some(a))),
             "open" if !rest.is_empty() => Some(Ask::Open(PathBuf::from(rest))),
             "show" if rest.is_empty() => Some(Ask::Show),
+            "stop-recording" if rest.is_empty() => Some(Ask::StopRecording),
             _ => None,
         }
     }
@@ -82,7 +91,8 @@ pub fn hand_over(ask: &Ask) -> bool {
 
 fn hand_over_to(file: &Path, ask: &Ask) -> bool {
     let (Ok(text), Some(line)) = (std::fs::read_to_string(file), ask.line()) else { return false };
-    let Some((port, secret)) = text.trim().split_once(' ').and_then(|(p, s)| Some((p.parse::<u16>().ok()?, s))) else { return false };
+    // the file of a recording has the process number on a second line
+    let Some((port, secret)) = text.lines().next().unwrap_or("").trim().split_once(' ').and_then(|(p, s)| Some((p.parse::<u16>().ok()?, s))) else { return false };
     let at = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let Ok(mut stream) = TcpStream::connect_timeout(&at, Duration::from_millis(500)) else { return false };
     let _ = stream.set_read_timeout(Some(WAIT));
@@ -119,6 +129,8 @@ pub struct Listener {
     asked: mpsc::Receiver<Asked>,
     file: PathBuf,
     mine: String,
+    /// Whether this window has said in the file of a recording that it records.
+    recording: bool,
 }
 
 impl Listener {
@@ -126,15 +138,72 @@ impl Listener {
     pub fn take(&self) -> Option<Asked> {
         self.asked.try_recv().ok()
     }
+
+    fn recording_file(&self) -> PathBuf {
+        self.file.with_file_name(RECORDING_FILE)
+    }
+
+    /// Says whether this window records the screen, writing or taking away the file of a
+    /// recording when that changes.
+    pub fn set_recording(&mut self, on: bool) {
+        if on == self.recording {
+            return;
+        }
+        self.recording = on;
+        let file = self.recording_file();
+        if on {
+            let _ = write_private(&file, &format!("{}\n{}\n", self.mine, std::process::id()));
+        } else {
+            self.drop_recording_file();
+        }
+    }
+
+    fn drop_recording_file(&self) {
+        let file = self.recording_file();
+        // only if it is this window's
+        if std::fs::read_to_string(&file).is_ok_and(|t| t.lines().next() == Some(self.mine.as_str())) {
+            let _ = std::fs::remove_file(&file);
+        }
+    }
 }
 
 impl Drop for Listener {
     fn drop(&mut self) {
+        self.drop_recording_file();
         // only if no window started later has written its own there
         if std::fs::read_to_string(&self.file).is_ok_and(|t| t.trim() == self.mine) {
             let _ = std::fs::remove_file(&self.file);
         }
     }
+}
+
+/// Whether a window records the screen now: the file of a recording is there, and the
+/// process that wrote it is still running (a window that crashed leaves it behind).
+pub fn recording() -> bool {
+    file().is_some_and(|f| recording_in(&f.with_file_name(RECORDING_FILE)))
+}
+
+fn recording_in(file: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(file) else { return false };
+    let Some(pid) = text.lines().nth(1).and_then(|l| l.trim().parse::<u32>().ok()) else { return false };
+    process_runs(pid)
+}
+
+fn process_runs(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/proc").join(pid.to_string()).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Asks the window that records the screen to stop. True if it did.
+pub fn stop_recording() -> bool {
+    file().is_some_and(|f| hand_over_to(&f.with_file_name(RECORDING_FILE), &Ask::StopRecording))
 }
 
 /// A secret no other program can guess: 128 bits the system made up for this process.
@@ -173,7 +242,7 @@ fn listen_at(file: &Path, wake: impl Fn() + Send + 'static) -> Option<Listener> 
             }
         })
         .ok()?;
-    Some(Listener { asked, file: file.to_path_buf(), mine })
+    Some(Listener { asked, file: file.to_path_buf(), mine, recording: false })
 }
 
 /// One program that connected. An error only when the window is gone.
@@ -232,7 +301,7 @@ mod tests {
 
     #[test]
     fn what_is_asked_goes_on_one_line_and_comes_back_the_same() {
-        for ask in [Ask::Capture(None), Ask::Capture(Some([-10, 20, 300, 400])), Ask::Open(PathBuf::from("/tmp/Снимок экрана 1.png")), Ask::Show] {
+        for ask in [Ask::Capture(None), Ask::Capture(Some([-10, 20, 300, 400])), Ask::Open(PathBuf::from("/tmp/Снимок экрана 1.png")), Ask::Show, Ask::StopRecording] {
             assert_eq!(Ask::parse(&ask.line().unwrap()), Some(ask));
         }
         assert_eq!(Ask::Open(PathBuf::from("a\nb")).line(), None);
@@ -308,6 +377,39 @@ mod tests {
         let listener = listen_at(&file, || {}).unwrap();
         let (took, _) = ask_window(&file, &listener, Ask::Show, |_| true);
         assert!(took);
+    }
+
+    #[test]
+    fn the_window_that_records_is_found_and_asked_to_stop_even_when_another_window_opened_later() {
+        let file = temp("rec");
+        let mut recorder = listen_at(&file, || {}).unwrap();
+        let rec_file = file.with_file_name(RECORDING_FILE);
+        assert!(!recording_in(&rec_file));
+        recorder.set_recording(true);
+        assert!(recording_in(&rec_file));
+        // a window opened later takes the file of the open window, not that of the recording
+        let later = listen_at(&file, || {}).unwrap();
+        let (took, seen) = ask_window(&rec_file, &recorder, Ask::StopRecording, |_| true);
+        assert!(took && seen == Some(Ask::StopRecording));
+        assert!(later.take().is_none());
+        recorder.set_recording(false);
+        assert!(!rec_file.exists() && !recording_in(&rec_file));
+        // gone while recording, the window takes the file with it
+        recorder.set_recording(true);
+        drop(recorder);
+        assert!(!rec_file.exists());
+    }
+
+    #[test]
+    fn a_recording_file_left_by_a_process_that_is_gone_is_no_recording() {
+        let file = temp("rec-stale").with_file_name(RECORDING_FILE);
+        std::fs::write(&file, "1 00\n").unwrap();
+        assert!(!recording_in(&file), "no process number");
+        // process numbers on Linux stop well below this
+        std::fs::write(&file, "1 00\n999999999\n").unwrap();
+        assert!(!recording_in(&file));
+        std::fs::write(&file, format!("1 00\n{}\n", std::process::id())).unwrap();
+        assert!(recording_in(&file));
     }
 
     #[test]

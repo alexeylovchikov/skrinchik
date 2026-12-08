@@ -104,6 +104,22 @@ impl State {
         self.recording.is_some()
     }
 
+    /// The screen is being recorded: shared and not yet being saved.
+    pub fn recording_now(&self) -> bool {
+        self.recording.as_ref().is_some_and(|r| matches!(r.status.phase(), Phase::Settling | Phase::Recording))
+    }
+
+    /// Stops the recording that goes on, as the Stop button does. False when there is none.
+    pub fn stop(&mut self) -> bool {
+        match &self.recording {
+            Some(r) if self.recording_now() => {
+                r.stop();
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// One of the windows of the recording is shown.
     pub fn open(&self) -> bool {
         self.active() || self.shown.is_some() || !matches!(self.view, View::Nothing)

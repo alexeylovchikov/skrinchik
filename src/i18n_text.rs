@@ -420,6 +420,8 @@ pub const TEXTS: &[[&str; 3]] = &[
 
     // ------------------------------------------------------------ the tray and the screen picker
     ["Open Skrinchik", "Открыть Skrinchik", "Skrinchik ашу"],
+    ["Stop Recording", "Остановить запись", "Жазуды тоқтату"],
+    ["The Screen Is Being Recorded", "Идёт запись экрана", "Экран жазылып жатыр"],
     ["Selection", "Область", "Аймақ"],
     ["Screen", "Экран", "Экран"],
     ["Window", "Окно", "Терезе"],

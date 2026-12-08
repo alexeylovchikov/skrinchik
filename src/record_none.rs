@@ -18,6 +18,14 @@ pub enum Event {
 }
 
 impl State {
+    pub fn recording_now(&self) -> bool {
+        false
+    }
+
+    pub fn stop(&mut self) -> bool {
+        false
+    }
+
     pub fn open(&self) -> bool {
         false
     }

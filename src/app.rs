@@ -975,6 +975,8 @@ impl App {
                     }
                     true
                 }
+                // from the tray icon
+                Ask::StopRecording => self.rec.stop(),
             };
             asked.answer(took);
         }
@@ -3221,6 +3223,11 @@ impl eframe::App for App {
             self.video_event(ctx, event);
         }
         self.take_asked(ctx);
+        // the tray icon shows a recording that goes on and can stop it
+        let recording = self.rec.recording_now();
+        if let Some(listener) = &mut self.instance {
+            listener.set_recording(recording);
+        }
         let event = self.video.poll(ctx, self.rec.open());
         self.video_event(ctx, event);
         if self.countdown.as_ref().is_some_and(|c| std::time::Instant::now() >= c.at) {
