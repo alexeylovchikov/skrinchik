@@ -43,7 +43,6 @@ enum View {
     DownloadFailed(String),
     /// Cisco's licence; `true` when it was opened from the question, to go back to it.
     License(bool),
-    Saved { path: PathBuf, millis: u64, bytes: u64, problem: Option<String> },
     Failed(String),
 }
 
@@ -115,16 +114,17 @@ impl State {
         self.active() || matches!(self.view, View::Downloading(..))
     }
 
-    /// Starts a recording into a new file named `name` in the folder for videos, after asking
-    /// for the codec if it is not there yet.
-    pub fn start(&mut self, ctx: &egui::Context, name: &str) -> Option<Event> {
+    /// Starts a recording into a new file named `name` in `dir`, which is made if it is not
+    /// there (the folder of its project in the history), or in the folder for videos when
+    /// none is given, after asking for the codec if it is not there yet.
+    pub fn start(&mut self, ctx: &egui::Context, name: &str, dir: Option<&Path>) -> Option<Event> {
         if self.open() {
             return None;
         }
         if !codec::available() {
             return Some(Event::Toast(tr("There is no video codec for this kind of computer, so the screen cannot be recorded").into()));
         }
-        let Some(dir) = videos_dir() else { return Some(Event::Toast(tr("There is no folder to save the recording in").into())) };
+        let Some(dir) = dir.map(Path::to_path_buf).or_else(videos_dir) else { return Some(Event::Toast(tr("There is no folder to save the recording in").into())) };
         let path = free_path(&dir, name);
         if codec::installed() {
             self.begin(ctx, path);
@@ -138,6 +138,11 @@ impl State {
     fn begin(&mut self, ctx: &egui::Context, path: PathBuf) {
         self.view = View::Nothing;
         self.out_of_the_way = false;
+        // the folder of a new project is made for its recording; if it cannot be, the
+        // recording says so itself when it finds no place for its file
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
         let ctx = ctx.clone();
         self.recording = Some(record::start(path, move || ctx.request_repaint()));
     }
@@ -209,11 +214,15 @@ impl State {
             Err(mpsc::TryRecvError::Disconnected) => Outcome::Failed(tr("The recording stopped unexpectedly").into()),
         };
         self.recording = None;
-        if let Outcome::Saved { path, .. } = &outcome {
-            events.push(Event::Made(path.clone()));
-        }
         self.view = match outcome {
-            Outcome::Saved { path, millis, bytes, problem } => View::Saved { path, millis, bytes, problem },
+            // the recording is opened at once, as a screenshot is, to be looked at and
+            // worked on; if it came out short of what was recorded, that is said beside it
+            Outcome::Saved { path, problem, .. } => {
+                events.push(Event::Made(path.clone()));
+                events.push(Event::Play(path));
+                events.extend(problem.map(Event::Toast));
+                View::Nothing
+            }
             Outcome::Cancelled => View::Nothing,
             Outcome::Failed(why) => View::Failed(why),
         };
@@ -235,8 +244,6 @@ impl State {
             "starting" => self.shown = Some((Phase::Starting, 0, 0)),
             "going" => self.shown = Some((Phase::Recording, 83_000, 4_600_000)),
             "saving" => self.shown = Some((Phase::Saving, 83_000, 4_600_000)),
-            "saved" => self.view = View::Saved { path: sample(), millis: 83_000, bytes: 4_600_000, problem: None },
-            "saved-short" => self.view = View::Saved { path: sample(), millis: 83_000, bytes: 4_600_000, problem: Some(trf("Couldn't write the recording: {}", &[&"No space left on device (os error 28)"])) },
             "failed" => self.view = View::Failed(trf("The system didn't share the screen: {}", &[&"org.freedesktop.portal.Desktop: no such interface"])),
             _ => {}
         }
@@ -263,7 +270,7 @@ impl State {
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let w = (full.width() - 40.0).min(520.0);
         let mut next: Option<View> = None;
-        let (mut download, mut event) = (false, None);
+        let mut download = false;
         egui::Area::new(Id::new("record")).order(egui::Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(&ctx, |ui| {
             frame().show(ui, |ui| {
                 ui.set_width(w);
@@ -333,33 +340,6 @@ impl State {
                             next = Some(if *back { View::Ask } else { View::Nothing });
                         }
                     }
-                    View::Saved { path, millis, bytes, problem } => {
-                        let mut close = header(ui, tr("Recording Saved")) || esc;
-                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                        say(ui, &name, 14.5, TEXT);
-                        let folder = path.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-                        say(ui, &format!("{}  ·  {}  ·  {}", clock(*millis), human_size(*bytes), folder), 13.0, DIM);
-                        if let Some(why) = problem {
-                            ui.add_space(4.0);
-                            say(ui, why, 13.5, WARN);
-                        }
-                        ui.add_space(12.0);
-                        ui.horizontal(|ui| {
-                            if button(ui, tr("Play"), true) {
-                                event = Some(Event::Play(path.clone()));
-                                close = true;
-                            }
-                            if button(ui, tr("Show in Folder"), false) {
-                                if let Some(dir) = path.parent() {
-                                    crate::app::open_with_system(dir);
-                                }
-                            }
-                            close |= button(ui, tr("Close"), false);
-                        });
-                        if close {
-                            next = Some(View::Nothing);
-                        }
-                    }
                     View::Failed(why) => {
                         let mut close = header(ui, tr("The Screen Was Not Recorded")) || esc;
                         say(ui, why, 14.0, TEXT);
@@ -380,7 +360,9 @@ impl State {
             }
             self.view = v;
         }
-        event
+        // nothing is asked of the program from these windows: what a recording that was made
+        // asks for comes from `poll`
+        None
     }
 
     /// The notice over the whole window while a recording goes on; true when Stop is pressed.

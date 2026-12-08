@@ -17,6 +17,11 @@ pub enum Event {
     ComeBack,
 }
 
+/// The folder what is made of a recording is offered to be saved in.
+pub fn videos_dir() -> Option<std::path::PathBuf> {
+    None
+}
+
 impl State {
     pub fn open(&self) -> bool {
         false
@@ -26,7 +31,7 @@ impl State {
         false
     }
 
-    pub fn start(&mut self, _ctx: &egui::Context, _name: &str) -> Option<Event> {
+    pub fn start(&mut self, _ctx: &egui::Context, _name: &str, _dir: Option<&std::path::Path>) -> Option<Event> {
         None
     }
 

@@ -39,12 +39,12 @@ The name is the Russian diminutive of "screenshot".
   The window counts the seconds down and gets out of the picture by itself; Esc or Cancel
   calls the screenshot off.
 - **Screen recording** (Linux) — **Record the Screen…** in the same menu records a screen or
-  a window into an MP4 file (H.264, up to 30 pictures a second, without sound) in the folder
-  for videos. The system asks what to share; the window then gets out of the way and, when
+  a window into an MP4 file (H.264, up to 30 pictures a second, without sound), which is
+  kept in the history as a screenshot is. The system asks what to share; the window then gets out of the way and, when
   it is opened again, shows the time and a Stop button. Stopping the sharing in the system's
   panel ends the recording too. A recording cut short by a crash still plays up to its last
-  two seconds. **Play** opens the recording in the program itself, and so does opening or
-  dropping its file: play and stop with Space, go along the time line with the mouse, a
+  two seconds. When it is stopped, the recording is opened in the program itself at once,
+  and so does opening or dropping the file of a recording: play and stop with Space, go along the time line with the mouse, a
   picture at a time with ← and →, five seconds with Shift. The recording is shown where a
   screenshot would be, and under it lies its time line with the recording as a green strip.
   Drag the ends of the strip to cut the start and the end off (or press I and O at the
@@ -163,9 +163,12 @@ The name is the Russian diminutive of "screenshot".
   beside a recording too: opening a file, a screenshot (at once or after some seconds),
   another recording of the screen and the menu, where only what lays a picture on the sheet
   is grey; what is opened or taken takes the place of the recording, whose project is written
-  first. The file itself stays where it was saved and is not copied; deleting
-  the recording from the history leaves the file alone, and a file that was moved or deleted
-  cannot be opened from the history.
+  first. A recording made here lies in the folder of its project, as the picture of a
+  screenshot does (**Save** asks where what is made of it goes, and offers the folder for
+  videos): it is deleted with its project, also when the project is among the oldest beyond
+  those that are kept. A recording opened from a file of its own stays where that file is and
+  is not copied; deleting it from the history leaves the file alone, and a file that was
+  moved or deleted cannot be opened from the history.
 - **Export** — save as PNG, JPEG or WebP, or copy to the clipboard.
 
 ## Requirements

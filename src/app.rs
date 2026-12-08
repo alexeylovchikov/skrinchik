@@ -350,6 +350,9 @@ pub struct App {
     history_win: HistoryWin,
     /// The project whose row in the side panel asks whether it is to be deleted.
     history_ask: Option<String>,
+    /// The recording that is being started or made: its project and its file, which lies
+    /// in the folder of the project as the pictures of a screenshot do.
+    film_coming: Option<(String, PathBuf)>,
     /// The undo steps of the last few projects left in this window, for coming back to them.
     undo_stash: Vec<(String, Vec<Snapshot>, Vec<Snapshot>)>,
     /// The last writing to the history failed, and the user has been told.
@@ -536,6 +539,7 @@ impl App {
             cards: HashMap::new(),
             history_win: HistoryWin::default(),
             history_ask: None,
+            film_coming: None,
             undo_stash: Vec::new(),
             history_failed: false,
             was_focused: true,
@@ -1473,14 +1477,18 @@ impl App {
     /// A recording that has just been made is in the history at once, as a picture that is
     /// taken is: its project says where the file lies and nothing else yet.
     fn film_made(&mut self, path: &std::path::Path) {
+        // its project is there since it began, when its file lies in the history
+        let coming = self.film_coming.take_if(|(_, of)| of == path || of.parent() == path.parent()).map(|(id, _)| id);
         let (Some(root), Some(saver)) = (self.history_root.as_ref(), self.saver.as_ref()) else { return };
-        if history::recording_of(root, path).is_some() {
+        if coming.is_none() && history::recording_of(root, path).is_some() {
             return;
         }
-        let id = history::new_id(history::now());
+        let id = coming.unwrap_or_else(|| history::new_id(history::now()));
         let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let thumb = crate::video_view::first_picture(path).map(|img| history::small_of(&img));
         saver.keep(history::Reel { dir: root.join(&id), id, manifest: Some(history::reel_manifest(&name, path, "null")), thumb });
+        // it is found by its file from here on: opened at once, it is this project
+        saver.flush();
     }
 
     /// Hands what was done to the recording over to be written to its project: what has
@@ -2129,15 +2137,44 @@ impl App {
     }
 
     fn start_recording(&mut self, ctx: &egui::Context) {
-        if self.countdown.is_some() || self.capture_rx.is_some() || self.picker.is_some() || self.video.locked() {
+        if self.countdown.is_some() || self.capture_rx.is_some() || self.picker.is_some() || self.video.locked() || self.rec.open() {
             return;
         }
         self.pop = None;
         self.video.pause();
         let name = trf("Recording {}", &[&clock_now()]);
-        if let Some(event) = self.rec.start(ctx, &name) {
+        // the recording is kept as a screenshot is: its file lies in the folder of a project
+        // of the history, made for it; with no history it goes to the folder for videos
+        let coming = self.history_root.as_ref().filter(|_| self.saver.is_some()).map(|root| {
+            let id = history::new_id(history::now());
+            let path = root.join(&id).join(format!("{name}.mp4"));
+            (id, path)
+        });
+        let dir = coming.as_ref().and_then(|(_, path)| path.parent());
+        let event = self.rec.start(ctx, &name, dir);
+        self.film_coming = coming.filter(|_| self.rec.open());
+        if let Some(event) = event {
             self.record_event(ctx, event);
         }
+    }
+
+    /// The recording that was started is being made now: its project is in the history from
+    /// here on, so that a recording cut short by a crash is found there.
+    fn film_begun(&mut self) {
+        let (Some((id, path)), Some(root), Some(saver)) = (self.film_coming.as_ref(), self.history_root.as_ref(), self.saver.as_ref()) else { return };
+        let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        saver.keep(history::Reel { dir: root.join(id), id: id.clone(), manifest: Some(history::reel_manifest(&name, path, "null")), thumb: None });
+    }
+
+    /// The recording that was started came to nothing (it was called off, or failed): its
+    /// project goes, with what there is of its file.
+    fn film_dropped(&mut self) {
+        let (Some((id, _)), Some(root)) = (self.film_coming.take(), self.history_root.clone()) else { return };
+        if let Some(s) = &self.saver {
+            s.flush();
+        }
+        history::remove(&root, &id);
+        self.refresh_history();
     }
 
     fn record_event(&mut self, ctx: &egui::Context, event: crate::record_view::Event) {
@@ -2146,11 +2183,17 @@ impl App {
             Event::Toast(t) => self.show_toast(t),
             Event::Play(path) => self.to_watch = Some(path),
             Event::Made(path) => self.film_made(&path),
-            // a run that takes a picture of the window keeps it where it is, unless it is
-            // told to check just this (`SKRINCHIK_STEP_ASIDE`)
-            Event::StepAside if self.shot.is_none() || std::env::var_os("SKRINCHIK_STEP_ASIDE").is_some() => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
-            Event::StepAside => {}
+            Event::StepAside => {
+                self.film_begun();
+                // a run that takes a picture of the window keeps it where it is, unless it
+                // is told to check just this (`SKRINCHIK_STEP_ASIDE`)
+                if self.shot.is_none() || std::env::var_os("SKRINCHIK_STEP_ASIDE").is_some() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+            }
             Event::ComeBack => {
+                // a recording that was made has said so by now
+                self.film_dropped();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 ctx.request_repaint();
@@ -2164,6 +2207,12 @@ impl App {
         match event {
             // where what is left of the recording goes is asked as it is for a picture
             Some(Event::SaveAs { name, dir, export }) => {
+                // what is made of a recording that lies in the history is offered a place
+                // among the user's videos, not in the folder of its project
+                let dir = match (&dir, &self.history_root) {
+                    (Some(d), Some(root)) if d.starts_with(root) => crate::record_view::videos_dir(),
+                    _ => dir,
+                };
                 // a run that takes a picture of the window has nobody to answer: it is told
                 // the file with `SKRINCHIK_SAVE_AS`
                 let told = std::env::var_os("SKRINCHIK_SAVE_AS").map(PathBuf::from);
@@ -4073,8 +4122,11 @@ impl App {
     fn film_section(&mut self, ui: &mut Ui) {
         let Some((path, length, weight)) = self.video.about() else { return };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let dir = path.parent().filter(|d| d.is_dir());
-        let location = path.parent().map(|d| d.display().to_string()).unwrap_or_default();
+        // a recording made here lies in the history, as a screenshot does: it has no folder
+        // of its own to show until it is saved somewhere
+        let ours = self.history_root.as_ref().is_some_and(|root| path.starts_with(root));
+        let dir = path.parent().filter(|d| !ours && d.is_dir());
+        let location = if ours { tr("Screen Recording").to_string() } else { path.parent().map(|d| d.display().to_string()).unwrap_or_default() };
         let [w, h] = self.video.size().unwrap_or_default();
         let mut what = format!("{w}×{h}  ·  {length}");
         if weight > 0 {
@@ -4306,7 +4358,7 @@ impl App {
                 None => {
                     let clear = tr("Clear History");
                     let clear_w = if entries.is_empty() { 0.0 } else { wide(ui, clear) };
-                    let note = trf("The newest {} pictures and recordings are kept on this computer, with what is drawn on them. The file of a recording stays where it was saved.", &[&history::KEEP]);
+                    let note = trf("The newest {} pictures and recordings are kept on this computer, with what is drawn on them. A recording opened from a file of its own stays where that file is.", &[&history::KEEP]);
                     let galley = ui.painter().layout(note, regular(11.5), DIM, foot.width() - clear_w - 12.0);
                     ui.painter().galley(pos2(foot.left(), foot.center().y - galley.size().y / 2.0), galley, DIM);
                     if !entries.is_empty() && pill_button(ui, Rect::from_min_max(pos2(foot.right() - clear_w, foot.top()), foot.max), Id::new("history-clear"), clear, None, BTN, BTN_HOVER, 15.0).clicked() {
