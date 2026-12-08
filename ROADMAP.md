@@ -1,6 +1,6 @@
 # Roadmap
 
-What is left to do in Skrinchik, as of version 0.11.0 (08.12.2026). The order of the
+What is left to do in Skrinchik, as of version 0.12.0 (08.12.2026). The order of the
 sections is the order the work is planned in; what is already released is in
 [CHANGELOG.md](CHANGELOG.md).
 
@@ -35,7 +35,7 @@ The capture cannot be built or run from Linux: `wincap.rs` and the Windows parts
 
 ## 2. Sound in recordings
 
-Done, not yet released: on Windows the sound of the computer and the microphone, both on
+Released in version 0.12.0: on Windows the sound of the computer and the microphone, both on
 unless turned off in Preferences (with a list of the microphones to choose one from and a
 wave of what the chosen one hears), are read through WASAPI (`winsound.rs`),
 mixed and packed with Opus (`sound.rs`; libopus is built into the program) into a second
@@ -70,8 +70,16 @@ Still to do:
   wave; to try by hand: going somewhere while it plays, passing over what is cut out, a
   long recording, a device that is changed while it plays.
 - **Sound at another pace**: a part played at 0.5×–4× is silent in the saved file; its sound
-  would have to be made anew to last as long.
-- A way to mute a part, or the whole recording, before saving.
+  would have to be made anew to last as long. When a part is made faster, its sound should
+  first be made shorter by cutting out the pauses in it, so that the voice keeps its own
+  pace; only when the pauses are not enough is the rest of it played faster, and only as
+  much faster as is still needed.
+- **Work on the sound apart from the pictures**: a lane of the sound on the time line that
+  can be split, with a part of the sound taken out (or muted) while the pictures stay, and
+  a way to mute the whole recording before saving.
+- **Record a new sound in the editor**: speak over the recording again, from the
+  microphone, while it plays, in place of the sound of a part or of the whole of it, when
+  the voice has to be said anew or was recorded badly.
 - A device that is changed or unplugged while the screen is recorded is not followed: its
   sound is silent from there on.
 
