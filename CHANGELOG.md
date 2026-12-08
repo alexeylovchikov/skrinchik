@@ -1,6 +1,18 @@
 # Changelog
 
-<!-- last-commit: c5d571778b0b3a815aaf93377540bdb84ac081d0 -->
+<!-- last-commit: c2bfd6372e1714c8090142595083eeea881424dd -->
+
+## 0.11.0 — 2026-12-08
+
+### New
+- Windows: **Screen recording**. **Record the Screen…** opens a list of the screens and the open windows; a click on one starts the recording, and Skrinchik gets out of the way and is in none of the pictures. It needs Windows 10 version 1903 or later. The H.264 codec is the OpenH264 library, which Skrinchik downloads from Cisco on the first recording and which can be removed in **Preferences**.
+- Windows: a recording opens in Skrinchik as soon as it is stopped and is kept in the **History**, as on Linux: cut it, draw over it, crop it, play a part faster or slower, shine a light on the mouse pointer or show the picture larger around it, **Save** it and **Export** a GIF or a smaller copy.
+- Windows: while the screen is recorded the tray icon has a red dot, a click on it stops the recording, and its menu starts with **Stop Recording**; the window then comes back with the recording open. The menu of the icon also takes a screenshot after 3, 5 or 10 seconds and has **Record the Screen…**.
+- Linux: **Skrinchik runs in the background with an icon in the tray**, as on Windows. A click on the icon takes a screenshot (with the AppIndicator extension of GNOME a double click or the middle button), and its menu has **Take a Screenshot**, the same after 3, 5 or 10 seconds, **Record the Screen…**, **Open Skrinchik** and **Quit**. **Start at Login** in **Preferences** starts the icon when you log in. GNOME shows the icon only with the AppIndicator extension, and **Preferences** says so when the desktop has no tray.
+- Linux: while the screen is recorded the tray icon has a red dot, a click on it stops the recording, and its menu starts with **Stop Recording**; the window then comes back with the recording open.
+- **One window**: a new screenshot, a picture opened from the file manager and the program started again now open in the window that is already open, in place of a new window each time. **Open in One Window** in **Preferences** turns this off.
+- The window opens maximised when it was maximised as the program was last closed.
+- `--delay <seconds>` and `--record` on the command line take a screenshot after a delay and open **Record the Screen…**.
 
 ## 0.10.0 — 2026-12-08
 
