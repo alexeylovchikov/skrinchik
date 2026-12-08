@@ -213,7 +213,30 @@ fn process_runs(pid: u32) -> bool {
     {
         Path::new("/proc").join(pid.to_string()).exists()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if process.is_null() {
+                // a number no process has is refused as such; a process that may not be
+                // asked about is there all the same
+                return GetLastError() != ERROR_INVALID_PARAMETER;
+            }
+            // a process that has ended is still found for as long as anything holds it
+            let mut code = 0u32;
+            let runs = GetExitCodeProcess(process, &mut code) == 0 || code == STILL_ACTIVE as u32;
+            CloseHandle(process);
+            runs
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        // asks nothing of the process, only whether it may be sent a signal
+        i32::try_from(pid).is_ok_and(|pid| unsafe { libc::kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         true
@@ -427,7 +450,7 @@ mod tests {
         let file = temp("rec-stale").with_file_name(RECORDING_FILE);
         std::fs::write(&file, "1 00\n").unwrap();
         assert!(!recording_in(&file), "no process number");
-        // process numbers on Linux stop well below this
+        // process numbers stop well below this, and on Windows none is odd
         std::fs::write(&file, "1 00\n999999999\n").unwrap();
         assert!(!recording_in(&file));
         std::fs::write(&file, format!("1 00\n{}\n", std::process::id())).unwrap();
