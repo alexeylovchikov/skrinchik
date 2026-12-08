@@ -30,7 +30,7 @@ pub fn first_picture(_path: &Path) -> Option<image::RgbaImage> {
 pub enum Event {
     Toast(String),
     NeedsCodec,
-    ExportMenu(egui::Pos2),
+    ExportMenu,
     SpeedMenu(egui::Pos2),
     PointerMenu(egui::Pos2),
     Crop,
@@ -106,6 +106,12 @@ impl State {
     pub fn framing(&mut self, _on: bool) {}
 
     pub fn under(&mut self, _on: bool) {}
+
+    pub fn ask_save(&mut self) -> Option<Event> {
+        None
+    }
+
+    pub fn cancel_saving(&mut self) {}
 
     pub fn speed(&self) -> Option<u32> {
         None

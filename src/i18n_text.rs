@@ -185,7 +185,6 @@ pub const TEXTS: &[[&str; 3]] = &[
     ["Cut in Two Here (S)", "Разрезать здесь (S)", "Осы жерден екіге бөлу (S)"],
     ["Take the Part Out (Delete)", "Вырезать фрагмент (Delete)", "Бөлікті алып тастау (Delete)"],
     ["Remove the Note (Delete)", "Удалить пометку (Delete)", "Белгіні жою (Delete)"],
-    ["The changes are not saved: the Close button gives them up", "Изменения не сохранены: кнопка «Закрыть» отменит их", "Өзгерістер сақталмаған: «Жабу» батырмасы олардан бас тартады"],
     ["{} (Edited)", "{} (изменено)", "{} (өңделген)"],
     [
         "Draw on the picture: what is drawn is shown from there on, as long as its strip here is",
@@ -197,6 +196,7 @@ pub const TEXTS: &[[&str; 3]] = &[
     ["GIF image", "Изображение GIF", "GIF суреті"],
     ["Choose another name: the recording itself is read while the new file is written", "Выберите другое имя: сама запись читается, пока пишется новый файл", "Басқа атау таңдаңыз: жаңа файл жазылып жатқанда жазбаның өзі оқылады"],
     ["Export", "Экспорт", "Экспорт"],
+    ["Save the Recording (Ctrl+S)", "Сохранить запись (Ctrl+S)", "Жазбаны сақтау (Ctrl+S)"],
     ["Frame to the Editor", "Кадр в редактор", "Кадрды редакторға"],
     ["Speed of the Part", "Скорость части", "Бөліктің жылдамдығы"],
     ["Pointer: Highlight and Zoom", "Курсор: подсветка и увеличение", "Меңзер: бөлектеу және үлкейту"],

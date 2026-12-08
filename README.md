@@ -58,12 +58,14 @@ The name is the Russian diminutive of "screenshot".
   say when it is seen, cut it in two with the scissors, click on it and press Delete to take
   it out. Notes that are seen at the same time lie in rows one above the other, and a strip
   is dragged up or down to another row. While a note is on the screen its shape is moved and
-  changed as on a screenshot, and the shape that is clicked on has its strip marked. **Save**
+  changed as on a screenshot, and the shape that is clicked on has its strip marked; the bin
+  at the right of the bottom row takes all notes away at once. **Save**, the blue button at
+  the bottom of the side panel as for a screenshot,
   asks where to and writes what is left, with the notes drawn into the pictures, to a new
   file; the recording itself stays as it is, and stays open to be worked on further. **Crop**, beside the scissors, sets the frame that
   is kept of the pictures, and the button next to it plays a part faster or slower, from half
   to four times its pace. The button with the pointer shines a light on the mouse pointer in
-  a part, or shows the picture larger around it. **Export**, in the bottom row, makes a GIF of what is left, or a
+  a part, or shows the picture larger around it. **Export**, beside Save, makes a GIF of what is left, or a
   smaller copy of it, or hands the picture on the screen to the editor as a screenshot. See
   [Screen recording](#screen-recording).
 - **Backgrounds** — none, a solid colour, a gradient (linear, radial or conic) or an image,
@@ -446,8 +448,9 @@ the Editor** takes the picture on the screen, as large as it was recorded and wi
 that are on it drawn in, and opens it as a screenshot; it takes the place of the recording in
 the window, and the recording is one click away in the history, as it was left.
 
-**Save** asks where to and under which name, offering the folder of the recording, and writes
-what is left to that file. The recording stays open as it is, with its steps back, so that
+**Save** asks where to and under which name, offering the folder of the recording (the
+folder for videos when the recording lies in the history), and writes what is left to that
+file; a recording nothing was done to is written as it is. The recording stays open as it is, with its steps back, so that
 another file can be made of it after a change. What is done to a recording is not lost when
 it is closed without saving: it is kept with the recording in the history (see History
 above) and is there when the recording is opened again, from the history or from its file.

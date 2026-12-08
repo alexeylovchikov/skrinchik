@@ -350,6 +350,9 @@ pub struct App {
     history_win: HistoryWin,
     /// The project whose row in the side panel asks whether it is to be deleted.
     history_ask: Option<String>,
+    /// Where the list of what can be made of a recording opens: above its button at the
+    /// bottom of the side panel.
+    export_at: Pos2,
     /// The recording that is being started or made: its project and its file, which lies
     /// in the folder of the project as the pictures of a screenshot do.
     film_coming: Option<(String, PathBuf)>,
@@ -540,6 +543,7 @@ impl App {
             history_win: HistoryWin::default(),
             history_ask: None,
             film_coming: None,
+            export_at: Pos2::ZERO,
             undo_stash: Vec::new(),
             history_failed: false,
             was_focused: true,
@@ -2233,7 +2237,7 @@ impl App {
             Some(Event::Toast(t)) => self.show_toast(t),
             // the question about the codec; the recording is opened when it is answered
             Some(Event::NeedsCodec) => self.rec.ask_for_codec(),
-            Some(Event::ExportMenu(at)) => self.toggle_pop(Pop::Export, at),
+            Some(Event::ExportMenu) => self.toggle_pop(Pop::Export, self.export_at),
             Some(Event::SpeedMenu(at)) => self.toggle_pop(Pop::Speed, at),
             Some(Event::PointerMenu(at)) => self.toggle_pop(Pop::Pointer, at),
             // the frame that is kept of the pictures is set with the frame of the sheet
@@ -3509,7 +3513,7 @@ impl App {
         // the history, to go on to another recording or to a picture; what is done with a
         // picture only (its background, saving and copying it) waits until it is closed
         if self.video.open() {
-            let mid = Rect::from_min_max(pos2(rect.left(), rect.top() + HEADER_H), pos2(rect.right() - 1.0, rect.bottom()));
+            let mid = Rect::from_min_max(pos2(rect.left(), rect.top() + HEADER_H), pos2(rect.right() - 1.0, rect.bottom() - BOTTOM_H));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(mid).layout(egui::Layout::top_down(egui::Align::Min)));
             child.set_clip_rect(mid);
             egui::ScrollArea::vertical().id_salt("sidebar-scroll").auto_shrink([false, false]).show(&mut child, |ui| {
@@ -3528,6 +3532,28 @@ impl App {
                     });
                 });
             });
+            // the bottom bar, as a picture has it: Save at the left, in blue, and at the
+            // right the list of what can be made of the recording; nothing is copied yet
+            let bot = Rect::from_min_max(pos2(rect.left(), rect.bottom() - BOTTOM_H), pos2(rect.right() - 1.0, rect.bottom()));
+            ui.painter().rect_filled(bot, CornerRadius::ZERO, SIDEBAR);
+            ui.painter().hline(bot.x_range(), bot.top(), Stroke::new(1.0, Color32::from_rgb(0x1f, 0x1f, 0x24)));
+            let cy = bot.center().y;
+            let save = Rect::from_center_size(pos2(rect.left() + 61.0, cy), vec2(88.0, 44.0));
+            if self.video.locked() {
+                // while it is written, the button gives it up
+                if pill_button(ui, save, Id::new("b-film-stop"), "", Some(ic::X), BTN, BTN_HOVER, 22.0).on_hover_text(tr("Cancel")).clicked() {
+                    self.video.cancel_saving();
+                }
+            } else if pill_button(ui, save, Id::new("b-film-save"), "", Some(ic::DOWNLOAD_SIMPLE), ACCENT, ACCENT_HOVER, 22.0).on_hover_text(tr("Save the Recording (Ctrl+S)")).clicked() {
+                let event = self.video.ask_save();
+                self.video_event(&ctx, event);
+            }
+            let export = Rect::from_center_size(pos2(rect.left() + 257.0, cy), vec2(44.0, 44.0));
+            self.export_at = pos2(export.right(), export.top() - 6.0);
+            let lit = self.pop.map(|p| p.0) == Some(Pop::Export);
+            if pill_button(ui, export, Id::new("b-film-export"), "", Some(ic::EXPORT), if lit { BTN_HOVER } else { BTN }, BTN_HOVER, 22.0).on_hover_text(tr("Export")).clicked() && !self.video.locked() && self.crop_mode.is_none() {
+                self.toggle_pop(Pop::Export, self.export_at);
+            }
             return;
         }
         // scrolling middle

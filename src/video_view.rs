@@ -410,7 +410,7 @@ pub enum Event {
     NeedsCodec,
     /// The list of what can be made of the recording is asked for: its bottom right corner
     /// belongs here.
-    ExportMenu(Pos2),
+    ExportMenu,
     /// The list of the paces a part can be played at is asked for: its bottom left corner
     /// belongs here.
     SpeedMenu(Pos2),
@@ -686,6 +686,20 @@ impl State {
         let given = *frame != ours;
         (*frame, sh.framed) = (ours, ours);
         given
+    }
+
+    /// Save in the panel beside the recording: asks where what is left of it is to go. A
+    /// recording nothing was done to is saved as it is.
+    pub fn ask_save(&mut self) -> Option<Event> {
+        let sh = self.showing.as_mut()?;
+        (sh.player.is_some() && sh.saving.is_none() && !sh.framing).then(|| Self::ask(sh, None))
+    }
+
+    /// Gives up what is being written of the recording.
+    pub fn cancel_saving(&mut self) {
+        if let Some(sh) = self.showing.as_mut() {
+            sh.saving = None;
+        }
     }
 
     /// Says whether a window of the program is over the recording: the keys are that
@@ -1216,7 +1230,7 @@ impl State {
         let snap = |units: u64| ((units + grid / 2) / grid * grid).min(length);
 
         // what the keys ask for
-        let (mut close, mut toggle, mut go): (bool, bool, Option<u64>) = (false, false, None);
+        let (mut toggle, mut go): (bool, Option<u64>) = (false, None);
         let (mut step, mut escape, mut save) = (0i64, false, false);
         let (mut split, mut remove, mut undo, mut redo) = (false, false, false, false);
         let (mut start_here, mut end_here) = (false, false);
@@ -1263,12 +1277,6 @@ impl State {
                 sh.saving = None;
             } else if sh.picked.is_some() {
                 sh.pick(None);
-            } else {
-                if sh.changed() {
-                    event = Some(Event::Toast(tr("The changes are not saved: the Close button gives them up").into()));
-                } else {
-                    close = true;
-                }
             }
         }
         let rows = sh.rows();
@@ -1573,12 +1581,11 @@ impl State {
         }
 
         // the time stands right after the tools, and play in the middle of the row, as far
-        // as the time at its left and what stands at its right leave it room. Save is not
-        // given up for the time: where the row has no room for both, the length of the
-        // recording goes first, then the time it stands at
+        // as the time at its left and the steps back at its right leave it room: where the
+        // row has none, the length of the recording goes first, then the time it stands at
         let words_at = tools_right + if saving { 16.0 } else { 14.0 };
-        let right = area.right() - 12.0 - 82.0 - 10.0 - 82.0 - 10.0;
-        let room = right - 96.0 - 8.0 - 40.0 - 12.0 - words_at;
+        let right = area.right() - 12.0 - 116.0 - 10.0;
+        let room = right - 40.0 - 12.0 - words_at;
         let mut words = words;
         if !saving && words.size().x > room {
             words = painter.layout_no_wrap(tenths(at, scale), regular(13.0), TEXT);
@@ -1587,45 +1594,27 @@ impl State {
             }
         }
         let after = if words.size().x > 0.0 { words_at + words.size().x + 12.0 } else { tools_right + 12.0 };
-        let left = (area.center().x - 20.0).min(right - 110.0 - 8.0 - 40.0).max(after);
+        let left = (area.center().x - 20.0).min(right - 40.0).max(after);
         let (glyph, hint) = if playing { (ic::PAUSE, tr("Pause")) } else { (ic::PLAY, tr("Play")) };
         if round_icon_button(ui, Rect::from_center_size(pos2(left + 20.0, row_y), vec2(40.0, 40.0)), Id::new("video-play"), glyph, 18.0, false, Some(ACCENT), !saving).on_hover_text(hint).clicked() {
             toggle = true;
         }
         painter.galley(pos2(words_at, row_y - words.size().y / 2.0), words, TEXT);
-        let tools_right = left + 40.0;
 
-        let file = group(ui, area.right() - 12.0 - 82.0, 2);
-        // a GIF, a smaller copy or a picture for the editor, and the file itself in another
-        // program or in its folder: the list opens above the button
-        if button(ui, pos2(file.left() + 24.0, row_y), "video-export", ic::EXPORT, !saving && !framing, tr("Export")) || std::mem::take(&mut sh.menu) {
-            event = Some(Event::ExportMenu(pos2(file.right(), file.top() - 6.0)));
-        }
-        if button(ui, pos2(file.left() + 58.0, row_y), "video-x", ic::X, true, tr("Close")) {
-            close = true;
-        }
-        let history = group(ui, file.left() - 10.0 - 82.0, 2);
+        // at the right what a picture has there: a step back, a step forward again, and the
+        // bin that takes away all that is drawn. Saving and the list of what can be made of
+        // the recording are in the panel at the left, where a picture has them
+        let history = group(ui, area.right() - 12.0 - 116.0, 3);
         if button(ui, pos2(history.left() + 24.0, row_y), "video-undo", ic::ARROW_U_UP_LEFT, !saving && !framing && sh.steps.can_undo(), tr("Undo (Ctrl+Z)")) {
             undo = true;
         }
         if button(ui, pos2(history.left() + 58.0, row_y), "video-redo", ic::ARROW_U_UP_RIGHT, !saving && !framing && sh.steps.can_redo(), tr("Redo (Ctrl+Shift+Z)")) {
             redo = true;
         }
-        // what is left is saved as a new recording; there is nothing to save while nothing
-        // is cut out and nothing is drawn
-        let changed = sh.changed();
-        let pill = Rect::from_min_max(pos2((history.left() - 10.0 - 110.0).max(tools_right + 8.0), row_y - 17.0), pos2(history.left() - 10.0, row_y + 17.0));
-        if pill.width() > 60.0 {
-            if saving {
-                if pill_button(ui, pill, Id::new("video-save-stop"), tr("Cancel"), None, BTN, BTN_HOVER, 17.0).clicked() {
-                    sh.saving = None;
-                }
-            } else {
-                let (fill, hover) = if changed && !framing { (ACCENT, ACCENT_HOVER) } else { (STEP, STEP) };
-                if pill_button(ui, pill, Id::new("video-save"), tr("Save"), None, fill, hover, 17.0).clicked() && !framing {
-                    save = true;
-                }
-            }
+        let clear = button(ui, pos2(history.left() + 92.0, row_y), "video-clear", ic::TRASH, !saving && !framing && !sh.edit.notes.is_empty(), tr("Clear all annotations"));
+        // a window that only shows what it looks like opens the list by itself
+        if std::mem::take(&mut sh.menu) {
+            event = Some(Event::ExportMenu);
         }
 
         // what was asked for is done to the parts and the notes, then to the recording
@@ -1670,11 +1659,25 @@ impl State {
                     }
                 }
             }
+            if clear {
+                // every note goes, in one step that can be gone back on
+                let before = sh.edit.clone();
+                let all: Vec<u64> = sh.edit.notes.list().iter().map(|n| n.id).collect();
+                let mut done = false;
+                for id in all {
+                    done |= sh.edit.notes.remove(id);
+                }
+                if done {
+                    sh.steps.remember(before);
+                    (sh.begun, sh.stale) = (None, true);
+                    sh.pick(None);
+                }
+            }
             if undo || redo {
                 sh.step(redo);
             }
-            // where to is asked first
-            if save && changed && sh.saving.is_none() {
+            // where to is asked first; a recording nothing was done to is saved as it is
+            if save && !framing && sh.saving.is_none() {
                 event = Some(Self::ask(sh, None));
             }
         }
@@ -1707,9 +1710,6 @@ impl State {
         } else if let Some(to) = go {
             // a window that only shows what it looks like goes where it is sent all the same
             sh.pretend.0 = to;
-        }
-        if close {
-            self.leave();
         }
         event
     }
