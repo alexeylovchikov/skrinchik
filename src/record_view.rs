@@ -434,7 +434,11 @@ impl State {
         }
         shade(&ctx, "record-shade", full);
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        let w = (full.width() - 40.0).min(if cfg!(windows) && matches!(self.view, View::Choose(_)) { 600.0 } else { 520.0 });
+        #[cfg(windows)]
+        let choosing = matches!(self.view, View::Choose(_));
+        #[cfg(not(windows))]
+        let choosing = false;
+        let w = (full.width() - 40.0).min(if choosing { 600.0 } else { 520.0 });
         let mut next: Option<View> = None;
         let mut download = false;
         // what was clicked on to be recorded, the list to show, and whether to record now:
