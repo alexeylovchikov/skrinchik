@@ -87,6 +87,10 @@ Covered by tests and a headless compositor, but not yet tried by hand:
     window's process before it hands over.
   - On GNOME under Wayland, whether the window comes to the front after a picture is handed
     to it, or only blinks in the panel.
+- **The tray on Linux** (`background_linux.rs`), tried only on a private D-Bus without a
+  tray: the icon and its menu on GNOME with the AppIndicator extension and on KDE, a click on
+  the icon, and the background process started from `~/.config/autostart` at login, also
+  from an AppImage (the entry points at `$APPIMAGE`).
 
 ## Not planned
 

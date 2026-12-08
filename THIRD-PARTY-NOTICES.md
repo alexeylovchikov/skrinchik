@@ -42,7 +42,7 @@ Ubuntu Light (Ubuntu Font Licence 1.0), Hack (MIT, with Bitstream Vera terms), N
 (SIL Open Font License 1.1) and emoji-icon-font (MIT). The licence texts of all these
 fonts are among the texts below.
 
-## Rust libraries (420)
+## Rust libraries (426)
 
 | Library | Version | Licence | Source |
 |---|---|---|---|
@@ -61,6 +61,7 @@ fonts are among the texts below.
 | aligned-vec | 0.6.4 | MIT | https://github.com/sarah-ek/aligned-vec/ |
 | anyhow | 1.0.105 | MIT OR Apache-2.0 | https://github.com/dtolnay/anyhow |
 | arboard | 3.7.0 | MIT OR Apache-2.0 | https://github.com/1Password/arboard |
+| arc-swap | 1.9.5 | MIT OR Apache-2.0 | https://github.com/vorner/arc-swap |
 | arg_enum_proc_macro | 0.3.4 | MIT | https://github.com/lu-zero/arg_enum_proc_macro |
 | arrayref | 0.3.9 | BSD-2-Clause | https://github.com/droundy/arrayref |
 | arrayvec | 0.7.9 | MIT OR Apache-2.0 | https://github.com/bluss/arrayvec |
@@ -118,6 +119,7 @@ fonts are among the texts below.
 | crc32fast | 1.5.6 | MIT OR Apache-2.0 | https://github.com/srijs/rust-crc32fast |
 | crossbeam-deque | 0.8.8 | MIT OR Apache-2.0 | https://github.com/crossbeam-rs/crossbeam |
 | crossbeam-epoch | 0.9.21 | MIT OR Apache-2.0 | https://github.com/crossbeam-rs/crossbeam |
+| crossbeam-queue | 0.3.14 | MIT OR Apache-2.0 | https://github.com/crossbeam-rs/crossbeam |
 | crossbeam-utils | 0.8.23 | MIT OR Apache-2.0 | https://github.com/crossbeam-rs/crossbeam |
 | crypto-common | 0.1.7 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits |
 | crypto-common | 0.2.2 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits |
@@ -215,6 +217,7 @@ fonts are among the texts below.
 | itertools | 0.14.0 | MIT OR Apache-2.0 | https://github.com/rust-itertools/itertools |
 | itertools | 0.15.0 | MIT OR Apache-2.0 | https://github.com/rust-itertools/itertools |
 | itoa | 1.0.19 | MIT OR Apache-2.0 | https://github.com/dtolnay/itoa |
+| ksni | 0.3.8 | Unlicense | https://github.com/iovxw/ksni |
 | kurbo | 0.13.1 | Apache-2.0 OR MIT | https://github.com/linebender/kurbo |
 | lebe | 0.5.3 | BSD-3-Clause | https://github.com/johannesvollmer/lebe |
 | libbz2-rs-sys | 0.2.7 | bzip2-1.0.6 | https://github.com/trifectatechfoundation/libbzip2-rs |
@@ -264,6 +267,7 @@ fonts are among the texts below.
 | parking_lot_core | 0.9.12 | MIT OR Apache-2.0 | https://github.com/Amanieu/parking_lot |
 | paste | 1.0.15 | MIT OR Apache-2.0 | https://github.com/dtolnay/paste |
 | pastey | 0.1.1 | MIT OR Apache-2.0 | https://github.com/as1100k/pastey |
+| pastey | 0.2.3 | MIT OR Apache-2.0 | https://github.com/as1100k/pastey |
 | peniko | 0.6.1 | Apache-2.0 OR MIT | https://github.com/linebender/peniko |
 | percent-encoding | 2.3.2 | MIT OR Apache-2.0 | https://github.com/servo/rust-url/ |
 | petgraph | 0.8.3 | MIT OR Apache-2.0 | https://github.com/petgraph/petgraph |
@@ -311,6 +315,7 @@ fonts are among the texts below.
 | rustls-pki-types | 1.16.0 | MIT OR Apache-2.0 | https://github.com/rustls/pki-types |
 | rustls-platform-verifier | 0.7.1 | MIT OR Apache-2.0 | https://github.com/rustls/rustls-platform-verifier |
 | rustls-webpki | 0.103.17 | ISC | https://github.com/rustls/webpki |
+| rustversion | 1.0.23 | MIT OR Apache-2.0 | https://github.com/dtolnay/rustversion |
 | safe_arch | 1.2.0 | Zlib OR Apache-2.0 OR MIT | https://github.com/Lokathor/safe_arch |
 | scoped-tls | 1.0.1 | MIT/Apache-2.0 | https://github.com/alexcrichton/scoped-tls |
 | scopeguard | 1.2.0 | MIT OR Apache-2.0 | https://github.com/bluss/scopeguard |
@@ -344,6 +349,7 @@ fonts are among the texts below.
 | syn | 3.0.10 | MIT OR Apache-2.0 | https://github.com/dtolnay/syn |
 | synstructure | 0.14.0 | MIT | https://github.com/mystor/synstructure |
 | target-features | 0.1.6 | MIT OR Apache-2.0 | https://github.com/calebzulawski/target-features |
+| task-local | 0.1.1 | MIT OR Apache-2.0 | https://github.com/BugenZhao/task-local |
 | tesseract-rs | 0.6.1 | MIT | https://github.com/cafercangundogdu/tesseract-rs |
 | thiserror | 1.0.69 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror |
 | thiserror | 2.0.21 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror |
@@ -790,7 +796,7 @@ given a different name.
 $Id$
 ```
 
-### adler2 2.0.1 (LICENSE-MIT); anyhow 1.0.105 (LICENSE-MIT); async-channel 2.5.0 (LICENSE-MIT); async-executor 1.14.1 (LICENSE-MIT); async-io 2.6.0 (LICENSE-MIT); async-lock 3.5.0 (LICENSE-MIT); async-process 2.5.0 (LICENSE-MIT); async-recursion 1.2.0 (LICENSE-MIT); async-signal 0.2.14 (LICENSE-MIT); async-task 4.7.1 (LICENSE-MIT); async-trait 0.1.92 (LICENSE-MIT); atomic-waker 1.1.2 (LICENSE-MIT); blocking 1.7.0 (LICENSE-MIT); concurrent-queue 2.5.0 (LICENSE-MIT); displaydoc 0.2.7 (LICENSE-MIT); endi 1.1.1 (LICENSE-MIT); event-listener 5.4.2 (LICENSE-MIT); event-listener-strategy 0.5.4 (LICENSE-MIT); fastrand 2.5.0 (LICENSE-MIT); futures-lite 2.7.0 (LICENSE-MIT); glow 0.17.0 (LICENSE-MIT); itoa 1.0.19 (LICENSE-MIT); linux-raw-sys 0.12.1 (LICENSE-MIT); linux-raw-sys 0.4.15 (LICENSE-MIT); once_cell 1.21.4 (LICENSE-MIT); ordered-stream 0.2.0 (LICENSE-MIT); parking 2.2.1 (LICENSE-MIT); paste 1.0.15 (LICENSE-MIT); pastey 0.1.1 (LICENSE-MIT); pin-project-lite 0.2.19 (LICENSE-MIT); piper 0.2.5 (LICENSE-MIT); polling 3.11.0 (LICENSE-MIT); proc-macro-crate 3.5.0 (LICENSE-MIT); proc-macro2 1.0.107 (LICENSE-MIT); quote 1.0.47 (LICENSE-MIT); rustc-hash 1.1.0 (LICENSE-MIT); rustc-hash 2.1.3 (LICENSE-MIT); rustix 0.38.44 (LICENSE-MIT); rustix 1.1.6 (LICENSE-MIT); serde 1.0.229 (LICENSE-MIT); serde_core 1.0.229 (LICENSE-MIT); serde_derive 1.0.229 (LICENSE-MIT); serde_repr 0.1.21 (LICENSE-MIT); siphasher 1.0.4 (LICENSE-MIT); smol_str 0.2.2 (LICENSE-MIT); syn 2.0.119 (LICENSE-MIT); syn 3.0.10 (LICENSE-MIT); thiserror 1.0.69 (LICENSE-MIT); thiserror 2.0.21 (LICENSE-MIT); thiserror-impl 1.0.69 (LICENSE-MIT); thiserror-impl 2.0.21 (LICENSE-MIT); unicode-ident 1.0.27 (LICENSE-MIT); utf8-zero 0.8.1 (LICENSE-MIT); winnow 1.0.5 (LICENSE-MIT); x11-dl 2.21.0 (LICENSE-MIT); zbus-lockstep 0.5.2 (LICENSE-MIT); zbus-lockstep-macros 0.5.2 (LICENSE-MIT); zvariant_utils 4.2.0 (LICENSE)
+### adler2 2.0.1 (LICENSE-MIT); anyhow 1.0.105 (LICENSE-MIT); async-channel 2.5.0 (LICENSE-MIT); async-executor 1.14.1 (LICENSE-MIT); async-io 2.6.0 (LICENSE-MIT); async-lock 3.5.0 (LICENSE-MIT); async-process 2.5.0 (LICENSE-MIT); async-recursion 1.2.0 (LICENSE-MIT); async-signal 0.2.14 (LICENSE-MIT); async-task 4.7.1 (LICENSE-MIT); async-trait 0.1.92 (LICENSE-MIT); atomic-waker 1.1.2 (LICENSE-MIT); blocking 1.7.0 (LICENSE-MIT); concurrent-queue 2.5.0 (LICENSE-MIT); displaydoc 0.2.7 (LICENSE-MIT); endi 1.1.1 (LICENSE-MIT); event-listener 5.4.2 (LICENSE-MIT); event-listener-strategy 0.5.4 (LICENSE-MIT); fastrand 2.5.0 (LICENSE-MIT); futures-lite 2.7.0 (LICENSE-MIT); glow 0.17.0 (LICENSE-MIT); itoa 1.0.19 (LICENSE-MIT); linux-raw-sys 0.12.1 (LICENSE-MIT); linux-raw-sys 0.4.15 (LICENSE-MIT); once_cell 1.21.4 (LICENSE-MIT); ordered-stream 0.2.0 (LICENSE-MIT); parking 2.2.1 (LICENSE-MIT); paste 1.0.15 (LICENSE-MIT); pastey 0.1.1 (LICENSE-MIT); pastey 0.2.3 (LICENSE-MIT); pin-project-lite 0.2.19 (LICENSE-MIT); piper 0.2.5 (LICENSE-MIT); polling 3.11.0 (LICENSE-MIT); proc-macro-crate 3.5.0 (LICENSE-MIT); proc-macro2 1.0.107 (LICENSE-MIT); quote 1.0.47 (LICENSE-MIT); rustc-hash 1.1.0 (LICENSE-MIT); rustc-hash 2.1.3 (LICENSE-MIT); rustix 0.38.44 (LICENSE-MIT); rustix 1.1.6 (LICENSE-MIT); rustversion 1.0.23 (LICENSE-MIT); serde 1.0.229 (LICENSE-MIT); serde_core 1.0.229 (LICENSE-MIT); serde_derive 1.0.229 (LICENSE-MIT); serde_repr 0.1.21 (LICENSE-MIT); siphasher 1.0.4 (LICENSE-MIT); smol_str 0.2.2 (LICENSE-MIT); syn 2.0.119 (LICENSE-MIT); syn 3.0.10 (LICENSE-MIT); thiserror 1.0.69 (LICENSE-MIT); thiserror 2.0.21 (LICENSE-MIT); thiserror-impl 1.0.69 (LICENSE-MIT); thiserror-impl 2.0.21 (LICENSE-MIT); unicode-ident 1.0.27 (LICENSE-MIT); utf8-zero 0.8.1 (LICENSE-MIT); winnow 1.0.5 (LICENSE-MIT); x11-dl 2.21.0 (LICENSE-MIT); zbus-lockstep 0.5.2 (LICENSE-MIT); zbus-lockstep-macros 0.5.2 (LICENSE-MIT); zvariant_utils 4.2.0 (LICENSE)
 
 ```text
 Permission is hereby granted, free of charge, to any
@@ -928,6 +934,36 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+### arc-swap 1.9.5 (LICENSE-MIT)
+
+```text
+Copyright (c) 2017 arc-swap developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 ```
 
 ### arg_enum_proc_macro 0.3.4 (LICENSE)
@@ -2140,7 +2176,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### crossbeam-deque 0.8.8 (LICENSE-MIT); crossbeam-epoch 0.9.21 (LICENSE-MIT); crossbeam-utils 0.8.23 (LICENSE-MIT)
+### crossbeam-deque 0.8.8 (LICENSE-MIT); crossbeam-epoch 0.9.21 (LICENSE-MIT); crossbeam-queue 0.3.14 (LICENSE-MIT); crossbeam-utils 0.8.23 (LICENSE-MIT)
 
 ```text
 The MIT License (MIT)
@@ -3872,6 +3908,35 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+```
+
+### ksni 0.3.8 (UNLICENSE)
+
+```text
+This is free and unencumbered software released into the public domain.
+
+Anyone is free to copy, modify, publish, use, compile, sell, or
+distribute this software, either in source code form or as a compiled
+binary, for any purpose, commercial or non-commercial, and by any
+means.
+
+In jurisdictions that recognize copyright laws, the author or authors
+of this software dedicate any and all copyright interest in the
+software to the public domain. We make this dedication for the benefit
+of the public at large and to the detriment of our heirs and
+successors. We intend this dedication to be an overt act of
+relinquishment in perpetuity of all present and future rights to this
+software under copyright law.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
+
+For more information, please refer to <http://unlicense.org/>
 ```
 
 ### lebe 0.5.3 (LICENSE-BSD-3-Clause)
@@ -6009,6 +6074,32 @@ Permission is hereby granted, free of charge, to any person obtaining a copy of 
 The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+### task-local 0.1.1 (LICENSE-MIT)
+
+```text
+MIT License
+
+Copyright (c) 2025 Bugen Zhao
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```
 
 ### tesseract-rs 0.6.1 (LICENSE)

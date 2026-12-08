@@ -66,7 +66,7 @@ pub const APP_NAME: &str = "Skrinchik";
 /// Wayland app id and X11 window class: a desktop entry with this name gives the window its icon.
 pub const APP_ID: &str = "skrinchik";
 /// The window icon, rendered from `assets/icon/skrinchik.svg`.
-static ICON_PNG: &[u8] = include_bytes!("../assets/icon/skrinchik-256.png");
+pub static ICON_PNG: &[u8] = include_bytes!("../assets/icon/skrinchik-256.png");
 
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -172,6 +172,7 @@ fn main() -> eframe::Result<()> {
         background::on_window_start();
     }
     if screenshot.is_some() {
+        background::keep_still();
         viewport = viewport.with_active(false);
         #[cfg(windows)]
         {

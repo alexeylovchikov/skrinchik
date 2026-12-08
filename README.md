@@ -184,7 +184,15 @@ The name is the Russian diminutive of "screenshot".
   through the desktop portal, falling back to `gnome-screenshot`, `spectacle`, `grim` or
   `scrot` if one is installed. Recording the screen needs the screen-sharing portal and
   PipeWire (GNOME, KDE and most Wayland desktops have both); the program loads PipeWire
-  when a recording starts and runs without it otherwise.
+  when a recording starts and runs without it otherwise. The program also runs in the
+  background with an icon in the tray: a click on it takes a screenshot (where the desktop
+  passes the click on; GNOME opens the menu), and its menu has **Take a Screenshot**,
+  **Open Skrinchik** and **Quit**. The icon is shown through StatusNotifierItem, which KDE,
+  Xfce, Cinnamon and most Wayland bars have; GNOME needs the AppIndicator extension, and
+  without it Preferences says so. **Start at Login** in Preferences writes
+  `~/.config/autostart/skrinchik.desktop`, which starts only the tray icon; it is on by
+  default where the desktop shows a tray when the program first starts, and off elsewhere.
+  Turning it off ends the background process and takes the file away.
 - Windows 10 / 11, 64-bit — the program is built and its tests, text recognition included,
   are run by CI, and it is used on Windows 11. A screenshot opens the program's own picker
   over all the monitors, frozen: drag out an area, or choose one screen or a window, then

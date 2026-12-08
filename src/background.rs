@@ -8,7 +8,9 @@
 //! Preferences for a window each time. The windows change the settings and tell the
 //! background process to read them again.
 //!
-//! Only Windows has it for now; elsewhere `supported` says no and the rest does nothing.
+//! Windows has it here; Linux in `background_linux.rs` (the tray through StatusNotifierItem,
+//! a desktop entry in `~/.config/autostart`, no Print Screen key); elsewhere `supported` says
+//! no and the rest does nothing.
 
 use crate::models::{read_setting, write_setting};
 
@@ -51,7 +53,25 @@ pub fn autostart_label() -> &'static str {
     if cfg!(windows) { crate::i18n::tr("Start with Windows") } else { crate::i18n::tr("Start at Login") }
 }
 
-pub use imp::{apply, on_window_start, remember_selection, run, supported};
+pub use imp::{on_window_start, remember_selection, run, supported, tray_missing};
+
+/// Set for a `--screenshot` run: its window may show Preferences and have its switches
+/// pressed by a script, but it must not change what the system starts or start a process.
+static STILL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Keeps this window from touching the background process and the start at login.
+pub fn keep_still() {
+    STILL.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The user has changed the settings in a window.
+pub fn apply(prefs: &Prefs) {
+    if STILL.load(std::sync::atomic::Ordering::Relaxed) {
+        prefs.save();
+    } else {
+        imp::apply(prefs);
+    }
+}
 
 #[cfg(windows)]
 mod imp {
@@ -97,6 +117,11 @@ mod imp {
 
     pub fn supported() -> bool {
         true
+    }
+
+    /// Windows always has a tray.
+    pub fn tray_missing() -> bool {
+        false
     }
 
     fn exe() -> Option<std::path::PathBuf> {
@@ -437,11 +462,19 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+#[path = "background_linux.rs"]
+mod imp;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
     use super::Prefs;
 
     pub fn supported() -> bool {
+        false
+    }
+
+    pub fn tray_missing() -> bool {
         false
     }
 

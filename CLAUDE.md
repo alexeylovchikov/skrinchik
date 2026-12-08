@@ -26,7 +26,7 @@ cargo clippy --offline --all-targets -- -D clippy::correctness -D clippy::suspic
 - Two OCR tests need models: `SKRINCHIK_TEST_TESSDATA=<dir with eng/rus.traineddata>`, else
   they are skipped. Ignored tests (`--ignored`) are file-level checks driven by
   `SKRINCHIK_TEST_*` variables (e.g. `trim::tests::cuts_a_file`, `record::tests::a_recording_is_written`).
-- This machine has no Windows target: Windows code (`#[cfg(windows)]`, `background.rs`,
+- This machine has no Windows target: Windows code (`#[cfg(windows)]`, the Windows part of `background.rs`,
   `cover.rs`, `picker.rs` paths, `update.rs` MSI) is only compiled by the `windows` CI job.
 - `make` lists packaging and release targets (`make dist`, `make rpm-el10`, `make release-all`).
 
@@ -84,8 +84,11 @@ they are encoded; order: light → notes → zoom).
 
 **Platform split for screenshots.** `capture.rs` per platform; on Linux the system portal
 picks the area, on Windows `picker.rs` shows the frozen desktop full-screen and `cover.rs`
-places the window over all monitors. `background.rs` is the Windows tray/Print Screen process
-(`--background`), which starts `--capture` processes.
+places the window over all monitors. `background.rs` is the tray process (`--background`),
+which starts `--capture` processes: on Windows with the Print Screen key and the Run registry
+key; on Linux `background_linux.rs` (StatusNotifierItem through `ksni`, a desktop entry in
+`~/.config/autostart`, one process by a lock in the data folder, settings re-read when
+`settings.txt` changes).
 
 **One window (`instance.rs`).** A started program hands `--capture`, a file path or "show" to
 the open window over 127.0.0.1 (port + secret in `data_dir()/instance`) and exits; setting

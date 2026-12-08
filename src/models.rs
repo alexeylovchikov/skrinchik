@@ -113,6 +113,11 @@ pub fn tessdata_dir() -> Option<PathBuf> {
     data_dir().map(|d| d.join("tessdata"))
 }
 
+/// The file the settings are kept in.
+pub fn settings_file() -> Option<PathBuf> {
+    settings_path()
+}
+
 fn settings_path() -> Option<PathBuf> {
     abs(real_env("SKRINCHIK_CONFIG_DIR")).or_else(|| config_dir_for(Os::current(), &real_env)).map(|d| d.join(SETTINGS_FILE))
 }
