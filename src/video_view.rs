@@ -1281,14 +1281,13 @@ impl State {
         // from the bottom up: the row of buttons, and the time line above it
         let row_y = area.bottom() - 12.0 - 23.0;
         let below = Rect::from_min_max(pos2(area.left(), area.bottom() - ROW - band), area.max);
-        painter.rect_filled(below, CornerRadius::ZERO, CANVAS);
+        // the time line and the row of buttons under it stand on one ground
+        painter.rect_filled(below, CornerRadius::ZERO, Color32::from_rgb(0x25, 0x25, 0x29));
         let _ = ui.interact(below, Id::new("video-below"), Sense::click());
         let band = Rect::from_min_max(below.min, pos2(area.right(), area.bottom() - ROW));
         // the rows of the notes are counted from the bottom: a new one comes on top
         let row_of = |within: Rect, row: usize| Rect::from_min_max(pos2(within.left(), within.bottom() - (row + 1) as f32 * row_h), pos2(within.right(), within.bottom() - row as f32 * row_h));
-        painter.rect_filled(band, CornerRadius::ZERO, Color32::from_rgb(0x25, 0x25, 0x29));
         painter.hline(band.x_range(), band.top() + 0.5, Stroke::new(1.0, Color32::from_rgb(0x34, 0x34, 0x38)));
-        painter.hline(band.x_range(), band.bottom() - 0.5, Stroke::new(1.0, Color32::from_rgb(0x34, 0x34, 0x38)));
 
         // the time line: the times along the top, under them what is drawn over the
         // recording, and under that the parts of it that are kept
@@ -1565,11 +1564,13 @@ impl State {
             sh.ask = None;
         }
 
-        // play and the time stand in the middle of the row, as far as the tools at the left
-        // and what stands at the right leave them room
-        // Save is not given up for the time: where the row has no room for both, the length
-        // of the recording goes first, then the time it stands at
-        let room = area.right() - 12.0 - 82.0 - 10.0 - 82.0 - 10.0 - 96.0 - 8.0 - (tools_right + 12.0) - 51.0;
+        // the time stands right after the tools, and play in the middle of the row, as far
+        // as the time at its left and what stands at its right leave it room. Save is not
+        // given up for the time: where the row has no room for both, the length of the
+        // recording goes first, then the time it stands at
+        let words_at = tools_right + if saving { 16.0 } else { 14.0 };
+        let right = area.right() - 12.0 - 82.0 - 10.0 - 82.0 - 10.0;
+        let room = right - 96.0 - 8.0 - 40.0 - 12.0 - words_at;
         let mut words = words;
         if !saving && words.size().x > room {
             words = painter.layout_no_wrap(tenths(at, scale), regular(13.0), TEXT);
@@ -1577,15 +1578,14 @@ impl State {
                 words = painter.layout_no_wrap(String::new(), regular(13.0), TEXT);
             }
         }
-        let wide = if words.size().x > 0.0 { 51.0 + words.size().x } else { 40.0 };
-        let most = area.right() - 12.0 - 82.0 - 10.0 - 82.0 - 10.0 - 110.0 - 12.0 - wide;
-        let left = (area.center().x - wide / 2.0).min(most).max(tools_right + 12.0);
+        let after = if words.size().x > 0.0 { words_at + words.size().x + 12.0 } else { tools_right + 12.0 };
+        let left = (area.center().x - 20.0).min(right - 110.0 - 8.0 - 40.0).max(after);
         let (glyph, hint) = if playing { (ic::PAUSE, tr("Pause")) } else { (ic::PLAY, tr("Play")) };
         if round_icon_button(ui, Rect::from_center_size(pos2(left + 20.0, row_y), vec2(40.0, 40.0)), Id::new("video-play"), glyph, 18.0, false, Some(ACCENT), !saving).on_hover_text(hint).clicked() {
             toggle = true;
         }
-        painter.galley(pos2(left + 51.0, row_y - words.size().y / 2.0), words, TEXT);
-        let tools_right = left + wide;
+        painter.galley(pos2(words_at, row_y - words.size().y / 2.0), words, TEXT);
+        let tools_right = left + 40.0;
 
         let file = group(ui, area.right() - 12.0 - 82.0, 2);
         // a GIF, a smaller copy or a picture for the editor, and the file itself in another
