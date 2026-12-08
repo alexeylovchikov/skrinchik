@@ -149,7 +149,8 @@ The name is the Russian diminutive of "screenshot".
   Rust, Python, JavaScript, TypeScript, Go, Java, Shell and JSON, and five colour themes.
 - **History** — every picture you take, paste or open is kept as a project and written
   again a moment after you change it, with what is drawn on it and its background. The side
-  panel shows the last ten to go from one to another with a click; the History window
+  panel shows the last ten to go from one to another with a click (under the pointer a row
+  has a bin, which asks before it deletes the project); the History window
   (Ctrl+H) has them all, sorted by how long ago they were made, and deletes one or all of
   them. The newest 200 are kept, in `history` in the program's data folder (next to the
   language models, see below). A recording of the screen is in the history too, marked with

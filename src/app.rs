@@ -348,6 +348,8 @@ pub struct App {
     /// The names and the small pictures of the projects shown so far.
     cards: HashMap<String, Card>,
     history_win: HistoryWin,
+    /// The project whose row in the side panel asks whether it is to be deleted.
+    history_ask: Option<String>,
     /// The undo steps of the last few projects left in this window, for coming back to them.
     undo_stash: Vec<(String, Vec<Snapshot>, Vec<Snapshot>)>,
     /// The last writing to the history failed, and the user has been told.
@@ -533,6 +535,7 @@ impl App {
             history: Vec::new(),
             cards: HashMap::new(),
             history_win: HistoryWin::default(),
+            history_ask: None,
             undo_stash: Vec::new(),
             history_failed: false,
             was_focused: true,
@@ -3394,10 +3397,6 @@ impl App {
                         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                         ui.add_space(6.0);
                         self.tools_section(ui);
-                        ui.add_space(8.0);
-                        let hint = tr("Stop the recording where a note is to appear and draw on the picture. The note gets a strip on the time line: drag the strip or its ends to set when it shows.");
-                        ui.add(egui::Label::new(egui::RichText::new(hint).font(regular(13.0)).color(DIM)).wrap());
-                        ui.add_space(8.0);
                         self.film_section(ui);
                         self.history_section(ui);
                         ui.add_space(14.0);
@@ -4053,12 +4052,50 @@ impl App {
         let rows = card_rows(ui, &heights);
         let (now, offset) = (history::now(), history::local_offset());
         let mut open: Option<String> = None;
+        let mut delete: Option<String> = None;
+        // the question of a row is taken back by a click anywhere else, and is not asked of
+        // a project that is no longer in the list
+        if let Some(asked) = self.history_ask.clone() {
+            let row = shown.iter().zip(&rows).find(|(e, _)| e.id == asked).map(|(_, row)| *row);
+            if locked || row.is_none_or(|row| ui.input(|i| i.pointer.any_pressed()) && !ui.rect_contains_pointer(row)) {
+                self.history_ask = None;
+            }
+        }
         for (e, row) in shown.iter().zip(&rows) {
             if !ui.is_rect_visible(*row) {
                 continue;
             }
             let current = self.open_ids().first() == Some(&e.id.as_str());
             let (name, tex, film) = self.history_card(&ctx, &e.id);
+            if self.history_ask.as_deref() == Some(e.id.as_str()) {
+                // the row asks, in place of its name and its time, and waits for the answer
+                let _ = ui.interact(*row, Id::new(("history-row", &e.id)), Sense::hover());
+                ui.painter().rect_filled(row.shrink2(vec2(4.0, 4.0)), CornerRadius::same(9), Color32::from_white_alpha(10));
+                let pic = Rect::from_min_size(pos2(row.left() + 10.0, row.center().y - 19.0), vec2(58.0, 38.0));
+                paint_thumb(ui, pic, tex, 6);
+                if film {
+                    film_mark(ui, pic, 8.0);
+                }
+                let x = pic.right() + 10.0;
+                let question = fit_tail(ui, tr("Delete from the history?"), regular(12.5), row.right() - 12.0 - x);
+                ui.painter().text(pos2(x, row.center().y - 12.0), Align2::LEFT_CENTER, question, regular(12.5), TEXT);
+                let mut left = x;
+                for (word, key, fill, hover) in [(tr("Delete"), "history-row-yes", Color32::from_rgb(0xc0, 0x1c, 0x28), Color32::from_rgb(0xd6, 0x2c, 0x38)), (tr("Cancel"), "history-row-no", BTN, BTN_HOVER)] {
+                    let galley = ui.painter().layout_no_wrap(word.to_string(), bold(12.0), TEXT);
+                    let pill = Rect::from_min_size(pos2(left, row.center().y), vec2(galley.size().x + 20.0, 22.0));
+                    let resp = ui.interact(pill, Id::new((key, &e.id)), Sense::click());
+                    ui.painter().rect_filled(pill, CornerRadius::same(11), if resp.hovered() { hover } else { fill });
+                    ui.painter().galley(pill.center() - galley.size() / 2.0, galley, TEXT);
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        if key == "history-row-yes" {
+                            delete = Some(e.id.clone());
+                        }
+                        self.history_ask = None;
+                    }
+                    left = pill.right() + 6.0;
+                }
+                continue;
+            }
             let resp = ui.interact(*row, Id::new(("history-row", &e.id)), if current || locked { Sense::hover() } else { Sense::click() });
             let lit = row.shrink2(vec2(4.0, 4.0));
             if current {
@@ -4072,11 +4109,20 @@ impl App {
                 film_mark(ui, pic, 8.0);
             }
             let x = pic.right() + 10.0;
-            let name = fit_tail(ui, if current && !film { &self.file_name } else { &name }, regular(13.5), row.right() - 12.0 - x);
+            // under the pointer the row has a bin at its right, which asks before it deletes
+            let over = !locked && ui.rect_contains_pointer(*row);
+            let name = fit_tail(ui, if current && !film { &self.file_name } else { &name }, regular(13.5), row.right() - if over { 46.0 } else { 12.0 } - x);
             ui.painter().text(pos2(x, row.center().y - 9.0), Align2::LEFT_CENTER, name, regular(13.5), TEXT);
             ui.painter().text(pos2(x, row.center().y + 10.0), Align2::LEFT_CENTER, history::stamp(e.created, now, offset), regular(11.5), if current { Color32::from_gray(0xd0) } else { DIM });
             if !current && !locked && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 open = Some(e.id.clone());
+            }
+            if over {
+                let bin = Rect::from_center_size(pos2(row.right() - 26.0, row.center().y), vec2(28.0, 28.0));
+                if round_icon_button(ui, bin, Id::new(("history-row-del", &e.id)), ic::TRASH, 15.0, false, None, true).on_hover_text(tr("Delete from the history")).clicked() {
+                    self.history_ask = Some(e.id.clone());
+                    open = None;
+                }
             }
         }
         if let Some(row) = rows.last().filter(|_| !locked) {
@@ -4087,7 +4133,9 @@ impl App {
                 self.open_history();
             }
         }
-        if let Some(id) = open {
+        if let Some(id) = delete {
+            self.delete_from_history(Some(&id));
+        } else if let Some(id) = open {
             self.open_project(&id);
         }
     }
