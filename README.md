@@ -205,7 +205,12 @@ The name is the Russian diminutive of "screenshot".
   press the round button (or Enter); Esc cancels. The picker starts with the area taken last,
   for as long as the program runs in the tray, and a drag with the right mouse button draws a
   new area from where it is pressed, over the one there is. The program also runs in
-  the background with an icon in the tray (click it for a screenshot); from the main menu it
+  the background with an icon in the tray: a click on it takes a screenshot, and its menu
+  (the right button) has what the screenshot menu of the window has (**Take a Screenshot**,
+  the same with a delay of 3, 5 or 10 seconds, **Record the Screen…**), then
+  **Open Skrinchik** and **Quit**. While the screen is recorded the icon gets a red dot, the
+  menu starts with **Stop Recording**, and a click on the icon stops the recording; the
+  window then comes back with the recording open. From the main menu the program
   can start with Windows (on by default), take over the Print Screen key from the Snipping
   Tool, and hide its tray icon. A screenshot opens in the window that is open (see
   [One window](#one-window)). On Windows older than
@@ -375,9 +380,11 @@ its Stop button while a whole screen is recorded. From Windows 10 version 2004 o
 leaves the mouse pointer out of the pictures, and Skrinchik draws it itself and knows where
 it is, as on GNOME; on an older Windows the system draws it. Windows 10 puts a yellow frame
 around what is recorded; Windows 11 does not. A window that is closed ends its recording; a
-window that is minimised stands still in it until it is shown again. The time and **Stop**
-are in Skrinchik's window, which is opened again from the task bar: the tray icon does not
-stop a recording on Windows yet.
+window that is minimised stands still in it until it is shown again. A recording is stopped
+with a click on the tray icon, which has a red dot for as long as the screen is recorded, or
+with **Stop Recording** in its menu; the time and **Stop** are also in Skrinchik's window,
+which is opened again from the task bar (the only way when the tray icon is hidden in
+Preferences).
 
 **The codec is not part of Skrinchik.** H.264 is covered by patents, and whoever hands out
 an encoder answers for them. So the program has no encoder of its own: on the first recording

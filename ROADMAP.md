@@ -10,20 +10,21 @@ Written, not yet released: the recording and its editor are built on Windows fro
 code as on Linux, with the pictures taken through Windows.Graphics.Capture (`wincap.rs`), the
 mouse pointer read from the system and drawn by the program, the win64 OpenH264 library of
 version 2.7.0 downloaded from Cisco, a list of screens and windows to choose from in place
-of the system's dialog, and the program's own window kept out of the pictures. It was tried
+of the system's dialog, the program's own window kept out of the pictures, and the tray icon
+showing a recording with a red dot and stopping it on a click, as on Linux. It was tried
 on Windows 11 with two screens, by the tests and by scripted runs of the window (a screen and
-a window recorded, opened in the editor and kept in the history). What is left:
+a window recorded, opened in the editor and kept in the history; a recording stopped by the
+message a click on the tray icon sends). What is left:
 
-- **Stopping from the tray** — the tray icon of Windows does not show a recording and
-  cannot stop it, as the one on Linux does (`instance::recording` and
-  `instance::stop_recording` are there for it); nor has its menu **Record the Screen…**.
 - **The list of what can be recorded** is made when it opens and not renewed while it is
   open, and has no small pictures of the windows.
 - **Windows on ARM** — Cisco publishes a library for it, but there is no machine to try it on.
 - **To try by hand** — Windows 10 (the yellow frame, and a version before 2004, where the
   system draws the pointer), a screen scaled to 125–200 %, a recording of a window that is
   moved to another screen, resized, minimised and closed, the pointer over a window that
-  lies under another one, a recording stopped by closing the program, the download of the
+  lies under another one, a recording stopped by closing the program, the tray icon itself
+  (the red dot as the task bar draws it, the menu, and whether the window comes to the front
+  over other programs when the recording is stopped from the tray), the download of the
   codec from the question in the window, and the whole editor (cutting, notes, the light on
   the pointer, GIF, a smaller copy) by mouse on Windows.
 - **CI** — the Screenshots job makes its pictures on Linux only: the windows of a recording

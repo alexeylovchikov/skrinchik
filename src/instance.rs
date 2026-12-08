@@ -202,10 +202,22 @@ pub fn recording() -> bool {
     file().is_some_and(|f| recording_in(&f.with_file_name(RECORDING_FILE)))
 }
 
+/// The process whose window records the screen now, for the tray of Windows to let that
+/// window come to the front when the recording is stopped from the tray.
+#[cfg(windows)]
+pub fn recording_process() -> Option<u32> {
+    file().and_then(|f| recorder_in(&f.with_file_name(RECORDING_FILE)))
+}
+
 fn recording_in(file: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(file) else { return false };
-    let Some(pid) = text.lines().nth(1).and_then(|l| l.trim().parse::<u32>().ok()) else { return false };
-    process_runs(pid)
+    recorder_in(file).is_some()
+}
+
+/// The number of the process that says in `file` that it records, if it still runs.
+fn recorder_in(file: &Path) -> Option<u32> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let pid = text.lines().nth(1)?.trim().parse::<u32>().ok()?;
+    process_runs(pid).then_some(pid)
 }
 
 fn process_runs(pid: u32) -> bool {

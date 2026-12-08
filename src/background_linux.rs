@@ -268,37 +268,12 @@ fn tray_icons(recording: bool) -> Vec<ksni::Icon> {
         .map(|size| {
             let mut small = image::imageops::resize(&img, size, size, image::imageops::FilterType::Triangle);
             if recording {
-                red_dot(&mut small);
+                super::red_dot(&mut small);
             }
             let data = small.pixels().flat_map(|p| [p[3], p[0], p[1], p[2]]).collect();
             ksni::Icon { width: size as i32, height: size as i32, data }
         })
         .collect()
-}
-
-/// Lays the red dot of a recording over the lower right part of a square icon, with soft
-/// edges a pixel wide.
-fn red_dot(img: &mut image::RgbaImage) {
-    let size = img.width() as f32;
-    let (r, ring) = (size * 0.25, (size * 0.07).max(1.5));
-    let (cx, cy) = (size - r - ring, size - r - ring);
-    for (x, y, p) in img.enumerate_pixels_mut() {
-        let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
-        // how much of the pixel the dot and its ring cover
-        let cover = |edge: f32| (edge - d + 0.5).clamp(0.0, 1.0);
-        let (outer, inner) = (cover(r + ring), cover(r));
-        if outer <= 0.0 {
-            continue;
-        }
-        let over = |base: [u8; 4], color: [u8; 3], a: f32| -> [u8; 4] {
-            let ba = base[3] as f32 / 255.0;
-            let oa = a + ba * (1.0 - a);
-            let mix = |c: u8, b: u8| if oa > 0.0 { ((c as f32 * a + b as f32 * ba * (1.0 - a)) / oa).round() as u8 } else { 0 };
-            [mix(color[0], base[0]), mix(color[1], base[1]), mix(color[2], base[2]), (oa * 255.0).round() as u8]
-        };
-        let ringed = over(p.0, [255, 255, 255], outer);
-        p.0 = over(ringed, [0xe5, 0x48, 0x4d], inner);
-    }
 }
 
 impl ksni::Tray for Tray {
