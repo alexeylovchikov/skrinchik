@@ -1768,7 +1768,10 @@ impl State {
         // as the time at its left and the steps back at its right leave it room: where the
         // row has none, the length of the recording goes first, then the time it stands at
         let words_at = tools_right + if saving { 16.0 } else { 14.0 };
-        let right = area.right() - 12.0 - 116.0 - 8.0 - 82.0 - 10.0;
+        // the two glasses that draw the time line longer and shorter stand before the steps
+        // back, where the row has room for them beside play (Ctrl and the wheel do the same)
+        let glasses = area.right() - 12.0 - 116.0 - 8.0 - 82.0 - 10.0 - 40.0 >= tools_right + 12.0;
+        let right = area.right() - 12.0 - 116.0 - if glasses { 8.0 + 82.0 } else { 0.0 } - 10.0;
         let room = right - 40.0 - 12.0 - words_at;
         let mut words = words;
         if !saving && words.size().x > room {
@@ -1798,13 +1801,15 @@ impl State {
         let clear = button(ui, pos2(history.left() + 92.0, row_y), "video-clear", ic::TRASH, !saving && !framing && !sh.edit.notes.is_empty(), tr("Clear all annotations"));
         // beside them the time line is made longer, until every picture has its mark, and
         // shorter again: around where the recording stands, if that is in sight
-        let longer = group(ui, history.left() - 8.0 - 82.0, 2);
-        let around = if span.sees(at) { span.x_of(at) } else { line.center().x };
-        if button(ui, pos2(longer.left() + 24.0, row_y), "video-line-shorter", ic::MAGNIFYING_GLASS_MINUS, span.zoom > 1.0, tr("Time Line: Zoom Out (Ctrl+Wheel)")) {
-            next = next.longer(0.5, around, most);
-        }
-        if button(ui, pos2(longer.left() + 58.0, row_y), "video-line-longer", ic::MAGNIFYING_GLASS_PLUS, span.zoom < most, tr("Time Line: Zoom In (Ctrl+Wheel)")) {
-            next = next.longer(2.0, around, most);
+        if glasses {
+            let longer = group(ui, history.left() - 8.0 - 82.0, 2);
+            let around = if span.sees(at) { span.x_of(at) } else { line.center().x };
+            if button(ui, pos2(longer.left() + 24.0, row_y), "video-line-shorter", ic::MAGNIFYING_GLASS_MINUS, span.zoom > 1.0, tr("Time Line: Zoom Out (Ctrl+Wheel)")) {
+                next = next.longer(0.5, around, most);
+            }
+            if button(ui, pos2(longer.left() + 58.0, row_y), "video-line-longer", ic::MAGNIFYING_GLASS_PLUS, span.zoom < most, tr("Time Line: Zoom In (Ctrl+Wheel)")) {
+                next = next.longer(2.0, around, most);
+            }
         }
         if (next.zoom, next.from) != sh.line {
             sh.line = (next.zoom, next.from);
@@ -1900,7 +1905,8 @@ impl State {
             if player.playing() {
                 // the time line and the clock go on between two pictures of a still screen,
                 // and a note comes and goes at its time
-                let pixels = (area.width() * ctx.pixels_per_point()).max(1.0) as u64;
+                // (a pixel of the line as it is drawn, which may be longer than its place)
+                let pixels = (area.width() * ctx.pixels_per_point() * span.zoom as f32).max(1.0) as u64;
                 // and the picture gets larger and moves with the pointer
                 let most = if sh.edit.notes.is_empty() && sh.followed().is_empty() { 100 } else { 33 };
                 ctx.request_repaint_after(std::time::Duration::from_millis((length * 1000 / scale / pixels).clamp(33, most)));
