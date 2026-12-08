@@ -1,5 +1,5 @@
 //! The Preferences window: where screenshots are saved and in what format, the screenshot
-//! key, and running in the background.
+//! key, one window or a window each time, and running in the background.
 
 use crate::i18n::{self, tr};
 use crate::background;
@@ -51,6 +51,9 @@ pub struct Preferences {
     pub format: Format,
     /// Look on GitHub for a newer version once a day. On unless turned off.
     pub check_updates: bool,
+    /// A screenshot or a file opens in the window that is open, not in a new one. On unless
+    /// turned off.
+    pub one_window: bool,
 }
 
 impl Preferences {
@@ -58,13 +61,15 @@ impl Preferences {
         let save_dir = read_setting(SAVE_DIR).filter(|s| !s.is_empty()).map(PathBuf::from);
         let format = read_setting(SAVE_FORMAT).and_then(|s| Format::from_key(&s)).unwrap_or(Format::Png);
         let check_updates = read_setting(UPDATE_CHECK).is_none_or(|v| v != "off");
-        Preferences { save_dir, format, check_updates }
+        let one_window = crate::instance::wanted();
+        Preferences { save_dir, format, check_updates, one_window }
     }
 
     fn save(&self) {
         let _ = write_setting(SAVE_DIR, &self.save_dir.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default());
         let _ = write_setting(SAVE_FORMAT, self.format.ext());
         let _ = write_setting(UPDATE_CHECK, if self.check_updates { "on" } else { "off" });
+        let _ = write_setting(crate::instance::SETTING, if self.one_window { "on" } else { "off" });
     }
 }
 
@@ -137,7 +142,7 @@ pub fn ui(win: &mut Window, ui: &mut Ui, full: Rect, prefs: &mut Preferences, bg
                 ui.set_width(ui.available_width());
 
                 section_title(ui, tr("Interface"));
-                let rows = card_rows(ui, &[58.0]);
+                let rows = card_rows(ui, &[58.0, 58.0]);
                 two_lines(ui, rows[0], tr("Language"), tr("The language of the menus and messages"));
                 let names: Vec<&str> = i18n::ALL.iter().map(|l| l.name()).collect();
                 let now = i18n::ALL.iter().position(|l| *l == i18n::lang()).unwrap_or(0);
@@ -145,6 +150,10 @@ pub fn ui(win: &mut Window, ui: &mut Ui, full: Rect, prefs: &mut Preferences, bg
                     i18n::set(i18n::ALL[i]);
                     let _ = write_setting(i18n::KEY, i18n::ALL[i].code());
                 }
+                two_lines(ui, rows[1], tr("Open in One Window"), tr("A new screenshot or file opens in the window that is already open"));
+                let was = prefs.one_window;
+                switch(ui, pos2(rows[1].right() - 14.0, rows[1].center().y), Id::new("prefs-one-window"), &mut prefs.one_window);
+                changed |= was != prefs.one_window;
 
                 ui.add_space(10.0);
                 section_title(ui, tr("Screenshots"));

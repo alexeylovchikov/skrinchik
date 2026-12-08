@@ -484,6 +484,9 @@ pub struct App {
     models_win: ModelsWin,
     ocr_rx: Option<mpsc::Receiver<Result<String, String>>>,
     demo_ocr: Option<DemoOcr>,
+    /// Listening for the program started again while this window is open, to take on what it
+    /// was started for: a screenshot or a file opens here, in place of a window of its own.
+    instance: Option<crate::instance::Listener>,
 }
 
 impl App {
@@ -521,6 +524,13 @@ impl App {
 
         // a run that takes a picture of the window keeps out of the user's history
         let history_root = if screenshot.is_some() && std::env::var_os("SKRINCHIK_DATA_DIR").is_none() { None } else { history::root() };
+        // and does not take on what the user's program is started for
+        let instance = if screenshot.is_some() && std::env::var_os("SKRINCHIK_DATA_DIR").is_none() {
+            None
+        } else {
+            let ctx = cc.egui_ctx.clone();
+            crate::instance::listen(move || ctx.request_repaint())
+        };
         let saver = history_root.is_some().then(|| {
             let ctx = cc.egui_ctx.clone();
             history::Saver::new(move || ctx.request_repaint())
@@ -639,6 +649,7 @@ impl App {
             models_win: ModelsWin::default(),
             ocr_rx: None,
             demo_ocr: None,
+            instance,
         };
         if let Some(dir) = &app.tessdata {
             models::sweep_partial(dir, std::time::Duration::from_secs(3600));
@@ -914,6 +925,59 @@ impl App {
             // at once: the picture is in the history before anything is drawn on it
             self.save_project();
         }
+    }
+
+    /// What the program, started again while this window is open, asks of it. Each is
+    /// answered: no, and the program opens a window of its own.
+    fn take_asked(&mut self, ctx: &egui::Context) {
+        use crate::instance::Ask;
+        while let Some(asked) = self.instance.as_ref().and_then(|l| l.take()) {
+            // too late: the program that asked has opened its own window by now
+            if !asked.in_time() {
+                asked.answer(false);
+                continue;
+            }
+            // a screenshot being taken or about to be: the window is out of the way meanwhile
+            let taking = self.capture_rx.is_some() || self.picker.is_some() || self.countdown.is_some();
+            // recording the screen, or writing a recording: nothing else is started here
+            let busy = self.rec.open() || self.video.locked();
+            let took = match asked.ask.clone() {
+                // already being taken: the second is the same screenshot
+                Ask::Capture(_) if self.capture_rx.is_some() || self.picker.is_some() => true,
+                Ask::Capture(_) if busy || self.countdown.is_some() => false,
+                Ask::Capture(area) => {
+                    if let Some(area) = area {
+                        picker::remember(area);
+                    }
+                    self.start_capture(ctx);
+                    self.capture_rx.is_some()
+                }
+                Ask::Open(_) if busy || taking => false,
+                Ask::Open(path) => {
+                    // answered first: a large picture could take longer to open than the
+                    // program that asked waits, and it would open it a second time
+                    asked.answer(true);
+                    self.open_path(&path);
+                    self.come_forward(ctx);
+                    continue;
+                }
+                Ask::Show => {
+                    if !taking {
+                        self.come_forward(ctx);
+                    }
+                    true
+                }
+            };
+            asked.answer(took);
+        }
+    }
+
+    /// Brings the window in front of the others, where the system lets a program do that.
+    fn come_forward(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
     }
 
     fn open_path(&mut self, p: &std::path::Path) {
@@ -3113,6 +3177,7 @@ impl eframe::App for App {
             let event = self.video.show(ctx, &path);
             self.video_event(ctx, event);
         }
+        self.take_asked(ctx);
         let event = self.video.poll(ctx, self.rec.open());
         self.video_event(ctx, event);
         if self.countdown.as_ref().is_some_and(|c| std::time::Instant::now() >= c.at) {
@@ -3157,6 +3222,8 @@ impl eframe::App for App {
                         cover::cloak(h, false);
                     }
                 }
+                // with the picker the window was opened for still to come, it stays one
+                let done = r.is_some();
                 match r {
                     Some(Ok(cap)) => {
                         let name = trf("Screenshot {}", &[&clock_now()]);
@@ -3166,6 +3233,9 @@ impl eframe::App for App {
                     Some(Err(_)) if self.capture_only && self.base.is_none() => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                     Some(Err(e)) => self.show_toast(e),
                     None => {}
+                }
+                if done {
+                    self.capture_only = false;
                 }
                 ctx.request_repaint();
             }
@@ -3300,7 +3370,7 @@ impl eframe::App for App {
             Some(crate::update_view::Event::Toast(t)) => self.show_toast(t),
             Some(crate::update_view::Event::Quit) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
             // the new version is installed: it is started, and this one closes
-            Some(crate::update_view::Event::Restart) => match crate::update::own_file().map(|exe| std::process::Command::new(exe).spawn()) {
+            Some(crate::update_view::Event::Restart) => match crate::update::own_file().map(|exe| std::process::Command::new(exe).arg(crate::instance::NEW_WINDOW).spawn()) {
                 Some(Ok(_)) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
                 Some(Err(e)) => self.show_toast(trf("Could not start Skrinchik again: {}", &[&e])),
                 None => self.show_toast(tr("Could not start Skrinchik again: its file is not found").to_string()),

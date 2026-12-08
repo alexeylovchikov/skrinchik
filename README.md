@@ -193,7 +193,8 @@ The name is the Russian diminutive of "screenshot".
   new area from where it is pressed, over the one there is. The program also runs in
   the background with an icon in the tray (click it for a screenshot); from the main menu it
   can start with Windows (on by default), take over the Print Screen key from the Snipping
-  Tool, and hide its tray icon. Every screenshot opens in a window of its own. On Windows older than
+  Tool, and hide its tray icon. A screenshot opens in the window that is open (see
+  [One window](#one-window)). On Windows older than
   Windows 10 version 1903 the recognition engine cannot open the models from a user folder
   with letters outside the system's own code page in its name; point `SKRINCHIK_DATA_DIR`
   at a folder with a plain path there.
@@ -521,6 +522,23 @@ installed from the RPM, **Install** downloads the new RPM, checks it the same wa
 installs it with `dnf` without questions; the system asks for your password, and
 **Restart Skrinchik** starts the new version. Save or copy the open picture first.
 Everywhere else the window leads to the release page.
+
+## One window
+
+When the program is started while a window of it is open — a screenshot from a keyboard
+shortcut or the tray, a picture opened from the file manager, or the program started from
+the menu — what it was started for goes to the open window, which comes to the front, and no
+new window opens: earlier pictures stay one click away in the history. **Open in One Window**
+in Preferences turns this off, and then every start opens a window of its own. While the open
+window records the screen, counts down to a screenshot or writes a recording, a picture or a
+screenshot opens in a new window as before; `--new-window` always starts one.
+
+The open window listens on a port of this computer only (127.0.0.1) and writes it, with a
+secret made up for it, into the file `instance` in the program's data folder, readable by the
+user alone; a program started later reads it, says the secret and what it wants, and waits up
+to three seconds for the window to take it on. Some desktops (GNOME on Wayland among them) do
+not let a program bring its window to the front by itself: there the window may only blink in
+the panel.
 
 ## Interface language
 

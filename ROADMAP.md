@@ -77,6 +77,16 @@ Covered by tests and a headless compositor, but not yet tried by hand:
 - A recording called off or broken off by a crash: its project leaves the history again.
 - Cancelling **Save** with the button that takes its place while a recording is written.
 - Deleting the open recording from the history in the side panel.
+- **One window** (`instance.rs`), tried only in a headless compositor on Linux:
+  - On Windows, whether the firewall asks about the port the open window listens on
+    (127.0.0.1 only, so it should not).
+  - On Windows, whether a screenshot handed from the tray or Print Screen to the open window
+    gets the keyboard: Windows may not let a process that was not started by the user's key
+    or click take the foreground, so the picker could show with Enter and Esc doing nothing.
+    If so, the program that is started should call `AllowSetForegroundWindow` for the open
+    window's process before it hands over.
+  - On GNOME under Wayland, whether the window comes to the front after a picture is handed
+    to it, or only blinks in the panel.
 
 ## Not planned
 

@@ -18,6 +18,7 @@ mod heal;
 mod history;
 mod i18n;
 mod i18n_text;
+mod instance;
 mod json;
 mod models;
 #[cfg(target_os = "linux")]
@@ -96,6 +97,8 @@ fn main() -> eframe::Result<()> {
     let mut open_path: Option<std::path::PathBuf> = None;
     // started for one screenshot: the window stays hidden until the picker covers the screen
     let mut capture = false;
+    let mut region = None;
+    let mut new_window = false;
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--background" {
@@ -107,7 +110,8 @@ fn main() -> eframe::Result<()> {
         }
         // the area of the last screenshot, from the background process: the picker starts with it
         if args[i] == "--region" && i + 1 < args.len() {
-            if let Some(area) = picker::parse_region(&args[i + 1]) {
+            region = picker::parse_region(&args[i + 1]);
+            if let Some(area) = region {
                 picker::remember(area);
             }
             i += 2;
@@ -118,10 +122,27 @@ fn main() -> eframe::Result<()> {
             i += 2;
             continue;
         }
+        if args[i] == instance::NEW_WINDOW {
+            new_window = true;
+        }
         if !args[i].starts_with("--") {
             open_path = Some(args[i].clone().into());
         }
         i += 1;
+    }
+
+    // a window is open already: it takes the screenshot or the file, and this program ends
+    if screenshot.is_none() && !new_window && instance::wanted() {
+        let ask = if capture {
+            instance::Ask::Capture(region)
+        } else if let Some(path) = &open_path {
+            instance::Ask::Open(instance::whole(path))
+        } else {
+            instance::Ask::Show
+        };
+        if instance::hand_over(&ask) {
+            return Ok(());
+        }
     }
 
     let size = if screenshot.is_some() { [930.0, 700.0] } else { [1060.0, 760.0] };

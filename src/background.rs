@@ -3,9 +3,10 @@
 //!
 //! The background part is a separate process of the same program, started with
 //! `--background`. It has no window of its own: each screenshot it takes is a new process
-//! started with `--capture`, so every screenshot gets its own window and as many can be open
-//! at once as the user likes. The windows change the settings and tell the background
-//! process to read them again.
+//! started with `--capture`, which hands the screenshot to the window that is open and ends
+//! (see `instance`), or opens a window of its own when there is none or the user asked in
+//! Preferences for a window each time. The windows change the settings and tell the
+//! background process to read them again.
 //!
 //! Only Windows has it for now; elsewhere `supported` says no and the rest does nothing.
 
