@@ -1,14 +1,19 @@
-//! Recording the screen into a video file (Linux).
+//! Recording the screen into a video file.
 //!
-//! The system is asked to share a screen or a window (it shows its own dialog to choose which)
-//! and hands the pictures over through PipeWire. A thread of its own turns them into H.264
+//! On Linux the system is asked to share a screen or a window (it shows its own dialog to
+//! choose which) and hands the pictures over through PipeWire. On Windows the user chooses a
+//! screen or a window in the program's own window, and the system hands its pictures over
+//! through Windows.Graphics.Capture (see `wincap`). A thread of its own turns them into H.264
 //! with the OpenH264 library and writes them into an MP4 file, so a recording goes on whatever
 //! the window is doing, minimised or behind other windows.
 
 use crate::codec::{self, Yuv};
 use crate::i18n::{tr, trf};
 use crate::overlay::Layer;
-use crate::{mp4, pipewire};
+use crate::mp4;
+#[cfg(target_os = "linux")]
+use crate::pipewire;
+use crate::screen::{self, What};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
@@ -88,13 +93,14 @@ impl Recording {
     }
 }
 
-/// Starts a recording into `path`. `wake` is called whenever there is news for the window.
-pub fn start(path: PathBuf, wake: impl Fn() + Send + 'static) -> Recording {
+/// Starts a recording of `what` into `path`. `wake` is called whenever there is news for
+/// the window.
+pub fn start(path: PathBuf, what: What, wake: impl Fn() + Send + 'static) -> Recording {
     let status = Arc::new(Status::default());
     let (tx, done) = mpsc::channel();
     let st = status.clone();
     std::thread::spawn(move || {
-        let outcome = run(&path, &st, &wake);
+        let outcome = run(&path, what, &st, &wake);
         let _ = tx.send(outcome);
         wake();
     });
@@ -134,9 +140,9 @@ struct Waiting {
     fresh: bool,
     /// The pointer as it was last told of, the look it is drawn with, and what of it the
     /// last picture taken in shows.
-    pointer: Option<pipewire::Pointer>,
+    pointer: Option<screen::Pointer>,
     sprite: Option<Sprite>,
-    drawn: Option<pipewire::Pointer>,
+    drawn: Option<screen::Pointer>,
 }
 
 impl Waiting {
@@ -190,7 +196,7 @@ impl Waiting {
 
 /// The look of the pointer made ready to be drawn into pictures of the recording.
 struct Sprite {
-    look: Arc<pipewire::Look>,
+    look: Arc<screen::Look>,
     /// How many times smaller than the screen the recording is, and the look with it.
     scale: usize,
     rgba: Vec<u8>,
@@ -203,7 +209,7 @@ struct Sprite {
 }
 
 impl Sprite {
-    fn new(look: &Arc<pipewire::Look>, scale: usize) -> Sprite {
+    fn new(look: &Arc<screen::Look>, scale: usize) -> Sprite {
         let (width, height) = (look.width.div_ceil(scale), look.height.div_ceil(scale));
         let mut rgba = vec![0u8; width * height * 4];
         // each pixel is the mean of those of the look that it stands for
@@ -256,7 +262,7 @@ impl Slot {
     /// each other: a pointer that keeps moving makes a picture as often as one may be made,
     /// and what the screen shows meanwhile must not be left out for coming "too soon" after
     /// those.
-    fn offer(&self, raw: Option<&pipewire::Raw>, pointer: Option<&pipewire::Pointer>) {
+    fn offer(&self, raw: Option<&screen::Raw>, pointer: Option<&screen::Pointer>) {
         let now = Instant::now();
         let mut w = self.lock();
         if let (true, Some(p)) = (w.apart, pointer) {
@@ -324,12 +330,17 @@ impl Slot {
 
 /// A screen that is being shared. Dropping it ends the sharing.
 struct Source {
+    #[cfg(target_os = "linux")]
     stream: Option<pipewire::Stream>,
+    #[cfg(target_os = "linux")]
     shared: Option<Shared>,
+    #[cfg(windows)]
+    capture: Option<crate::wincap::Capture>,
     pattern: Option<Arc<AtomicBool>>,
 }
 
 /// The session with the system in which the screen is shared.
+#[cfg(target_os = "linux")]
 struct Shared {
     _proxy: ashpd::desktop::screencast::Screencast,
     session: ashpd::desktop::Session<ashpd::desktop::screencast::Screencast>,
@@ -338,9 +349,16 @@ struct Shared {
 impl Drop for Source {
     fn drop(&mut self) {
         // first the reader, then what it reads from
-        self.stream = None;
-        if let Some(s) = self.shared.take() {
-            let _ = pollster::block_on(s.session.close());
+        #[cfg(target_os = "linux")]
+        {
+            self.stream = None;
+            if let Some(s) = self.shared.take() {
+                let _ = pollster::block_on(s.session.close());
+            }
+        }
+        #[cfg(windows)]
+        {
+            self.capture = None;
         }
         if let Some(p) = &self.pattern {
             p.store(true, Ordering::Relaxed);
@@ -349,19 +367,54 @@ impl Drop for Source {
 }
 
 enum NoSource {
+    /// The user did not share a screen when the system asked.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Cancelled,
     Failed(String),
 }
 
-fn open_source(slot: &Arc<Slot>) -> Result<Source, NoSource> {
+impl Source {
+    /// A source of pictures that come from nowhere in the system.
+    fn of_pattern(off: Arc<AtomicBool>) -> Source {
+        Source {
+            #[cfg(target_os = "linux")]
+            stream: None,
+            #[cfg(target_os = "linux")]
+            shared: None,
+            #[cfg(windows)]
+            capture: None,
+            pattern: Some(off),
+        }
+    }
+}
+
+fn open_source(slot: &Arc<Slot>, what: What) -> Result<Source, NoSource> {
     // For automated checks: moving stripes in place of a screen, with no system dialog.
     if std::env::var_os("SKRINCHIK_FAKE_CAPTURE").is_some() {
         slot.lock().apart = true;
         let off = Arc::new(AtomicBool::new(false));
         let (slot, off2) = (slot.clone(), off.clone());
         std::thread::spawn(move || pattern(&slot, &off2));
-        return Ok(Source { stream: None, shared: None, pattern: Some(off) });
+        return Ok(Source::of_pattern(off));
     }
+    open_screen(slot, what)
+}
+
+/// The screen or the window the user chose in the program's window, read through the
+/// capture of Windows.
+#[cfg(windows)]
+fn open_screen(slot: &Arc<Slot>, what: What) -> Result<Source, NoSource> {
+    let mut capture = crate::wincap::Capture::open(what).map_err(|e| NoSource::Failed(trf("Couldn't read the screen: {}", &[&e])))?;
+    // known before the first picture comes
+    slot.lock().apart = capture.apart;
+    let (on_frame, on_end) = (slot.clone(), slot.clone());
+    capture.start(Box::new(move |raw, pointer| on_frame.offer(raw, pointer)), Box::new(move |why| on_end.end(why)));
+    Ok(Source { capture: Some(capture), pattern: None })
+}
+
+/// What the user shares when the system asks, read from PipeWire.
+#[cfg(target_os = "linux")]
+fn open_screen(slot: &Arc<Slot>, _what: What) -> Result<Source, NoSource> {
     // For checks as well: a stream that is already shared, by its PipeWire node.
     let node = std::env::var("SKRINCHIK_RECORD_NODE").ok().and_then(|v| v.parse::<u32>().ok());
     let (shared, node, remote, apart) = match node {
@@ -389,6 +442,7 @@ fn open_source(slot: &Arc<Slot>) -> Result<Source, NoSource> {
 /// Asks the system to share a screen or a window: it shows its dialog to choose which. Gives
 /// the session, the PipeWire node of the pictures, the connection to read them through, and
 /// whether the mouse pointer is told of beside the pictures and not drawn into them.
+#[cfg(target_os = "linux")]
 fn share() -> Result<(Shared, u32, std::os::fd::OwnedFd, bool), NoSource> {
     use ashpd::desktop::ResponseError;
     use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
@@ -423,7 +477,7 @@ fn share() -> Result<(Shared, u32, std::os::fd::OwnedFd, bool), NoSource> {
 fn pattern(slot: &Slot, off: &AtomicBool) {
     let (w, h) = (640usize, 360usize);
     let mut data = vec![0u8; w * h * 4];
-    let mut pointer = pipewire::Pointer { look: Arc::new(arrow()), ..Default::default() };
+    let mut pointer = screen::Pointer { look: Arc::new(arrow()), ..Default::default() };
     let mut n = 0usize;
     while !off.load(Ordering::Relaxed) {
         for y in 0..h {
@@ -436,14 +490,14 @@ fn pattern(slot: &Slot, off: &AtomicBool) {
         let t = n as f32 / FPS as f32;
         (pointer.x, pointer.y) = ((320.0 + 240.0 * (t * 1.3).cos()) as i32, (180.0 + 130.0 * (t * 0.9).sin()) as i32);
         pointer.shown = n % 240 < 210;
-        slot.offer(Some(&pipewire::Raw { data: &data, width: w, height: h, stride: w * 4, bgr: true }), Some(&pointer));
+        slot.offer(Some(&screen::Raw { data: &data, width: w, height: h, stride: w * 4, bgr: true }), Some(&pointer));
         n += 1;
         std::thread::sleep(Duration::from_millis(1000 / FPS));
     }
 }
 
 /// A plain arrow, black with a white edge, its point in its corner.
-fn arrow() -> pipewire::Look {
+fn arrow() -> screen::Look {
     let (width, height) = (16usize, 22usize);
     let inside = |x: i32, y: i32| x >= 0 && y < 20 && x * 10 <= y * 7;
     let mut rgba = vec![0u8; width * height * 4];
@@ -454,14 +508,14 @@ fn arrow() -> pipewire::Look {
             p.copy_from_slice(&if edge { [255; 4] } else { [0, 0, 0, 255] });
         }
     }
-    pipewire::Look { rgba, width, height, hot: (0, 0) }
+    screen::Look { rgba, width, height, hot: (0, 0) }
 }
 
 // ------------------------------------------------------------ the recording itself
 
-fn run(path: &Path, status: &Status, wake: &dyn Fn()) -> Outcome {
+fn run(path: &Path, what: What, status: &Status, wake: &dyn Fn()) -> Outcome {
     let slot = Arc::new(Slot::default());
-    let source = match open_source(&slot) {
+    let source = match open_source(&slot, what) {
         Ok(s) => s,
         Err(NoSource::Cancelled) => return Outcome::Cancelled,
         Err(NoSource::Failed(e)) => return Outcome::Failed(e),
@@ -572,7 +626,7 @@ mod tests {
     fn pictures_that_come_too_soon_are_left_out() {
         let slot = Slot::default();
         let data = vec![0u8; 4 * 4 * 4];
-        let raw = Some(&pipewire::Raw { data: &data, width: 4, height: 4, stride: 16, bgr: true });
+        let raw = Some(&screen::Raw { data: &data, width: 4, height: 4, stride: 16, bgr: true });
         slot.offer(raw, None);
         assert!(slot.lock().picture.is_some());
         // one waits already: the next is not taken, nor is one that comes right after it is fetched
@@ -590,14 +644,14 @@ mod tests {
     fn the_first_picture_sets_the_size_of_the_recording() {
         let slot = Slot::default();
         let big = vec![0u8; 8 * 6 * 4];
-        slot.offer(Some(&pipewire::Raw { data: &big, width: 8, height: 6, stride: 32, bgr: true }), None);
+        slot.offer(Some(&screen::Raw { data: &big, width: 8, height: 6, stride: 32, bgr: true }), None);
         let (yuv, ..) = slot.take(Duration::ZERO).0.unwrap();
         assert_eq!((yuv.width, yuv.height), (8, 6));
         slot.give_back(yuv);
         std::thread::sleep(MIN_GAP);
         // the window being recorded got smaller: the recording keeps its size
         let small = vec![0u8; 4 * 4 * 4];
-        slot.offer(Some(&pipewire::Raw { data: &small, width: 4, height: 4, stride: 16, bgr: true }), None);
+        slot.offer(Some(&screen::Raw { data: &small, width: 4, height: 4, stride: 16, bgr: true }), None);
         let (yuv, ..) = slot.take(Duration::ZERO).0.unwrap();
         assert_eq!((yuv.width, yuv.height), (8, 6));
     }
@@ -608,9 +662,9 @@ mod tests {
         [90u8, 90, 90, 255].repeat(16 * 12)
     }
 
-    fn square(x: i32, y: i32, shown: bool) -> pipewire::Pointer {
-        thread_local!(static LOOK: Arc<pipewire::Look> = Arc::new(pipewire::Look { rgba: vec![255; 3 * 3 * 4], width: 3, height: 3, hot: (1, 1) }));
-        pipewire::Pointer { shown, x, y, look: LOOK.with(|l| l.clone()) }
+    fn square(x: i32, y: i32, shown: bool) -> screen::Pointer {
+        thread_local!(static LOOK: Arc<screen::Look> = Arc::new(screen::Look { rgba: vec![255; 3 * 3 * 4], width: 3, height: 3, hot: (1, 1) }));
+        screen::Pointer { shown, x, y, look: LOOK.with(|l| l.clone()) }
     }
 
     /// The pixels of a picture that are white, as a box: left, top, right, bottom.
@@ -625,7 +679,7 @@ mod tests {
         let slot = Slot::default();
         slot.lock().apart = true;
         let data = grey();
-        let raw = Some(&pipewire::Raw { data: &data, width: 16, height: 12, stride: 64, bgr: true });
+        let raw = Some(&screen::Raw { data: &data, width: 16, height: 12, stride: 64, bgr: true });
         slot.offer(raw, Some(&square(5, 7, true)));
         let (yuv, _, spot) = slot.take(Duration::ZERO).0.unwrap();
         assert_eq!((white(&yuv), spot), (Some((4, 6, 6, 8)), Some((5, 7))));
@@ -664,8 +718,8 @@ mod tests {
         let slot = Slot::default();
         slot.lock().apart = true;
         let (dark, bright) = (grey(), [200u8, 200, 200, 255].repeat(16 * 12));
-        fn raw(data: &[u8]) -> pipewire::Raw<'_> {
-            pipewire::Raw { data, width: 16, height: 12, stride: 64, bgr: true }
+        fn raw(data: &[u8]) -> screen::Raw<'_> {
+            screen::Raw { data, width: 16, height: 12, stride: 64, bgr: true }
         }
         let shade = |yuv: &Yuv| yuv.data[0];
         slot.offer(Some(&raw(&dark)), Some(&square(5, 7, true)));
@@ -704,7 +758,7 @@ mod tests {
     fn a_pointer_that_is_in_the_pictures_already_is_left_alone() {
         let slot = Slot::default();
         let data = grey();
-        slot.offer(Some(&pipewire::Raw { data: &data, width: 16, height: 12, stride: 64, bgr: true }), Some(&square(5, 7, true)));
+        slot.offer(Some(&screen::Raw { data: &data, width: 16, height: 12, stride: 64, bgr: true }), Some(&square(5, 7, true)));
         let (yuv, _, spot) = slot.take(Duration::ZERO).0.unwrap();
         assert_eq!((white(&yuv), spot), (None, None));
         std::thread::sleep(MIN_GAP);
@@ -714,7 +768,7 @@ mod tests {
 
     #[test]
     fn the_look_of_the_pointer_gets_smaller_with_the_picture() {
-        let look = Arc::new(pipewire::Look { rgba: vec![255; 3 * 5 * 4], width: 3, height: 5, hot: (2, 3) });
+        let look = Arc::new(screen::Look { rgba: vec![255; 3 * 5 * 4], width: 3, height: 5, hot: (2, 3) });
         let s = Sprite::new(&look, 2);
         assert_eq!((s.width, s.height, s.hot), (2, 3, (1, 1)));
         // whole pixels where the look covers all four, half and a quarter at its edges
@@ -735,13 +789,20 @@ mod tests {
     /// Records moving stripes for two seconds with the real library:
     /// `SKRINCHIK_FAKE_CAPTURE=1 SKRINCHIK_DATA_DIR=<folder with codecs/> SKRINCHIK_TEST_OUT=<file.mp4>
     /// cargo test record -- --ignored`. With `SKRINCHIK_RECORD_NODE=<node>` in place of
-    /// `SKRINCHIK_FAKE_CAPTURE` it records a screen that is already shared.
+    /// `SKRINCHIK_FAKE_CAPTURE` it records a screen that is already shared (Linux); with
+    /// neither, on Windows, the main screen.
     #[test]
     #[ignore]
     fn a_recording_is_written() {
         let path = PathBuf::from(std::env::var("SKRINCHIK_TEST_OUT").expect("where to write"));
         let secs: u64 = std::env::var("SKRINCHIK_TEST_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
-        let rec = start(path.clone(), || {});
+        // with `SKRINCHIK_FAKE_CAPTURE` nothing of the system is asked for; without it, what
+        // the system asks about on Linux and the main screen on Windows
+        #[cfg(target_os = "linux")]
+        let what = What::Asked;
+        #[cfg(windows)]
+        let what = crate::wincap::screens().first().map(|s| s.what).expect("a screen");
+        let rec = start(path.clone(), what, || {});
         // stopped after `secs`, unless the pictures are over before that
         let outcome = match rec.done.recv_timeout(Duration::from_secs(secs)) {
             Ok(outcome) => outcome,

@@ -5,14 +5,14 @@ mod background;
 mod capture;
 mod catalog;
 mod changelog;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod codec;
 mod cover;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod export;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod cuts;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod follow;
 mod heal;
 mod history;
@@ -21,46 +21,50 @@ mod i18n_text;
 mod instance;
 mod json;
 mod models;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod movie;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod notes;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod mp4;
 mod ocr;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod overlay;
 mod veil;
 mod picker;
 #[cfg(target_os = "linux")]
 mod pipewire;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod player;
 mod preferences;
 #[cfg(target_os = "linux")]
 mod raise;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod record;
 // the window of a recording; where the screen cannot be recorded yet, its stand-in
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 #[path = "record_none.rs"]
 mod record_view;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod record_view;
 mod render;
 mod sample;
+#[cfg(any(target_os = "linux", windows))]
+mod screen;
 mod snippet;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod trim;
 mod update;
 mod update_view;
 // the window a recording is watched in; where recordings cannot be played yet, its stand-in
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 #[path = "video_none.rs"]
 mod video_view;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod video_view;
 mod widgets;
+#[cfg(windows)]
+mod wincap;
 
 use std::sync::Arc;
 

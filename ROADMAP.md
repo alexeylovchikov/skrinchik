@@ -6,32 +6,31 @@ sections is the order the work is planned in; what is already released is in
 
 ## 1. Screen recording on Windows
 
-Screen recording and the recording editor exist on Linux only. On Windows the program is
-built with stand-ins (`src/record_none.rs`, `src/video_none.rs`) that offer nothing:
-**Record the Screen…** is not in the menu, and MP4 files are not opened.
+Written, not yet released: the recording and its editor are built on Windows from the same
+code as on Linux, with the pictures taken through Windows.Graphics.Capture (`wincap.rs`), the
+mouse pointer read from the system and drawn by the program, the win64 OpenH264 library of
+version 2.7.0 downloaded from Cisco, a list of screens and windows to choose from in place
+of the system's dialog, and the program's own window kept out of the pictures. It was tried
+on Windows 11 with two screens, by the tests and by scripted runs of the window (a screen and
+a window recorded, opened in the editor and kept in the history). What is left:
 
-Most of what recording needs is shared code that does not depend on Linux: the MP4 writer
-and reader (`mp4.rs`, `movie.rs`), cutting and saving (`trim.rs`, `cuts.rs`), the GIF and the
-smaller copy (`export.rs`), notes and censor blocks laid on the pictures (`overlay.rs`,
-`veil.rs`, `notes.rs`), the light on the pointer and the zoom around it (`follow.rs`). What
-has to be written for Windows:
+- **Stopping from the tray** — the tray icon of Windows does not show a recording and
+  cannot stop it, as the one on Linux does (`instance::recording` and
+  `instance::stop_recording` are there for it); nor has its menu **Record the Screen…**.
+- **The list of what can be recorded** is made when it opens and not renewed while it is
+  open, and has no small pictures of the windows.
+- **Windows on ARM** — Cisco publishes a library for it, but there is no machine to try it on.
+- **To try by hand** — Windows 10 (the yellow frame, and a version before 2004, where the
+  system draws the pointer), a screen scaled to 125–200 %, a recording of a window that is
+  moved to another screen, resized, minimised and closed, the pointer over a window that
+  lies under another one, a recording stopped by closing the program, the download of the
+  codec from the question in the window, and the whole editor (cutting, notes, the light on
+  the pointer, GIF, a smaller copy) by mouse on Windows.
+- **CI** — the Screenshots job makes its pictures on Linux only: the windows of a recording
+  (`record-choose` is there on Windows only) are not pictured on Windows.
 
-- **Capture** — the pictures of a screen or a window through Windows.Graphics.Capture, in
-  place of the screen-sharing portal and PipeWire, with the program's own window kept out of
-  the recording as on Linux.
-- **The mouse pointer** — where it is in every picture, told beside the pictures (the
-  capture can leave the cursor out), so that the program draws it itself and writes its path
-  into the file; without that, the light and the zoom around the pointer are not offered.
-- **The codec** — OpenH264 from Cisco for Windows (the win64 DLL of the same version 2.7.0
-  that Linux uses), downloaded from Cisco and checked against its checksum the way `codec.rs`
-  does it on Linux, with the licence shown before the download and in **Preferences**.
-- **Turning the stand-ins off** — building `record_view.rs`, `video_view.rs`, `player.rs` and
-  the modules above on Windows, and dealing with what in them is Linux only (paths, the folder
-  for videos, opening a file in another program).
-- **Packaging** — the installer and the zip carry nothing new (the codec is downloaded), but
-  the third-party notices and the README have to say that recording works on Windows.
-
-This part is written and tested on a Windows machine: it cannot be built or run from Linux.
+The capture cannot be built or run from Linux: `wincap.rs` and the Windows parts of
+`record.rs` and `record_view.rs` are compiled by the `windows` CI job and on a Windows machine.
 
 ## 2. Sound in recordings
 

@@ -2311,6 +2311,11 @@ impl App {
             Event::Made(path) => self.film_made(&path),
             Event::StepAside => {
                 self.film_begun();
+                // Windows: the window is in none of the pictures of the recording, also when
+                // it is opened again for its Stop button while a whole screen is recorded
+                if let Some(h) = self.win {
+                    cover::hide_from_capture(h, true);
+                }
                 // a run that takes a picture of the window keeps it where it is, unless it
                 // is told to check just this (`SKRINCHIK_STEP_ASIDE`)
                 if self.shot.is_none() || std::env::var_os("SKRINCHIK_STEP_ASIDE").is_some() {
@@ -2321,6 +2326,9 @@ impl App {
                 // a recording that was made has said so by now
                 self.film_dropped();
                 self.coming_back = true;
+                if let Some(h) = self.win {
+                    cover::hide_from_capture(h, false);
+                }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 ctx.request_repaint();

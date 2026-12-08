@@ -38,11 +38,12 @@ The name is the Russian diminutive of "screenshot".
   window.
   The window counts the seconds down and gets out of the picture by itself; Esc or Cancel
   calls the screenshot off.
-- **Screen recording** (Linux) — **Record the Screen…** in the same menu records a screen or
+- **Screen recording** (Linux and Windows) — **Record the Screen…** in the same menu records a screen or
   a window into an MP4 file (H.264, up to 30 pictures a second, without sound), which is
-  kept in the history as a screenshot is. The system asks what to share; the window then gets out of the way and, when
+  kept in the history as a screenshot is. On Linux the system asks what to share, on Windows
+  the program lists the screens and the open windows to choose from; the window then gets out of the way and, when
   it is opened again, shows the time and a Stop button. Stopping the sharing in the system's
-  panel ends the recording too. A recording cut short by a crash still plays up to its last
+  panel (Linux), or closing the window that is recorded (Windows), ends the recording too. A recording cut short by a crash still plays up to its last
   two seconds. When it is stopped, the recording is opened in the program itself at once,
   and so does opening or dropping the file of a recording: play and stop with Space, go along the time line with the mouse, a
   picture at a time with ← and →, five seconds with Shift. The recording is shown where a
@@ -357,8 +358,8 @@ first time you extract text with no model on the computer, that window opens by 
 
 ## Screen recording
 
-Linux only for now. The screen is recorded as H.264 video in an MP4 file, which plays
-everywhere. The pictures come from the system through the screen-sharing portal and
+On Linux and on Windows. The screen is recorded as H.264 video in an MP4 file, which plays
+everywhere. On Linux the pictures come from the system through the screen-sharing portal and
 PipeWire, so it works on Wayland. Where the system can tell of the mouse pointer beside the
 pictures (GNOME does; other desktops were not tried), Skrinchik draws the pointer into them itself and writes down
 where it is in every picture, which is what the light on the pointer and the larger picture
@@ -366,11 +367,23 @@ around it are made from afterwards (see below); where it cannot, the system draw
 pointer into the pictures, and nothing more can be made of it. A screen larger than
 3840×2160 is recorded at half its size. Sound is not recorded.
 
+On Windows the pictures come through Windows.Graphics.Capture, which takes Windows 10
+version 1903 or later. **Record the Screen…** opens a list of the screens and of the open
+windows (minimised ones and the program's own are left out); a click on one starts the
+recording. Skrinchik's window is in none of the pictures, also when it is opened again for
+its Stop button while a whole screen is recorded. From Windows 10 version 2004 on the system
+leaves the mouse pointer out of the pictures, and Skrinchik draws it itself and knows where
+it is, as on GNOME; on an older Windows the system draws it. Windows 10 puts a yellow frame
+around what is recorded; Windows 11 does not. A window that is closed ends its recording; a
+window that is minimised stands still in it until it is shown again. The time and **Stop**
+are in Skrinchik's window, which is opened again from the task bar: the tray icon does not
+stop a recording on Windows yet.
+
 **The codec is not part of Skrinchik.** H.264 is covered by patents, and whoever hands out
 an encoder answers for them. So the program has no encoder of its own: on the first recording
-it asks to download the OpenH264 library from Cisco's server (about 0.6 MB), checks it
+it asks to download the OpenH264 library from Cisco's server (about 0.6 MB, 0.5 MB on Windows), checks it
 against the checksum Cisco published and keeps it in `codecs` in its data folder
-(`~/.local/share/skrinchik`). Cisco pays the patent fees for the library it hands out
+(`~/.local/share/skrinchik`, `%LOCALAPPDATA%\Skrinchik` on Windows). Cisco pays the patent fees for the library it hands out
 itself, on the terms of its licence, which the program shows before the download and in
 **Preferences → Screen Recording**; the same place turns the codec off (removes it) and on
 again. Those terms cover personal use and other uses without remuneration: read them before

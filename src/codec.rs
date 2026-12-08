@@ -24,11 +24,13 @@ struct Blob {
     sha256: &'static str,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const BLOB: Option<Blob> = Some(Blob { name: "libopenh264-2.7.0-linux64.8.so", packed: 628_667, size: 1_701_040, sha256: "1522f873a482923c5ec018a4415e1866898197528828c50f90fd300c94620df3" });
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const BLOB: Option<Blob> = Some(Blob { name: "libopenh264-2.7.0-linux-arm64.8.so", packed: 629_040, size: 1_505_912, sha256: "9ac664b0154fd0868491c2a904397b8a05779874c0603b8b1f16ad15de1ffd82" });
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg(all(windows, target_arch = "x86_64"))]
+const BLOB: Option<Blob> = Some(Blob { name: "openh264-2.7.0-win64.dll", packed: 456_237, size: 975_352, sha256: "0ef5e7f3b38753b15c13afa0418d4d7805fa228e6adfd3e425bbf758cff1c288" });
+#[cfg(not(any(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")), all(windows, target_arch = "x86_64"))))]
 const BLOB: Option<Blob> = None;
 
 /// Whether Cisco publishes a library for this kind of computer.
