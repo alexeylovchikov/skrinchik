@@ -186,9 +186,13 @@ The name is the Russian diminutive of "screenshot".
   PipeWire (GNOME, KDE and most Wayland desktops have both); the program loads PipeWire
   when a recording starts and runs without it otherwise. The program also runs in the
   background with an icon in the tray: a click on it takes a screenshot (on GNOME one click
-  opens the menu, and a double click or the middle button takes a screenshot), and its menu has **Take a Screenshot**,
-  **Open Skrinchik** and **Quit**. While the screen is recorded the icon gets a red dot,
-  the menu starts with **Stop Recording**, and a click on the icon stops the recording. The icon is shown through StatusNotifierItem, which KDE,
+  opens the menu, and a double click or the middle button takes a screenshot), and its menu has what the screenshot menu of the
+  window has (**Take a Screenshot**, the same with a delay of 3, 5 or 10 seconds,
+  **Record the Screen…**), then **Open Skrinchik** and **Quit**. While the screen is recorded
+  the icon gets a red dot, the menu starts with **Stop Recording**, and a click on the icon
+  stops the recording; the window then comes back with the recording open (on Wayland with
+  the activation token the tray gives for the click, without which the window stays
+  minimised). `--delay <seconds>` and `--record` start the same from the command line. The icon is shown through StatusNotifierItem, which KDE,
   Xfce, Cinnamon and most Wayland bars have; GNOME needs the AppIndicator extension, and
   without it Preferences says so. **Start at Login** in Preferences writes
   `~/.config/autostart/skrinchik.desktop`, which starts only the tray icon; it is on by

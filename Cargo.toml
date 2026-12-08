@@ -63,6 +63,13 @@ sha2 = "0.11"
 # of running it as the accessibility support of eframe, so that nothing more is built.
 ksni = { version = "0.3.8", default-features = false, features = ["async-io", "blocking"] }
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+# Brings the window back after a recording stopped from the tray: Wayland lets a window come
+# to the front only with the token the tray was given for the click, handed to the compositor
+# on the window's own connection, which the window system library does not do.
+raw-window-handle = "0.6"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
 [profile.dev.package."*"]
 opt-level = 3

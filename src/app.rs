@@ -493,10 +493,18 @@ pub struct App {
     /// Listening for the program started again while this window is open, to take on what it
     /// was started for: a screenshot or a file opens here, in place of a window of its own.
     instance: Option<crate::instance::Listener>,
+    /// What the window was started for besides opening (a screenshot after a delay, a
+    /// recording), done once it is up.
+    then: Option<crate::instance::Ask>,
+    /// The activation token of a click in the tray that stopped the recording: the window
+    /// comes back to the front with it when the recording is saved.
+    raise_token: Option<String>,
+    /// The recording is over and the window is to come back.
+    coming_back: bool,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, screenshot: Option<PathBuf>, open_path: Option<PathBuf>, capture_only: bool) -> Self {
+    pub fn new(cc: &eframe::CreationContext, screenshot: Option<PathBuf>, open_path: Option<PathBuf>, capture_only: bool, then: Option<crate::instance::Ask>) -> Self {
         let mut tool_color = [PALETTE[0]; 11];
         tool_color[Tool::Pen as usize] = PALETTE[4];
         tool_color[Tool::Text as usize] = TEXT_PALETTE[4];
@@ -648,6 +656,9 @@ impl App {
             bg_preview_tex: None,
             shot: None,
             frame_no: 0,
+            then,
+            raise_token: None,
+            coming_back: false,
             demo_capture: false,
             demo_countdown: false,
             tessdata: models::tessdata_dir(),
@@ -975,8 +986,24 @@ impl App {
                     }
                     true
                 }
+                Ask::Delayed(_) | Ask::Record if busy || taking => false,
                 // from the tray icon
-                Ask::StopRecording => self.rec.stop(),
+                Ask::Delayed(secs) => {
+                    self.start_countdown(ctx, secs);
+                    self.countdown.is_some()
+                }
+                Ask::Record => {
+                    self.start_recording(ctx);
+                    self.rec.open()
+                }
+                Ask::StopRecording(token) => {
+                    let stopped = self.rec.stop();
+                    if stopped {
+                        // given to the compositor once the recording is saved and opened
+                        self.raise_token = token;
+                    }
+                    stopped
+                }
             };
             asked.answer(took);
         }
@@ -2293,6 +2320,7 @@ impl App {
             Event::ComeBack => {
                 // a recording that was made has said so by now
                 self.film_dropped();
+                self.coming_back = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 ctx.request_repaint();
@@ -3218,11 +3246,27 @@ impl eframe::App for App {
         for event in self.rec.poll(ctx) {
             self.record_event(ctx, event);
         }
+        // Wayland: only the tray's token brings the window back from where it was minimised
+        if std::mem::take(&mut self.coming_back) {
+            #[cfg(target_os = "linux")]
+            if let Some(token) = self.raise_token.take() {
+                crate::raise::activate(frame, &token);
+            }
+            self.raise_token = None;
+        }
         if let Some(path) = self.to_watch.take() {
             let event = self.video.show(ctx, &path);
             self.video_event(ctx, event);
         }
         self.take_asked(ctx);
+        // once the window is up, what it was started for besides
+        if self.frame_no >= 2 {
+            match self.then.take() {
+                Some(crate::instance::Ask::Delayed(secs)) => self.start_countdown(ctx, secs),
+                Some(crate::instance::Ask::Record) => self.start_recording(ctx),
+                _ => {}
+            }
+        }
         // the tray icon shows a recording that goes on and can stop it
         let recording = self.rec.recording_now();
         if let Some(listener) = &mut self.instance {

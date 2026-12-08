@@ -38,6 +38,8 @@ mod pipewire;
 mod player;
 mod preferences;
 #[cfg(target_os = "linux")]
+mod raise;
+#[cfg(target_os = "linux")]
 mod record;
 // the window of a recording; where the screen cannot be recorded yet, its stand-in
 #[cfg(not(target_os = "linux"))]
@@ -99,6 +101,9 @@ fn main() -> eframe::Result<()> {
     let mut capture = false;
     let mut region = None;
     let mut new_window = false;
+    // from the tray: a screenshot after a delay, or a recording of the screen
+    let mut delay = None;
+    let mut record = false;
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--background" {
@@ -117,6 +122,14 @@ fn main() -> eframe::Result<()> {
             i += 2;
             continue;
         }
+        if args[i] == "--delay" && i + 1 < args.len() {
+            delay = instance::parse_delay(&args[i + 1]);
+            i += 2;
+            continue;
+        }
+        if args[i] == "--record" {
+            record = true;
+        }
         if args[i] == "--screenshot" && i + 1 < args.len() {
             screenshot = Some(args[i + 1].clone().into());
             i += 2;
@@ -131,9 +144,22 @@ fn main() -> eframe::Result<()> {
         i += 1;
     }
 
+    // what a window of its own starts with: the window is shown meanwhile, not hidden as for
+    // a screenshot taken at once
+    let then = if record {
+        Some(instance::Ask::Record)
+    } else {
+        delay.map(instance::Ask::Delayed)
+    };
+    if then.is_some() {
+        capture = false;
+    }
+
     // a window is open already: it takes the screenshot or the file, and this program ends
     if screenshot.is_none() && !new_window && instance::wanted() {
-        let ask = if capture {
+        let ask = if let Some(then) = &then {
+            then.clone()
+        } else if capture {
             instance::Ask::Capture(region)
         } else if let Some(path) = &open_path {
             instance::Ask::Open(instance::whole(path))
@@ -198,7 +224,7 @@ fn main() -> eframe::Result<()> {
             // Ctrl with + and − zoom the picture; without this they would also scale the
             // whole interface
             cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-            Ok(Box::new(app::App::new(cc, screenshot, open_path, capture)))
+            Ok(Box::new(app::App::new(cc, screenshot, open_path, capture, then)))
         }),
     )
 }

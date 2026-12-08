@@ -237,11 +237,25 @@ impl Tray {
     fn open(&self) {
         spawn(&self.exe, &[]);
     }
+
+    fn capture_in(&self, secs: u64) {
+        spawn(&self.exe, &["--delay", &secs.to_string()]);
+    }
+
+    fn record(&self) {
+        spawn(&self.exe, &["--record"]);
+    }
 }
 
 fn stop_recording() {
+    // the token of this click, for the window to come to the front with once the recording
+    // is saved; KDE may hand it over a moment after the click itself
+    let token = ksni::current_xdg_activation_token().or_else(|| {
+        std::thread::sleep(Duration::from_millis(2));
+        ksni::current_xdg_activation_token()
+    });
     // the window answers at once; the icon changes when its file of the recording goes
-    crate::instance::stop_recording();
+    crate::instance::stop_recording(token);
 }
 
 /// The program's icon at the sizes trays draw, as ARGB in network byte order; with a red dot
@@ -326,10 +340,20 @@ impl ksni::Tray for Tray {
             items.push(StandardItem { label: tr("Stop Recording").into(), icon_name: "media-playback-stop".into(), activate: Box::new(|_: &mut Tray| stop_recording()), ..Default::default() }.into());
             items.push(ksni::MenuItem::Separator);
         }
+        // the same as the screenshot menu of the window
         items.extend([
             StandardItem { label: tr("Take a Screenshot").into(), activate: Box::new(|t: &mut Tray| t.capture()), ..Default::default() }.into(),
-            StandardItem { label: tr("Open Skrinchik").into(), activate: Box::new(|t: &mut Tray| t.open()), ..Default::default() }.into(),
+            StandardItem { label: tr("With a 3-Second Delay").into(), activate: Box::new(|t: &mut Tray| t.capture_in(3)), ..Default::default() }.into(),
+            StandardItem { label: tr("With a 5-Second Delay").into(), activate: Box::new(|t: &mut Tray| t.capture_in(5)), ..Default::default() }.into(),
+            StandardItem { label: tr("With a 10-Second Delay").into(), activate: Box::new(|t: &mut Tray| t.capture_in(10)), ..Default::default() }.into(),
+        ]);
+        if !self.recording {
+            items.push(ksni::MenuItem::Separator);
+            items.push(StandardItem { label: tr("Record the Screen…").into(), activate: Box::new(|t: &mut Tray| t.record()), ..Default::default() }.into());
+        }
+        items.extend([
             ksni::MenuItem::Separator,
+            StandardItem { label: tr("Open Skrinchik").into(), activate: Box::new(|t: &mut Tray| t.open()), ..Default::default() }.into(),
             StandardItem { label: tr("Quit").into(), activate: Box::new(|_: &mut Tray| quit()), ..Default::default() }.into(),
         ]);
         items

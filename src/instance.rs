@@ -41,8 +41,21 @@ pub enum Ask {
     Open(PathBuf),
     /// Only come to the front.
     Show,
-    /// Stop the recording of the screen that is going on.
-    StopRecording,
+    /// Take a screenshot after this many seconds.
+    Delayed(u64),
+    /// Record the screen.
+    Record,
+    /// Stop the recording of the screen that is going on, and come to the front with this
+    /// activation token from the tray once the recording is saved.
+    StopRecording(Option<String>),
+}
+
+/// The longest wait before a screenshot that may be asked for.
+pub const LONGEST_DELAY: u64 = 600;
+
+/// Seconds of a delay from the command line or from what was asked; None for nonsense.
+pub fn parse_delay(text: &str) -> Option<u64> {
+    text.trim().parse::<u64>().ok().filter(|s| (1..=LONGEST_DELAY).contains(s))
 }
 
 impl Ask {
@@ -53,7 +66,10 @@ impl Ask {
             // a name with a line break in it would not fit on one line
             Ask::Open(path) => format!("open {}", path.to_str().filter(|p| !p.contains(['\n', '\r']))?),
             Ask::Show => "show".into(),
-            Ask::StopRecording => "stop-recording".into(),
+            Ask::Delayed(secs) => format!("capture-in {secs}"),
+            Ask::Record => "record".into(),
+            Ask::StopRecording(None) => "stop-recording".into(),
+            Ask::StopRecording(Some(token)) => format!("stop-recording {token}"),
         })
     }
 
@@ -64,7 +80,10 @@ impl Ask {
             "capture" => crate::picker::parse_region(rest).map(|a| Ask::Capture(Some(a))),
             "open" if !rest.is_empty() => Some(Ask::Open(PathBuf::from(rest))),
             "show" if rest.is_empty() => Some(Ask::Show),
-            "stop-recording" if rest.is_empty() => Some(Ask::StopRecording),
+            "capture-in" => parse_delay(rest).map(Ask::Delayed),
+            "record" if rest.is_empty() => Some(Ask::Record),
+            "stop-recording" if rest.is_empty() => Some(Ask::StopRecording(None)),
+            "stop-recording" => Some(Ask::StopRecording(Some(rest.to_string()))),
             _ => None,
         }
     }
@@ -201,9 +220,12 @@ fn process_runs(pid: u32) -> bool {
     }
 }
 
-/// Asks the window that records the screen to stop. True if it did.
-pub fn stop_recording() -> bool {
-    file().is_some_and(|f| hand_over_to(&f.with_file_name(RECORDING_FILE), &Ask::StopRecording))
+/// Asks the window that records the screen to stop, and to come to the front with the
+/// activation token of the click in the tray, if there is one. True if it did.
+pub fn stop_recording(token: Option<String>) -> bool {
+    // a token is one word; anything else is left out rather than sent broken
+    let token = token.filter(|t| !t.is_empty() && !t.contains(char::is_whitespace));
+    file().is_some_and(|f| hand_over_to(&f.with_file_name(RECORDING_FILE), &Ask::StopRecording(token)))
 }
 
 /// A secret no other program can guess: 128 bits the system made up for this process.
@@ -301,11 +323,11 @@ mod tests {
 
     #[test]
     fn what_is_asked_goes_on_one_line_and_comes_back_the_same() {
-        for ask in [Ask::Capture(None), Ask::Capture(Some([-10, 20, 300, 400])), Ask::Open(PathBuf::from("/tmp/Снимок экрана 1.png")), Ask::Show, Ask::StopRecording] {
+        for ask in [Ask::Capture(None), Ask::Capture(Some([-10, 20, 300, 400])), Ask::Open(PathBuf::from("/tmp/Снимок экрана 1.png")), Ask::Show, Ask::Delayed(3), Ask::Delayed(10), Ask::Record, Ask::StopRecording(None), Ask::StopRecording(Some("gnome-shell/Skrinchik/42-1-host_TIME123".into()))] {
             assert_eq!(Ask::parse(&ask.line().unwrap()), Some(ask));
         }
         assert_eq!(Ask::Open(PathBuf::from("a\nb")).line(), None);
-        for wrong in ["", "capture x", "open", "show me", "delete /"] {
+        for wrong in ["", "capture x", "open", "show me", "delete /", "capture-in", "capture-in 0", "capture-in 601", "capture-in -3", "record now"] {
             assert_eq!(Ask::parse(wrong), None, "{wrong}");
         }
     }
@@ -389,8 +411,8 @@ mod tests {
         assert!(recording_in(&rec_file));
         // a window opened later takes the file of the open window, not that of the recording
         let later = listen_at(&file, || {}).unwrap();
-        let (took, seen) = ask_window(&rec_file, &recorder, Ask::StopRecording, |_| true);
-        assert!(took && seen == Some(Ask::StopRecording));
+        let (took, seen) = ask_window(&rec_file, &recorder, Ask::StopRecording(None), |_| true);
+        assert!(took && seen == Some(Ask::StopRecording(None)));
         assert!(later.take().is_none());
         recorder.set_recording(false);
         assert!(!rec_file.exists() && !recording_in(&rec_file));
