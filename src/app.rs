@@ -1963,8 +1963,8 @@ impl App {
             self.dropper = false;
             self.zoom = 1.0;
             self.pan = Vec2::ZERO;
-            // these two work on the picture under them, which the sheet does not have
-            if matches!(self.tool, Tool::Censor | Tool::Heal) {
+            // this one works on the picture under it, which the sheet does not have
+            if self.tool == Tool::Heal {
                 self.tool = Tool::Select;
             }
             self.dirty = true;
@@ -2115,7 +2115,7 @@ impl App {
                 self.restroke();
             }
         }
-        let tools: [(&[Key], Tool); 9] = [
+        let tools: [(&[Key], Tool); 10] = [
             (&[Key::Num0], Tool::Select),
             (&[Key::Num1, Key::P, Key::D], Tool::Pen),
             (&[Key::Num2, Key::T], Tool::Text),
@@ -2124,6 +2124,7 @@ impl App {
             (&[Key::Num5, Key::R], Tool::Rect),
             (&[Key::Num6], Tool::Oval),
             (&[Key::Num7, Key::H], Tool::Highlighter),
+            (&[Key::Num8], Tool::Censor),
             (&[Key::Num9, Key::N], Tool::Number),
         ];
         for (keys, tool) in tools {
@@ -3616,7 +3617,7 @@ impl App {
             let (col, row) = (i % 5, i / 5);
             let c = pos2(grid.left() + 20.0 + col as f32 * step, grid.top() + 24.5 + row as f32 * 49.0);
             let r = Rect::from_center_size(c, vec2(40.0, 40.0));
-            let resp = round_icon_button(ui, r, Id::new(("tool", i)), glyphs[i], 19.0, self.tool == *t && self.cut.is_none(), None, !(video && *t == Tool::Censor));
+            let resp = round_icon_button(ui, r, Id::new(("tool", i)), glyphs[i], 19.0, self.tool == *t && self.cut.is_none(), None, true);
             if resp.clicked() {
                 self.set_tool(*t);
             }
@@ -4475,6 +4476,16 @@ impl App {
                     self.img_rect = Rect::from_min_size(self.seen_rect.min - off * scale, ts * scale);
                     self.disp_scale = scale;
                 }
+            }
+            // the censor blocks hide the picture under them: each square of the colour of
+            // what is under it, the one that is being drawn too
+            let drawing = match &self.drag {
+                Some(Drag::Draw(s @ Shape::Censor { .. })) => Some(s),
+                _ => None,
+            };
+            let veils: Vec<Shape> = self.shapes.iter().chain(drawing).filter(|s| matches!(s, Shape::Censor { .. })).cloned().collect();
+            if !veils.is_empty() {
+                self.video.veils(&painter.with_clip_rect(area.intersect(self.seen_rect)), &veils, &|p| self.to_screen(p));
             }
         }
         painter.with_clip_rect(area.intersect(self.seen_rect)).image(tex.id(), self.img_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);

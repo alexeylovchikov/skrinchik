@@ -27,6 +27,7 @@ use crate::player::{Player, Unopened};
 use crate::record_view::free_path;
 use crate::render::{FontChoice, Shape};
 use crate::trim::{Change, Failed, Job, trim_to};
+use crate::veil::Veil;
 use crate::widgets::*;
 use egui::{Align2, Color32, CornerRadius, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use egui_phosphor::regular as ic;
@@ -408,6 +409,16 @@ impl Span {
     }
 }
 
+/// What is drawn over a recording that is `size` large, made ready to be laid on its
+/// pictures: the shapes as a picture of the recording's size, clear where nothing is drawn,
+/// and the censor blocks among them, which hide the picture under them first. A censor block
+/// hides what was drawn before it too, as on a screenshot.
+fn note_layer(shapes: &[Shape], [w, h]: [u32; 2]) -> Option<Layer> {
+    let drawn = crate::render::annotate(shapes, [0, 0, w as i32, h as i32], Color32::TRANSPARENT);
+    let veils = shapes.iter().filter_map(|s| Veil::of(s, [w as usize, h as usize])).collect();
+    Layer::with_veils(Layer::new(drawn.data(), drawn.width() as usize, drawn.height() as usize), veils)
+}
+
 /// The sign of the tool a shape is drawn with, for its strip on the time line.
 fn glyph_of(shape: &Shape) -> &'static str {
     match shape {
@@ -419,6 +430,7 @@ fn glyph_of(shape: &Shape) -> &'static str {
         Shape::Oval { .. } => ic::CIRCLE,
         Shape::Text { .. } => ic::TEXT_AA,
         Shape::Number { .. } => ic::NUMBER_CIRCLE_ONE,
+        Shape::Censor { .. } => ic::CHECKERBOARD,
         _ => ic::IMAGE,
     }
 }
@@ -913,6 +925,45 @@ impl State {
         }
     }
 
+    /// Paints the censor blocks among `shapes` over the picture of the recording on the
+    /// screen: each square of one colour, the mean of the picture under it. `to_screen` is
+    /// where a place of the picture is on the screen, as the editor shows it (larger with
+    /// the picture, where that is shown larger around the pointer).
+    pub fn veils(&self, painter: &egui::Painter, shapes: &[Shape], to_screen: &dyn Fn([f32; 2]) -> Pos2) {
+        let Some(sh) = self.showing.as_ref() else { return };
+        let Some(image) = sh.pixels.as_ref() else { return };
+        let ([iw, ih], size) = (image.size(), sh.size.map(|v| v.max(1) as usize));
+        // the picture on the screen may be made smaller or larger than the recording
+        let per = [iw as f32 / size[0] as f32, ih as f32 / size[1] as f32];
+        let mut mesh = egui::Mesh::default();
+        for veil in shapes.iter().filter_map(|s| Veil::of(s, size)) {
+            let ([x0, y0, x1, _], grid) = veil.grid(iw, ih, per);
+            let mut sums = vec![[0u32; 4]; veil.squares()];
+            let wide = (x1 - x0).max(1);
+            for (i, square) in grid.iter().enumerate() {
+                if let Some(k) = square {
+                    let c = image.pixels()[(y0 + i / wide) * iw + x0 + i % wide];
+                    let s = &mut sums[*k];
+                    *s = [s[0] + c.r() as u32, s[1] + c.g() as u32, s[2] + c.b() as u32, s[3] + 1];
+                }
+            }
+            // a square is two triangles of one colour, which meet those of the next without
+            // a seam
+            for (k, [r, g, b, n]) in sums.into_iter().enumerate().filter(|s| s.1[3] > 0) {
+                let colour = Color32::from_rgb(((r + n / 2) / n) as u8, ((g + n / 2) / n) as u8, ((b + n / 2) / n) as u8);
+                let first = mesh.vertices.len() as u32;
+                for p in veil.corners(k) {
+                    mesh.colored_vertex(to_screen(p), colour);
+                }
+                mesh.add_triangle(first, first + 1, first + 2);
+                mesh.add_triangle(first, first + 2, first + 3);
+            }
+        }
+        if !mesh.is_empty() {
+            painter.add(egui::Shape::mesh(mesh));
+        }
+    }
+
     /// The part of the picture that was last painted over the frame that is kept of it,
     /// larger than it is, and that frame: each left, top, width and height in pixels of the
     /// picture. None while the picture is shown as it is. What is drawn over the recording
@@ -1234,10 +1285,7 @@ impl State {
     fn frame(sh: &mut Showing) -> Option<Event> {
         sh.player.as_ref()?.pause();
         let (time, [w, h]) = (sh.seen(), sh.size);
-        let note = sh.edit.notes.flat().into_iter().find(|(span, _)| span.0 <= time && time < span.1).and_then(|(_, shapes)| {
-            let drawn = crate::render::annotate(&shapes, [0, 0, w as i32, h as i32], Color32::TRANSPARENT);
-            Layer::new(drawn.data(), drawn.width() as usize, drawn.height() as usize)
-        });
+        let note = sh.edit.notes.flat().into_iter().find(|(span, _)| span.0 <= time && time < span.1).and_then(|(_, shapes)| note_layer(&shapes, [w, h]));
         match crate::export::picture(&sh.path, time, note.as_ref(), sh.edit.crop.map(|c| c.map(|v| v as usize)), &sh.followed()) {
             Ok(image) => {
                 let name = |path: &Path, of: fn(&Path) -> Option<&std::ffi::OsStr>| of(path).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1271,10 +1319,7 @@ impl State {
                 // each as a picture of the recording's size, clear where nothing is drawn
                 let layers: Vec<(Part, Layer)> = notes
                     .iter()
-                    .filter_map(|(span, shapes)| {
-                        let drawn = crate::render::annotate(shapes, [0, 0, w as i32, h as i32], Color32::TRANSPARENT);
-                        Some((*span, Layer::new(drawn.data(), drawn.width() as usize, drawn.height() as usize)?))
-                    })
+                    .filter_map(|(span, shapes)| Some((*span, note_layer(shapes, [w, h])?)))
                     .collect();
                 let done = match export {
                     Some(Export::Gif(_)) => crate::export::gif(&from, &to, &parts, &layers, &change, &job),

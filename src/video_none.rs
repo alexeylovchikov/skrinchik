@@ -91,6 +91,8 @@ impl State {
         None
     }
 
+    pub fn veils(&self, _painter: &egui::Painter, _shapes: &[Shape], _to_screen: &dyn Fn([f32; 2]) -> egui::Pos2) {}
+
     pub fn show(&mut self, _ctx: &egui::Context, _path: &Path) -> Option<Event> {
         None
     }

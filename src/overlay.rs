@@ -6,6 +6,7 @@
 //! drawing does not touch stays to the last bit what it was.
 
 use crate::codec::Yuv;
+use crate::veil::Veil;
 
 /// A drawing made ready to be laid on pictures: for the box of the picture that it touches,
 /// how much of the picture stays under each pixel and what the drawing adds to it.
@@ -23,6 +24,9 @@ pub struct Layer {
     stays_c: Vec<u8>,
     adds_u: Vec<u8>,
     adds_v: Vec<u8>,
+    /// The censor blocks among what is drawn: they hide the picture under them, before the
+    /// drawing is laid on it.
+    veils: Vec<Veil>,
 }
 
 impl Layer {
@@ -42,7 +46,7 @@ impl Layer {
         let right = (left..width).rev().find(|&x| (top..=bottom).any(|y| solid(x, y))).unwrap_or(left);
         let (x, y) = (left & !1, top & !1);
         let (w, h) = ((right + 2 & !1) - x, (bottom + 2 & !1) - y);
-        let mut l = Layer { x, y, w, h, stays: vec![255; w * h], adds: vec![0; w * h], stays_c: vec![255; w * h / 4], adds_u: vec![0; w * h / 4], adds_v: vec![0; w * h / 4] };
+        let mut l = Layer { x, y, w, h, stays: vec![255; w * h], adds: vec![0; w * h], stays_c: vec![255; w * h / 4], adds_u: vec![0; w * h / 4], adds_v: vec![0; w * h / 4], veils: Vec::new() };
         // the colours of HD video (BT.709) in the narrow range, as the recorder makes them;
         // the black of that range (16, and 128 for no colour) counts for as much of a pixel
         // as the drawing covers of it
@@ -70,9 +74,23 @@ impl Layer {
         Some(l)
     }
 
-    /// Lays the drawing on a picture. A picture smaller than the drawing takes the part of
-    /// it that it has room for.
+    /// The drawing (None if nothing is drawn but censor blocks), with the censor blocks
+    /// `veils` that hide the picture under it. None when there is neither.
+    pub fn with_veils(drawing: Option<Layer>, veils: Vec<Veil>) -> Option<Layer> {
+        if veils.is_empty() {
+            return drawing;
+        }
+        let empty = || Layer { x: 0, y: 0, w: 0, h: 0, stays: Vec::new(), adds: Vec::new(), stays_c: Vec::new(), adds_u: Vec::new(), adds_v: Vec::new(), veils: Vec::new() };
+        Some(Layer { veils, ..drawing.unwrap_or_else(empty) })
+    }
+
+    /// Lays the drawing on a picture, after the censor blocks among it have hidden what is
+    /// under them. A picture smaller than the drawing takes the part of it that it has room
+    /// for.
     pub fn lay(&self, yuv: &mut Yuv) {
+        for veil in &self.veils {
+            hide(yuv, veil);
+        }
         self.lay_at(yuv, 0, 0);
     }
 
@@ -117,6 +135,56 @@ impl Layer {
     }
 }
 
+/// Makes each square of the censor block on a picture one colour, the mean of what is under
+/// it: the brightness of its pixels, and the colour of the groups of four pixels whose middle
+/// is in it. What is outside the block stays to the last bit what it was.
+fn hide(yuv: &mut Yuv, veil: &Veil) {
+    let (width, height) = (yuv.width, yuv.height);
+    let (y_len, c_len) = (width * height, width / 2 * (height / 2));
+    if yuv.data.len() < y_len + 2 * c_len || width < 2 || height < 2 {
+        return;
+    }
+    let n = veil.squares();
+    let (ys, cs) = yuv.data.split_at_mut(y_len);
+    let (us, vs) = cs.split_at_mut(c_len);
+    // the brightness
+    let ([x0, y0, x1, _], grid) = veil.grid(width, height, [1.0, 1.0]);
+    let mut sums = vec![(0u32, 0u32); n];
+    let wide = x1 - x0;
+    for (i, square) in grid.iter().enumerate() {
+        if let Some(k) = square {
+            let v = ys[(y0 + i / wide) * width + x0 + i % wide];
+            sums[*k] = (sums[*k].0 + v as u32, sums[*k].1 + 1);
+        }
+    }
+    for (i, square) in grid.iter().enumerate() {
+        if let Some(k) = square {
+            let (sum, count) = sums[*k];
+            ys[(y0 + i / wide) * width + x0 + i % wide] = ((sum + count / 2) / count.max(1)) as u8;
+        }
+    }
+    // and the colour, held once for four pixels: a picture of half the size each way
+    let (cw, ch) = (width / 2, height / 2);
+    let ([x0, y0, x1, _], grid) = veil.grid(cw, ch, [0.5, 0.5]);
+    let mut sums = vec![(0u32, 0u32, 0u32); n];
+    let wide = x1 - x0;
+    for (i, square) in grid.iter().enumerate() {
+        if let Some(k) = square {
+            let at = (y0 + i / wide) * cw + x0 + i % wide;
+            let s = &mut sums[*k];
+            *s = (s.0 + us[at] as u32, s.1 + vs[at] as u32, s.2 + 1);
+        }
+    }
+    for (i, square) in grid.iter().enumerate() {
+        if let Some(k) = square {
+            let (u, v, count) = sums[*k];
+            let at = (y0 + i / wide) * cw + x0 + i % wide;
+            us[at] = ((u + count / 2) / count.max(1)) as u8;
+            vs[at] = ((v + count / 2) / count.max(1)) as u8;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,6 +212,52 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn a_censor_block_hides_the_picture_under_it_and_what_is_drawn_lies_over_it() {
+        // stripes of black and white a pixel wide, and green at the right
+        let (w, h) = (40, 20);
+        let data: Vec<u8> = (0..w * h).flat_map(|i| if i % w >= 30 { [0, 200, 0, 255] } else if i % 2 == 0 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }).collect();
+        let mut yuv = Yuv::default();
+        convert(&data, w, h, w * 4, false, (w, h, 1), &mut yuv);
+        let before = yuv.data.clone();
+        // a block over the stripes and into the green, squares of eight; and a red box
+        // drawn after it at its top left
+        let block = crate::render::Shape::Censor { a: [4.0, 4.0], b: [36.0, 16.0], block: 8.0, angle: 0.0 };
+        let veils = vec![Veil::of(&block, [w, h]).unwrap()];
+        let layer = Layer::with_veils(Layer::new(&drawn(w, h, (4, 4, 6, 6), [255, 0, 0], 255), w, h), veils.clone()).unwrap();
+        layer.lay(&mut yuv);
+        let luma = |yuv: &Yuv, x: usize, y: usize| yuv.data[y * w + x];
+        // the stripes under it are grey, alike all over a square
+        for (x, y) in [(6, 8), (7, 8), (11, 11), (19, 15), (20, 4)] {
+            assert!(luma(&yuv, x, y).abs_diff(126) <= 2, "at {x}, {y}: {}", luma(&yuv, x, y));
+        }
+        assert_eq!(luma(&yuv, 8, 4), luma(&yuv, 15, 11));
+        // the last square takes in two stripes and the green: it is between them, all of it
+        assert!(luma(&yuv, 28, 8) != luma(&yuv, 20, 8) && luma(&yuv, 28, 8) != before[8 * w + 32]);
+        assert_eq!(luma(&yuv, 33, 8), luma(&yuv, 28, 8));
+        // the red box is solid over it
+        assert_eq!(luma(&yuv, 4, 4), picture(2, 2, [255, 0, 0]).data[0]);
+        // outside the block nothing changed, to the last bit
+        for y in 0..h {
+            for x in 0..w {
+                if !(4..36).contains(&x) || !(4..16).contains(&y) {
+                    assert_eq!(luma(&yuv, x, y), before[y * w + x], "at {x}, {y}");
+                }
+            }
+        }
+        let c = w * h;
+        for y in 0..h / 2 {
+            for x in 0..w / 2 {
+                if !(2..18).contains(&x) || !(2..8).contains(&y) {
+                    assert_eq!(yuv.data[c + y * (w / 2) + x], before[c + y * (w / 2) + x], "colour at {x}, {y}");
+                }
+            }
+        }
+        // a block alone, with nothing else drawn, is a layer of its own
+        assert!(Layer::with_veils(None, veils).is_some());
+        assert!(Layer::with_veils(None, Vec::new()).is_none());
     }
 
     #[test]

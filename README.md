@@ -56,7 +56,8 @@ The name is the Russian diminutive of "screenshot".
   shorter again; a line that is longer than its place has a bar under it and is moved with
   that or with the wheel. The tools of a screenshot draw over a recording too: stop it where a note is to
   appear and draw on the picture — the pencil, texts, lines, arrows, frames, ovals, the
-  highlighter and the numbered marks. Every shape that is drawn is a note with a blue strip
+  highlighter, censor blocks that pixelate what the recording shows under them, and the
+  numbered marks. Every shape that is drawn is a note with a blue strip
   of its own on the time line, three seconds long at first: drag the strip or its ends to
   say when it is seen, cut it in two with the scissors, click on it and press Delete to take
   it out. Notes that are seen at the same time lie in rows one above the other, and a strip
@@ -405,11 +406,15 @@ the pictures only when the file is saved, and what is in the pictures cannot be 
 them again, so the recording that was opened is the one to keep for another go; the saved
 file, opened, has no notes to move. Under a note, and from its end up to the next picture
 that is whole in itself, the pictures are encoded anew (a note of three seconds costs about
-five seconds of that); the rest of the recording is still copied as it is. Blurring and
-healing need the picture under them and are left out over a recording, and so are inserted
-images and cutting a band out; the highlighter lays its colour over the picture and does
-not darken it as on a screenshot. While a recording is open, S, I and O are its own keys, so
-the Select and Oval tools are taken with 0 and 6.
+five seconds of that); the rest of the recording is still copied as it is. A censor block
+(8) hides what is under it in every picture it is seen on, as it plays: each of its squares
+is the mean colour of what the recording shows under it at that moment, and what was drawn
+before the block is hidden too, as on a screenshot; it can be turned and resized like any
+other note, and the size slider sets how large its squares are. Healing needs a still
+picture under it and is left out over a recording, and so are inserted images and cutting a
+band out; the highlighter lays its colour over the picture and does not darken it as on a
+screenshot. While a recording is open, S, I and O are its own keys, so the Select and Oval
+tools are taken with 0 and 6.
 
 **Crop** sets one frame for the whole recording, with the frame a screenshot is cropped
 with: drag its corners and sides, or draw a new one, and take it with Enter or **Confirm**
