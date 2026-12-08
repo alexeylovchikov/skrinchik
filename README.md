@@ -51,7 +51,10 @@ The name is the Russian diminutive of "screenshot".
   picture to start and to end with). To take a piece out of the middle, cut the strip in
   two before and after it with the scissors (or S) where the recording stands, click on
   the piece and press Delete; Ctrl+Z goes back on any of it. Playing passes over what is
-  cut out. The tools of a screenshot draw over a recording too: stop it where a note is to
+  cut out. The two magnifying glasses in the bottom row (or Ctrl and the wheel over the
+  time line) draw the time line longer, as far as a mark for every single picture, and
+  shorter again; a line that is longer than its place has a bar under it and is moved with
+  that or with the wheel. The tools of a screenshot draw over a recording too: stop it where a note is to
   appear and draw on the picture — the pencil, texts, lines, arrows, frames, ovals, the
   highlighter and the numbered marks. Every shape that is drawn is a note with a blue strip
   of its own on the time line, three seconds long at first: drag the strip or its ends to
@@ -376,6 +379,18 @@ one, encoded anew — about two seconds of it at most; the rest is still a copy.
 starts and ends at the very pictures that were chosen. While the cut is tried out in the
 window, a heavy recording may stand still for a moment where a piece is passed over; the
 file that is saved plays through.
+
+The time line shows the whole recording at first. Drawn longer — with the magnifying
+glasses at the right of the bottom row, twice as long with each click, or with Ctrl and the
+wheel (or two fingers moved apart) around the time under the pointer — it shows a part of
+it, at most so much longer that every picture of the recording has a small mark of its own
+on the line, twelve points from the next: an end of a part or of a note is then set to the
+very picture. A bar under the line shows which part of it is in sight and moves it, and so
+does the wheel over the line; a strip or the recording itself that is dragged to an end of
+what is in sight moves the line on. While the recording plays, the line turns to the next
+page when the recording leaves what is in sight, and it goes to where the recording is
+sent with a key; moved away by hand, it stays where it was put. How long the line is drawn
+is not kept with the recording.
 
 A note drawn over a recording is one shape, seen from the start of its strip to the end of
 it. Any number of notes may be seen at once: two strips in one row never overlap, so a note

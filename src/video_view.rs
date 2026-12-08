@@ -214,6 +214,16 @@ struct Showing {
     hold: Option<Hold>,
     /// Where the pointer last sent the recording, not to send it there again.
     sent: Option<u64>,
+    /// How many times longer than its place the time line is drawn (1: all of it is in
+    /// sight), and how far, in points, it is moved to the left then.
+    line: (f64, f64),
+    /// Where the recording stood when the time line was last drawn: the line goes with it
+    /// when it leaves what is in sight.
+    head: u64,
+    /// A key sent the recording somewhere: the time line shows where, wherever it was moved.
+    show: bool,
+    /// How far from its left end the bar under the time line is held, while it is.
+    grip: Option<f32>,
     /// What a window without a player shows: where it stands, its length, whether it plays.
     pretend: (u64, u64, bool),
     /// The step the times of the pictures are counted in: the parts start and end on it.
@@ -294,6 +304,11 @@ const ROW: f32 = 58.0;
 const RULER: f32 = 24.0;
 const NOTES: f32 = 30.0;
 const LANE: f32 = 44.0;
+/// The room under it for the bar that moves a time line that is longer than its place.
+const BAR: f32 = 10.0;
+/// How many points a picture of the recording takes on a time line that is drawn as long
+/// as it gets: every picture has a mark of its own then.
+const PICTURE: f32 = 12.0;
 /// For how many frames the picture goes on trying to choose what the time line chose.
 const FOLLOW: u8 = 30;
 
@@ -303,9 +318,94 @@ fn row_height(rows: usize) -> f32 {
     if rows <= 4 { NOTES } else { (4.0 * NOTES / rows as f32).max(16.0) }
 }
 
-/// How high the whole time line is, with the room around the lanes and between them.
-fn band(rows: usize) -> f32 {
-    8.0 + RULER + rows as f32 * row_height(rows) + 5.0 + LANE + 10.0
+/// How high the whole time line is, with the room around the lanes and between them, and
+/// for the bar under them when the line is longer than its place (`bar`).
+fn band(rows: usize, bar: bool) -> f32 {
+    8.0 + RULER + rows as f32 * row_height(rows) + 5.0 + LANE + 10.0 + if bar { BAR } else { 0.0 }
+}
+
+/// Where the times of a recording are on its time line: the line takes `wide` points from
+/// `left` on, the recording is `length` long, and the line is drawn `zoom` times longer
+/// than its place, moved `from` points to the left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Span {
+    left: f32,
+    wide: f32,
+    length: u64,
+    zoom: f64,
+    from: f64,
+}
+
+impl Span {
+    /// The line with what was last set for it, as far as that can be: no shorter than its
+    /// place, no longer than `most` times it, and not moved past its ends.
+    fn new(left: f32, wide: f32, length: u64, (zoom, from): (f64, f64), most: f64) -> Span {
+        Span { left, wide, length, zoom: zoom.clamp(1.0, most.max(1.0)), from }.kept()
+    }
+
+    /// How long the whole line is, in points.
+    fn all(&self) -> f64 {
+        self.wide as f64 * self.zoom
+    }
+
+    /// How far it can be moved to the left.
+    fn room(&self) -> f64 {
+        (self.all() - self.wide as f64).max(0.0)
+    }
+
+    fn kept(mut self) -> Span {
+        self.from = if self.from.is_finite() { self.from.clamp(0.0, self.room()) } else { 0.0 };
+        self
+    }
+
+    /// Where a time is on the screen, which may be to the left or the right of the place of
+    /// the line.
+    fn x_of(&self, units: u64) -> f32 {
+        let along = units.min(self.length) as f64 / self.length.max(1) as f64 * self.all();
+        self.left + (along - self.from) as f32
+    }
+
+    /// The time at a place on the screen: that of an end of the recording beyond it.
+    fn time_of(&self, x: f32) -> u64 {
+        let along = ((x - self.left) as f64 + self.from) / self.all().max(1.0);
+        (along.clamp(0.0, 1.0) * self.length as f64).round() as u64
+    }
+
+    /// Whether a time is in the part of the line that is in sight.
+    fn sees(&self, units: u64) -> bool {
+        let x = self.x_of(units);
+        x >= self.left - 1.0 && x <= self.left + self.wide + 1.0
+    }
+
+    /// The line `by` times longer (or shorter), as far as `most` times its place, with the
+    /// time that is at `x` on the screen staying there.
+    fn longer(self, by: f64, x: f32, most: f64) -> Span {
+        let x = (x - self.left).clamp(0.0, self.wide) as f64;
+        let zoom = (self.zoom * by).clamp(1.0, most.max(1.0));
+        Span { zoom, from: (x + self.from) * zoom / self.zoom - x, ..self }.kept()
+    }
+
+    /// The line moved so that a time is in sight: a little way in from the end it had left;
+    /// near the left end of what is in sight when it went out at the right while the
+    /// recording plays (`paging`), so that it has the whole place to go through again.
+    fn showing(self, units: u64, paging: bool) -> Span {
+        let (along, wide) = ((self.x_of(units) - self.left) as f64 + self.from, self.wide as f64);
+        let edge = (wide * 0.08).min(24.0);
+        let from = if along < self.from {
+            along - edge
+        } else if along > self.from + wide {
+            if paging { along - edge } else { along - wide + edge }
+        } else {
+            self.from
+        };
+        Span { from, ..self }.kept()
+    }
+
+    /// How many times longer than its place a line `wide` points long gets: until each
+    /// picture (a `grid` of the `length`) has room of its own.
+    fn most(wide: f32, length: u64, grid: u64) -> f64 {
+        (PICTURE as f64 * length as f64 / grid.max(1) as f64 / wide.max(1.0) as f64).max(1.0)
+    }
 }
 
 /// The sign of the tool a shape is drawn with, for its strip on the time line.
@@ -426,7 +526,7 @@ impl Showing {
         let edit = Edit { parts: Parts::whole(length, least), notes: Notes::new(length, least), crop: None };
         let trail = player.as_ref().and_then(|p| p.trail());
         let weight = player.as_ref().and_then(|_| std::fs::metadata(&path).ok()).map_or(0, |m| m.len());
-        Showing { serial: serial(), path, weight, size, player, texture: None, shown: None, large: None, trail, pixels: None, hold: None, sent: None, pretend, grid, edit, steps: Steps::default(), picked: None, out: Vec::new(), stale: true, begun: None, chosen: None, follow: 0, saving: None, stored: None, menu: false, framed: None, framing: false, ask: None }
+        Showing { serial: serial(), path, weight, size, player, texture: None, shown: None, large: None, trail, pixels: None, hold: None, sent: None, line: (1.0, 0.0), head: 0, show: false, grip: None, pretend, grid, edit, steps: Steps::default(), picked: None, out: Vec::new(), stale: true, begun: None, chosen: None, follow: 0, saving: None, stored: None, menu: false, framed: None, framing: false, ask: None }
     }
 
     /// Where the recording stands, how long it is, whether it plays, and how many units of
@@ -534,7 +634,7 @@ impl State {
     /// How much of the bottom of the window the time line and the buttons of a recording
     /// take: what is said to the user is shown above them.
     pub fn bottom(&self) -> f32 {
-        self.showing.as_ref().map_or(0.0, |s| ROW + band(s.rows()))
+        self.showing.as_ref().map_or(0.0, |s| ROW + band(s.rows(), s.line.0 > 1.0))
     }
 
     /// How much of the top of the window the name of a recording takes.
@@ -1280,8 +1380,14 @@ impl State {
             }
         }
         let rows = sh.rows();
-        let (row_h, band) = (row_height(rows), band(rows));
+        // the bar under a time line that is longer than its place has room of its own
+        let barred = sh.line.0 > 1.0;
+        let (row_h, band) = (row_height(rows), band(rows, barred));
         let saving = sh.saving.is_some();
+        // a key that moves the recording moves the time line to where it then stands
+        if go.is_some() || step != 0 || toggle {
+            sh.show = true;
+        }
 
         let area = Rect::from_min_max(pos2(full.left() + side, full.top()), full.max);
         let painter = ui.painter().clone();
@@ -1307,20 +1413,49 @@ impl State {
 
         // the time line: the times along the top, under them what is drawn over the
         // recording, and under that the parts of it that are kept
-        let line = Rect::from_min_max(pos2(band.left() + 20.0, band.top() + 8.0), pos2(band.right() - 20.0, band.bottom() - 10.0));
+        let line = Rect::from_min_max(pos2(band.left() + 20.0, band.top() + 8.0), pos2(band.right() - 20.0, band.bottom() - 10.0 - if barred { BAR } else { 0.0 }));
         let ruler = Rect::from_min_max(line.min, pos2(line.right(), line.top() + RULER));
         let drawn = Rect::from_min_max(pos2(line.left(), ruler.bottom()), pos2(line.right(), ruler.bottom() + rows as f32 * row_h));
         let lane = Rect::from_min_max(pos2(line.left(), drawn.bottom() + 5.0), line.max);
         let mut released = None;
+        // the line can be drawn longer than its place, until every picture has a mark of its
+        // own, and is moved along then. `span` is the line as it is drawn now, `next` as it
+        // will be: what is asked of it here is seen from the next frame on
+        let most = Span::most(line.width(), length, grid);
+        let span = Span::new(line.left(), line.width(), length, sh.line, most);
+        let mut next = span;
         if line.width() > 40.0 && length > 0 {
-            let x_of = |units: u64| line.left() + line.width() * (units as f32 / length as f32).clamp(0.0, 1.0);
-            let time_of = |x: f32| (((x - line.left()) / line.width()).clamp(0.0, 1.0) as f64 * length as f64).round() as u64;
+            // the wheel over the time line moves it; with Ctrl (or two fingers apart) it makes
+            // the line longer or shorter around the time under the pointer
+            if let Some(p) = ctx.pointer_hover_pos().filter(|p| band.contains(*p) && ui.rect_contains_pointer(band)) {
+                let (wheel, by) = ctx.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
+                if by != 1.0 {
+                    next = next.longer(by as f64, p.x, most);
+                } else if wheel != egui::Vec2::ZERO && span.zoom > 1.0 {
+                    next = Span { from: next.from - (wheel.x + wheel.y) as f64, ..next }.kept();
+                }
+            }
+            // the line goes with the recording when that leaves what is in sight (as it
+            // plays, or sent by a key), unless the line was moved away from it by hand
+            if at != sh.head {
+                if sh.hold.is_none() && sh.grip.is_none() && (sh.show || span.sees(sh.head)) && !next.sees(at) {
+                    next = next.showing(at, playing);
+                }
+                (sh.head, sh.show) = (at, false);
+            }
+            let x_of = |units: u64| span.x_of(units);
+            let time_of = |x: f32| span.time_of(x);
+            // only what is in the place of the line is seen of it
+            let within = Rect::from_min_max(pos2(line.left(), band.top()), pos2(line.right(), band.bottom()));
+            let wider = painter.with_clip_rect(within.expand2(vec2(7.0, 0.0)));
+            let painter = painter.with_clip_rect(within);
             // the times, as far apart as the words need
-            let every = step_for(line.width() * scale as f32 / length as f32);
-            let mut n = 0u64;
+            let (first, last) = (time_of(line.left()), time_of(line.right()));
+            let every = step_for((span.all() * scale as f64 / length as f64) as f32);
+            let mut n = (first as f64 / (every * scale as f64)).floor() as u64;
             loop {
                 let units = (n as f64 * every * scale as f64).round() as u64;
-                if units > length {
+                if units > last {
                     break;
                 }
                 let x = x_of(units).round();
@@ -1331,6 +1466,15 @@ impl State {
                 }
                 n += 1;
             }
+            // and a small mark for every picture, once there is room between them
+            let apart = span.all() * grid as f64 / length as f64;
+            if apart >= 5.0 {
+                let mut units = first / grid * grid;
+                while units <= last {
+                    painter.vline(x_of(units).round(), ruler.bottom() - 4.0..=ruler.bottom() - 2.0, Stroke::new(1.0, SWITCH_OFF.gamma_multiply(0.7)));
+                    units += grid;
+                }
+            }
             // a part or a note in its lane: a strip with a mark at each end, which can be
             // dragged, and how long it is where there is room for the words
             let strip_of = |within: Rect, (from, to): Part| -> Rect {
@@ -1338,6 +1482,9 @@ impl State {
                 Rect::from_min_max(pos2(a + 1.0, within.top() + 2.0), pos2((b - 1.0).max(a + 2.0), within.bottom() - 2.0))
             };
             let paint_strip = |r: Rect, fill: Color32, picked: bool, glyph: Option<&str>, words: String, ink: Color32, radius: u8| {
+                if r.right() < line.left() || r.left() > line.right() {
+                    return;
+                }
                 painter.rect_filled(r, CornerRadius::same(radius), fill);
                 if picked {
                     painter.rect_stroke(r, CornerRadius::same(radius), Stroke::new(2.0, TEXT), StrokeKind::Inside);
@@ -1348,14 +1495,16 @@ impl State {
                         painter.line_segment([pos2(x, r.center().y - half), pos2(x, r.center().y + half)], Stroke::new(2.0, Color32::from_black_alpha(90)));
                     }
                 }
-                // what it is, where there is room for the sign, and for the words after it
-                let mut left = r.left() + 16.0;
-                if let Some(glyph) = glyph.filter(|_| r.width() > 48.0 && r.height() >= 18.0) {
-                    painter.text(pos2(left, r.center().y), Align2::LEFT_CENTER, glyph, icon_font(14.0), ink);
+                // what it is, where there is room for the sign, and for the words after it:
+                // in the part of the strip that is in sight, if it starts before that
+                let seen = Rect::from_min_max(pos2(r.left().max(line.left() - 12.0), r.top()), pos2(r.right().min(line.right() + 12.0), r.bottom()));
+                let mut left = seen.left() + 16.0;
+                if let Some(glyph) = glyph.filter(|_| seen.width() > 48.0 && seen.height() >= 18.0) {
+                    painter.text(pos2(left, seen.center().y), Align2::LEFT_CENTER, glyph, icon_font(14.0), ink);
                     left += 20.0;
                 }
-                if r.width() > left - r.left() + 68.0 && r.height() >= 18.0 {
-                    painter.with_clip_rect(r.shrink2(vec2(12.0, 0.0))).text(pos2(left, r.center().y), Align2::LEFT_CENTER, words, semibold(13.0), ink);
+                if seen.width() > left - seen.left() + 68.0 && seen.height() >= 18.0 {
+                    painter.with_clip_rect(seen.shrink2(vec2(12.0, 0.0))).text(pos2(left, seen.center().y), Align2::LEFT_CENTER, words, semibold(13.0), ink);
                 }
             };
             for row in 0..rows {
@@ -1389,8 +1538,10 @@ impl State {
             }
             // where the recording stands
             let head = x_of(at).round();
-            painter.vline(head, ruler.top() + 6.0..=lane.bottom() + 3.0, Stroke::new(2.0, TEXT));
-            painter.rect_filled(Rect::from_center_size(pos2(head, ruler.top() + 6.0), vec2(10.0, 12.0)), CornerRadius::same(3), TEXT);
+            if span.sees(at) {
+                wider.vline(head, ruler.top() + 6.0..=lane.bottom() + 3.0, Stroke::new(2.0, TEXT));
+                wider.rect_filled(Rect::from_center_size(pos2(head, ruler.top() + 6.0), vec2(10.0, 12.0)), CornerRadius::same(3), TEXT);
+            }
 
             // the pointer: an end of a part or of a note is taken hold of near it, a note
             // by its middle, the recording anywhere else
@@ -1450,6 +1601,13 @@ impl State {
                         }
                         sh.hold = Some(hold);
                     }
+                    // held at an end of what is in sight, the line moves on under the pointer
+                    let reach = 14.0;
+                    let push = if p.x < line.left() + reach { p.x - line.left() - reach } else if p.x > line.right() - reach { p.x - line.right() + reach } else { 0.0 };
+                    if push != 0.0 && span.zoom > 1.0 {
+                        next = Span { from: next.from + (push.clamp(-30.0, 30.0) * 0.5) as f64, ..next }.kept();
+                        ctx.request_repaint();
+                    }
                     let under = time_of(p.x);
                     let to = match &sh.hold {
                         Some(Hold::Edge { what, end, .. }) => {
@@ -1507,6 +1665,32 @@ impl State {
                     None => sh.edit.parts.at(time_of(p.x)).map(Pick::Part),
                 };
                 sh.pick(what);
+            }
+            // the bar under a line that is longer than its place: as long as the part of
+            // the line that is in sight is of the whole, and where that part is in it
+            if barred {
+                let track = Rect::from_min_max(pos2(line.left(), lane.bottom() + 5.0), pos2(line.right(), lane.bottom() + 11.0));
+                let long = (track.width() / span.zoom as f32).max(28.0).min(track.width());
+                let free = (track.width() - long).max(1.0);
+                let at_x = track.left() + if span.room() > 0.0 { (span.from / span.room()) as f32 * free } else { 0.0 };
+                let thumb = Rect::from_min_max(pos2(at_x, track.top()), pos2(at_x + long, track.bottom()));
+                let resp = ui.interact(track.expand2(vec2(0.0, 3.0)), Id::new("video-line-bar"), Sense::click_and_drag());
+                if resp.is_pointer_button_down_on() {
+                    if let Some(p) = resp.interact_pointer_pos() {
+                        // taken by the bar it stays under the pointer as it was taken; a
+                        // press beside the bar brings its middle there
+                        let grip = *sh.grip.get_or_insert(if thumb.x_range().contains(p.x) { p.x - thumb.left() } else { long / 2.0 });
+                        let part = ((p.x - grip - track.left()) / free).clamp(0.0, 1.0);
+                        next = Span { from: part as f64 * span.room(), ..next }.kept();
+                    }
+                } else {
+                    sh.grip = None;
+                }
+                ui.painter().rect_filled(track, CornerRadius::same(3), Color32::from_rgb(0x1a, 0x1a, 0x1d));
+                let lit = sh.grip.is_some() || resp.hovered();
+                ui.painter().rect_filled(thumb, CornerRadius::same(3), if lit { Color32::from_rgb(0x74, 0x74, 0x7c) } else { Color32::from_rgb(0x4c, 0x4c, 0x52) });
+            } else {
+                sh.grip = None;
             }
         }
 
@@ -1584,7 +1768,7 @@ impl State {
         // as the time at its left and the steps back at its right leave it room: where the
         // row has none, the length of the recording goes first, then the time it stands at
         let words_at = tools_right + if saving { 16.0 } else { 14.0 };
-        let right = area.right() - 12.0 - 116.0 - 10.0;
+        let right = area.right() - 12.0 - 116.0 - 8.0 - 82.0 - 10.0;
         let room = right - 40.0 - 12.0 - words_at;
         let mut words = words;
         if !saving && words.size().x > room {
@@ -1597,7 +1781,7 @@ impl State {
         let left = (area.center().x - 20.0).min(right - 40.0).max(after);
         let (glyph, hint) = if playing { (ic::PAUSE, tr("Pause")) } else { (ic::PLAY, tr("Play")) };
         if round_icon_button(ui, Rect::from_center_size(pos2(left + 20.0, row_y), vec2(40.0, 40.0)), Id::new("video-play"), glyph, 18.0, false, Some(ACCENT), !saving).on_hover_text(hint).clicked() {
-            toggle = true;
+            (toggle, sh.show) = (true, true);
         }
         painter.galley(pos2(words_at, row_y - words.size().y / 2.0), words, TEXT);
 
@@ -1612,6 +1796,20 @@ impl State {
             redo = true;
         }
         let clear = button(ui, pos2(history.left() + 92.0, row_y), "video-clear", ic::TRASH, !saving && !framing && !sh.edit.notes.is_empty(), tr("Clear all annotations"));
+        // beside them the time line is made longer, until every picture has its mark, and
+        // shorter again: around where the recording stands, if that is in sight
+        let longer = group(ui, history.left() - 8.0 - 82.0, 2);
+        let around = if span.sees(at) { span.x_of(at) } else { line.center().x };
+        if button(ui, pos2(longer.left() + 24.0, row_y), "video-line-shorter", ic::MAGNIFYING_GLASS_MINUS, span.zoom > 1.0, tr("Time Line: Zoom Out (Ctrl+Wheel)")) {
+            next = next.longer(0.5, around, most);
+        }
+        if button(ui, pos2(longer.left() + 58.0, row_y), "video-line-longer", ic::MAGNIFYING_GLASS_PLUS, span.zoom < most, tr("Time Line: Zoom In (Ctrl+Wheel)")) {
+            next = next.longer(2.0, around, most);
+        }
+        if (next.zoom, next.from) != sh.line {
+            sh.line = (next.zoom, next.from);
+            ctx.request_repaint();
+        }
         // a window that only shows what it looks like opens the list by itself
         if std::mem::take(&mut sh.menu) {
             event = Some(Event::ExportMenu);
@@ -2239,10 +2437,12 @@ mod tests {
 
     #[test]
     fn the_time_line_grows_by_a_row_for_notes_that_are_seen_together() {
-        assert_eq!((row_height(1), row_height(4), band(1)), (NOTES, NOTES, 8.0 + RULER + NOTES + 5.0 + LANE + 10.0));
-        assert_eq!(band(3) - band(1), 2.0 * NOTES);
+        assert_eq!((row_height(1), row_height(4), band(1, false)), (NOTES, NOTES, 8.0 + RULER + NOTES + 5.0 + LANE + 10.0));
+        assert_eq!(band(3, false) - band(1, false), 2.0 * NOTES);
         // with many rows they are made lower, and never too low to take hold of
-        assert!(band(6) == band(4) && row_height(12) >= 16.0);
+        assert!(band(6, false) == band(4, false) && row_height(12) >= 16.0);
+        // and the bar of a line that is longer than its place has room under them
+        assert_eq!(band(2, true) - band(2, false), BAR);
         let (mut state, mut sheet) = window(10);
         let one = state.bottom();
         sheet.draw(&mut state, line(1.0));
@@ -2252,6 +2452,59 @@ mod tests {
         // what the program shows of it has three rows
         state.show_as("notes");
         assert_eq!(showing(&mut state).rows(), 3);
+    }
+
+    #[test]
+    fn the_time_line_is_drawn_longer_until_every_picture_has_its_mark() {
+        // ten seconds of thirty pictures each, on a line of 600 points from 100 on
+        let (length, grid) = (300_000u64, 1000u64);
+        let most = Span::most(600.0, length, grid);
+        assert_eq!(most, 6.0);
+        let whole = Span::new(100.0, 600.0, length, (1.0, 0.0), most);
+        assert_eq!((whole.x_of(0), whole.x_of(150_000), whole.x_of(length)), (100.0, 400.0, 700.0));
+        assert_eq!((whole.time_of(100.0), whole.time_of(400.0), whole.time_of(900.0), whole.time_of(0.0)), (0, 150_000, length, 0));
+        assert_eq!(whole.room(), 0.0);
+        // twice as long around a place: the time there stays there
+        let twice = whole.longer(2.0, 250.0, most);
+        assert_eq!((twice.zoom, twice.from), (2.0, 150.0));
+        assert_eq!((twice.time_of(250.0), twice.x_of(75_000)), (75_000, 250.0));
+        assert!(twice.sees(75_000) && twice.sees(37_500) && !twice.sees(0) && !twice.sees(length));
+        // as long as it gets: a picture every twelve points, and no longer
+        let longest = twice.longer(100.0, 250.0, most);
+        assert_eq!(longest.zoom, 6.0);
+        assert_eq!(longest.time_of(250.0), 75_000);
+        assert!((longest.x_of(76_000) - longest.x_of(75_000) - PICTURE).abs() < 0.01);
+        // shorter again, it is not moved past its ends, and is whole at the end
+        let back = longest.longer(0.25, 100.0, most);
+        assert!(back.zoom == 1.5 && back.from >= 0.0 && back.from <= back.room());
+        assert_eq!(longest.longer(0.01, 400.0, most), whole);
+        // a recording that is short enough has every picture marked as it is
+        assert_eq!(Span::most(600.0, 30_000, 1000), 1.0);
+        assert_eq!(Span::new(0.0, 600.0, 30_000, (4.0, 900.0), 1.0), Span { left: 0.0, wide: 600.0, length: 30_000, zoom: 1.0, from: 0.0 });
+        // what was set for a wider window is kept as far as it can be in a narrower one
+        let narrow = Span::new(100.0, 300.0, length, (2.0, 550.0), Span::most(300.0, length, grid));
+        assert_eq!((narrow.zoom, narrow.from), (2.0, 300.0));
+    }
+
+    #[test]
+    fn the_time_line_goes_with_the_recording_when_it_leaves_what_is_in_sight() {
+        let (length, most) = (300_000u64, 6.0);
+        // three times as long, its first third in sight
+        let line = Span::new(100.0, 600.0, length, (3.0, 0.0), most);
+        assert!(line.sees(100_000) && !line.sees(101_000));
+        // a time that is in sight leaves the line where it is
+        assert_eq!(line.showing(50_000, true), line);
+        // playing out at the right: the line turns its page, the time near the left end
+        let paged = line.showing(101_000, true);
+        assert!(paged.sees(101_000) && (paged.x_of(101_000) - 124.0).abs() < 0.01, "{paged:?}");
+        // sent there while it stands: only as far as it needs to be in sight
+        let nudged = line.showing(101_000, false);
+        assert!((nudged.x_of(101_000) - 676.0).abs() < 0.01, "{nudged:?}");
+        // back to the left of what is in sight, and to the very ends
+        let back = paged.showing(50_000, false);
+        assert!((back.x_of(50_000) - 124.0).abs() < 0.01, "{back:?}");
+        assert_eq!(paged.showing(0, false).from, 0.0);
+        assert_eq!(line.showing(length, true).from, line.room());
     }
 
     #[test]

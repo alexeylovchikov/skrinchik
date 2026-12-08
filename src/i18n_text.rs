@@ -183,6 +183,8 @@ pub const TEXTS: &[[&str; 3]] = &[
     ["Pause", "Пауза", "Кідірту"],
     ["Open in Another Program", "Открыть в другой программе", "Басқа бағдарламада ашу"],
     ["Cut in Two Here (S)", "Разрезать здесь (S)", "Осы жерден екіге бөлу (S)"],
+    ["Time Line: Zoom In (Ctrl+Wheel)", "Шкала: крупнее (Ctrl+колесо)", "Шкала: ірілеу (Ctrl+дөңгелек)"],
+    ["Time Line: Zoom Out (Ctrl+Wheel)", "Шкала: мельче (Ctrl+колесо)", "Шкала: ұсақтау (Ctrl+дөңгелек)"],
     ["Take the Part Out (Delete)", "Вырезать фрагмент (Delete)", "Бөлікті алып тастау (Delete)"],
     ["Remove the Note (Delete)", "Удалить пометку (Delete)", "Белгіні жою (Delete)"],
     [
