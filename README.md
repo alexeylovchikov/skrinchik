@@ -185,8 +185,8 @@ The name is the Russian diminutive of "screenshot".
   `scrot` if one is installed. Recording the screen needs the screen-sharing portal and
   PipeWire (GNOME, KDE and most Wayland desktops have both); the program loads PipeWire
   when a recording starts and runs without it otherwise. The program also runs in the
-  background with an icon in the tray: a click on it takes a screenshot (where the desktop
-  passes the click on; GNOME opens the menu), and its menu has **Take a Screenshot**,
+  background with an icon in the tray: a click on it takes a screenshot (on GNOME one click
+  opens the menu, and a double click or the middle button takes a screenshot), and its menu has **Take a Screenshot**,
   **Open Skrinchik** and **Quit**. The icon is shown through StatusNotifierItem, which KDE,
   Xfce, Cinnamon and most Wayland bars have; GNOME needs the AppIndicator extension, and
   without it Preferences says so. **Start at Login** in Preferences writes

@@ -28,6 +28,11 @@ cargo clippy --offline --all-targets -- -D clippy::correctness -D clippy::suspic
   `SKRINCHIK_TEST_*` variables (e.g. `trim::tests::cuts_a_file`, `record::tests::a_recording_is_written`).
 - This machine has no Windows target: Windows code (`#[cfg(windows)]`, the Windows part of `background.rs`,
   `cover.rs`, `picker.rs` paths, `update.rs` MSI) is only compiled by the `windows` CI job.
+- A plain `cargo run` is a real start: on a desktop with a tray the first one turns Start at
+  Login on, writes `~/.config/autostart/skrinchik.desktop` pointing at `target/debug` and
+  leaves a `--background` process with a tray icon. Set `SKRINCHIK_CONFIG_DIR` and
+  `SKRINCHIK_DATA_DIR` to scratch folders (the autostart entry then goes into the first),
+  and try the tray under `dbus-run-session`.
 - `make` lists packaging and release targets (`make dist`, `make rpm-el10`, `make release-all`).
 
 ## Running the window without a desktop

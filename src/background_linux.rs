@@ -28,10 +28,22 @@ pub fn supported() -> bool {
     true
 }
 
-/// The program as it should be started again: inside an AppImage `current_exe` is a folder
-/// mounted for this run only, and the AppImage itself is in `$APPIMAGE`.
+/// The program as it should be started again.
 fn program() -> Option<PathBuf> {
-    std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_absolute()).or_else(|| std::env::current_exe().ok())
+    let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    program_from(std::env::current_exe().ok(), var("APPIMAGE"), var("APPDIR"))
+}
+
+/// Inside an AppImage `current_exe` is in a folder mounted for this run only (`$APPDIR`), and
+/// the AppImage itself is `$APPIMAGE`. The two are inherited by whatever an AppImage starts,
+/// so `$APPIMAGE` is taken only when this program does run from that folder: started from a
+/// terminal or an editor that is itself an AppImage, it would be that other program.
+fn program_from(exe: Option<PathBuf>, appimage: Option<PathBuf>, appdir: Option<PathBuf>) -> Option<PathBuf> {
+    let inside = |exe: &PathBuf| appdir.as_ref().is_some_and(|d| d.is_absolute() && exe.starts_with(d));
+    match (&exe, appimage) {
+        (Some(e), Some(image)) if image.is_absolute() && inside(e) => Some(image),
+        _ => exe,
+    }
 }
 
 /// Starts the program with these arguments, apart from the terminal and the process group
@@ -239,9 +251,15 @@ impl ksni::Tray for Tray {
         ksni::ToolTip { title: crate::APP_NAME.into(), description: crate::i18n::tr("Take a Screenshot").into(), ..Default::default() }
     }
 
-    /// A click on the icon; GNOME's extension opens the menu instead, which starts with the
-    /// same thing.
+    /// A click on the icon (a double click with GNOME's extension, where one click opens the
+    /// menu, which starts with the same thing).
     fn activate(&mut self, _x: i32, _y: i32) {
+        self.capture();
+    }
+
+    /// The middle button; GNOME's extension passes it on at once, where a click with the
+    /// left button opens the menu and only a double click activates.
+    fn secondary_activate(&mut self, _x: i32, _y: i32) {
         self.capture();
     }
 
@@ -281,12 +299,16 @@ pub fn run() {
     if !Prefs::load().wants_background() {
         return;
     }
+    // asked now and then whether the session bus is still there: when the user logs out it
+    // goes, and a process left behind would hold the lock against the next login's
+    let Ok(bus) = zbus::blocking::Connection::session() else { return };
+    let Ok(dbus) = zbus::blocking::fdo::DBusProxy::new(&bus) else { return };
     let tray = Tray { exe, icons: tray_icons() };
     let Ok(handle) = tray.assume_sni_available(true).spawn() else { return };
     let mut seen = settings_changed_at();
-    loop {
+    for tick in 1u64.. {
         std::thread::sleep(Duration::from_secs(1));
-        if handle.is_closed() {
+        if handle.is_closed() || (tick % 5 == 0 && dbus.get_id().is_err()) {
             return;
         }
         let now = settings_changed_at();
@@ -324,6 +346,18 @@ mod tests {
     fn a_test_run_with_a_scratch_config_folder_never_touches_the_users_autostart() {
         let e = env(&[("HOME", "/home/aigerim"), ("SKRINCHIK_CONFIG_DIR", "/tmp/scratch")]);
         assert_eq!(autostart_dir_for(&e), Some(PathBuf::from("/tmp/scratch/autostart")));
+    }
+
+    #[test]
+    fn an_appimage_is_started_again_from_its_file_and_not_from_its_mounted_folder() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        let exe = p("/tmp/.mount_SkrAbc/usr/bin/skrinchik");
+        assert_eq!(program_from(exe.clone(), p("/home/a/Skrinchik.AppImage"), p("/tmp/.mount_SkrAbc")), p("/home/a/Skrinchik.AppImage"));
+        // not in an AppImage
+        assert_eq!(program_from(p("/usr/bin/skrinchik"), None, None), p("/usr/bin/skrinchik"));
+        // started from a terminal that is an AppImage of its own: its variables are not ours
+        assert_eq!(program_from(p("/usr/bin/skrinchik"), p("/home/a/Terminal.AppImage"), p("/tmp/.mount_TermXyz")), p("/usr/bin/skrinchik"));
+        assert_eq!(program_from(exe.clone(), p("/home/a/Skrinchik.AppImage"), None), exe);
     }
 
     #[test]
