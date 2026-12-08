@@ -163,6 +163,11 @@ fn main() -> eframe::Result<()> {
     if capture {
         viewport = viewport.with_visible(false);
     }
+    // maximised as it was when the program last closed; a window started for one screenshot
+    // is maximised only once it is shown (`App::maximize_when_shown`)
+    if screenshot.is_none() && !capture && app::starts_maximized() {
+        viewport = viewport.with_maximized(true);
+    }
     if screenshot.is_none() && !capture {
         background::on_window_start();
     }

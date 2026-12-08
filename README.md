@@ -540,6 +540,11 @@ to three seconds for the window to take it on. Some desktops (GNOME on Wayland a
 not let a program bring its window to the front by itself: there the window may only blink in
 the panel.
 
+A window that was maximised when the program closed opens maximised next time, and one that
+was not opens at its usual size. A window closed while minimised opens as it was before it was
+minimised, never minimised: a program started that way would look as if it had not started.
+Whether it was maximised is kept as `window_maximized` in `settings.txt`.
+
 ## Interface language
 
 The interface is in English, Russian and Kazakh. At its first start the program takes the

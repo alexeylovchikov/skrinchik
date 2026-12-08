@@ -447,6 +447,12 @@ pub struct App {
     show_pointer: bool,
     /// Started with `--capture` for one screenshot: closes if the user cancels it.
     capture_only: bool,
+    /// Whether the window was last seen maximised while it was shown as itself (not minimised,
+    /// hidden for a capture or over the desktop for the picker); kept when the program closes,
+    /// so that it opens maximised again next time.
+    maximized: Option<bool>,
+    /// A window started for one screenshot is maximised once it is shown, if it was last time.
+    maximize_when_shown: bool,
     /// A screenshot asked for with a delay, while its seconds are counted down.
     countdown: Option<Countdown>,
     /// Recording the screen: its windows and the recording that is going on.
@@ -614,6 +620,8 @@ impl App {
             uncloak: None,
             show_pointer: false,
             capture_only,
+            maximized: None,
+            maximize_when_shown: capture_only && screenshot.is_none() && starts_maximized(),
             countdown: None,
             rec: Default::default(),
             video: Default::default(),
@@ -969,6 +977,21 @@ impl App {
                 }
             };
             asked.answer(took);
+        }
+    }
+
+    /// Notes whether the window is maximised while it is shown as itself, for `on_exit` to keep.
+    fn note_maximized(&mut self, ctx: &egui::Context) {
+        if self.capture_hidden || self.capture_rx.is_some() || self.picker.is_some() || self.covered.is_some() {
+            return;
+        }
+        let (maximized, minimized, fullscreen) =
+            ctx.input(|i| (i.viewport().maximized, i.viewport().minimized, i.viewport().fullscreen));
+        if minimized == Some(true) || fullscreen == Some(true) {
+            return;
+        }
+        if let Some(m) = maximized {
+            self.maximized = Some(m);
         }
     }
 
@@ -3056,6 +3079,20 @@ fn is_recording(p: &std::path::Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
 }
 
+/// The setting that keeps whether the window was maximised when the program last closed.
+const WINDOW_MAXIMIZED: &str = "window_maximized";
+
+/// Whether the window opens maximised, as it was when the program last closed. A window that
+/// was minimised then opens as it was before it was minimised: opened minimised, it would
+/// look as if the program had not started.
+pub fn starts_maximized() -> bool {
+    maximized_in(crate::models::read_setting(WINDOW_MAXIMIZED).as_deref())
+}
+
+fn maximized_in(value: Option<&str>) -> bool {
+    value == Some("on")
+}
+
 /// Whether the window runs under Wayland (where it can only be minimised, not hidden).
 pub fn is_wayland() -> bool {
     cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
@@ -3098,6 +3135,11 @@ impl eframe::App for App {
         self.save_project();
         if let Some(s) = &self.saver {
             s.flush();
+        }
+        if self.shot.is_none() {
+            if let Some(m) = self.maximized {
+                let _ = crate::models::write_setting(WINDOW_MAXIMIZED, if m { "on" } else { "off" });
+            }
         }
     }
 
@@ -3169,6 +3211,7 @@ impl eframe::App for App {
     /// Runs every frame, and also while the window is hidden during a screen capture,
     /// so the finished capture can bring the window back.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.note_maximized(ctx);
         // a recording goes on and ends whether the window is shown or not
         for event in self.rec.poll(ctx) {
             self.record_event(ctx, event);
@@ -3216,6 +3259,11 @@ impl eframe::App for App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     self.capture_hidden = false;
                 }
+                // not with the picker, which puts the window over the desktop and back itself
+                if self.maximize_when_shown && r.is_some() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                }
+                self.maximize_when_shown = false;
                 // with nothing to choose from the window comes back as it was, at once
                 if self.uncloak.is_none() {
                     if let Some(h) = self.win {
@@ -7219,6 +7267,14 @@ fn grown_frame(frame: Frame, b: [f32; 4]) -> Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_opens_maximised_only_when_it_was_maximised_when_closed() {
+        assert!(maximized_in(Some("on")));
+        assert!(!maximized_in(Some("off")));
+        assert!(!maximized_in(None));
+        assert!(!maximized_in(Some("")));
+    }
 
     /// The command interpreter of Windows reads `%NAME%` and `&` in what it is given as its
     /// own, so a path handed to it can run a command: nothing in the program starts it.
