@@ -2602,6 +2602,64 @@ impl App {
         Rect::from_min_size(self.img_rect.min + vec2(off[0], off[1]) * scale, vec2(bw as f32, bh as f32) * scale)
     }
 
+    /// Paints the censor block `shape` that is being drawn over the picture on the screen:
+    /// each of its squares the mean colour of the picture under it, as it comes out once it
+    /// is let go.
+    fn paint_veil(&self, painter: &egui::Painter, shape: &Shape, ppp: f32) {
+        let Some(img) = self.shown.as_ref() else { return };
+        // the squares are counted on the frame, as the picture is drawn
+        let f = self.frame();
+        let at = [f[0] as f32, f[1] as f32];
+        let mut moved = shape.clone();
+        moved.translate([-at[0], -at[1]]);
+        let Some(veil) = crate::veil::Veil::of(&moved, [f[2].max(0) as usize, f[3].max(0) as usize]) else { return };
+        let (iw, ih, r) = (img.width() as usize, img.height() as usize, self.img_rect);
+        if iw == 0 || ih == 0 || !r.is_positive() {
+            return;
+        }
+        // a pixel of the picture that is shown, and where it is on the screen and on the frame
+        let k = vec2(r.width() / iw as f32, r.height() / ih as f32);
+        let on_frame = |x: f32, y: f32| {
+            let b = self.to_base(r.min + vec2(x * k.x, y * k.y));
+            [b[0] - at[0], b[1] - at[1]]
+        };
+        let pixel = |p: [f32; 2]| {
+            let s = self.to_screen([p[0] + at[0], p[1] + at[1]]);
+            ((s.x - r.left()) / k.x, (s.y - r.top()) / k.y)
+        };
+        let [l, t, rr, bb] = veil.reach();
+        let ((x0, y0), (x1, y1)) = (pixel([l, t]), pixel([rr, bb]));
+        let (x0, y0) = ((x0.floor().max(0.0) as usize).min(iw), (y0.floor().max(0.0) as usize).min(ih));
+        let (x1, y1) = ((x1.ceil().max(0.0) as usize).min(iw), (y1.ceil().max(0.0) as usize).min(ih));
+        // a large picture shown small is looked at only every few pixels
+        let step = ((1.0 / (k.x * ppp)).floor() as usize).max(1);
+        // colours by how solid they are, so that what is clear counts for nothing
+        let mut sums = vec![[0u64; 5]; veil.squares()];
+        for y in (y0..y1).step_by(step) {
+            for x in (x0..x1).step_by(step) {
+                if let Some(q) = veil.square(on_frame(x as f32 + 0.5, y as f32 + 0.5)) {
+                    let p = img.get_pixel(x as u32, y as u32).0;
+                    let (a, s) = (p[3] as u64, &mut sums[q]);
+                    *s = [s[0] + p[0] as u64 * a, s[1] + p[1] as u64 * a, s[2] + p[2] as u64 * a, s[3] + a, s[4] + 1];
+                }
+            }
+        }
+        let mut mesh = egui::Mesh::default();
+        for (q, [sr, sg, sb, sa, n]) in sums.into_iter().enumerate().filter(|s| s.1[4] > 0) {
+            let of = |v: u64| ((v + sa / 2) / sa.max(1)) as u8;
+            let colour = Color32::from_rgba_unmultiplied(of(sr), of(sg), of(sb), ((sa + n / 2) / n) as u8);
+            let first = mesh.vertices.len() as u32;
+            for p in veil.corners(q) {
+                mesh.colored_vertex(self.to_screen([p[0] + at[0], p[1] + at[1]]), colour);
+            }
+            mesh.add_triangle(first, first + 1, first + 2);
+            mesh.add_triangle(first, first + 2, first + 3);
+        }
+        // only over the frame, as the block is drawn
+        let frame = Rect::from_two_pos(self.to_screen(at), self.to_screen([at[0] + f[2] as f32, at[1] + f[3] as f32]));
+        painter.with_clip_rect(painter.clip_rect().intersect(frame)).add(egui::Shape::mesh(mesh));
+    }
+
     /// The colour of the picture under `p` on the screen, without see-through.
     fn colour_at(&self, p: Pos2) -> Option<Color32> {
         let img = self.shown.as_ref()?;
@@ -4960,8 +5018,12 @@ impl App {
                     painter.add(egui::Shape::closed_line(pts, Stroke::new(width * sc, *color)));
                 }
                 Shape::Censor { a, b, .. } => {
+                    // the squares come as it is drawn, each of the colour of what is under it
+                    // (over a recording they are painted under the sheet, from its picture)
+                    if !self.video.open() {
+                        self.paint_veil(&painter, shape, ui.ctx().pixels_per_point());
+                    }
                     let r = Rect::from_two_pos(self.to_screen(*a), self.to_screen(*b));
-                    painter.rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(60));
                     painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.5, Color32::WHITE), StrokeKind::Middle);
                 }
                 _ => {}

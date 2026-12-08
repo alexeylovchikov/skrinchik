@@ -1,5 +1,5 @@
-//! A censor block over a recording: the squares it hides the pictures under, each of one
-//! colour, the mean of what is under it.
+//! The squares of a censor block, each of one colour, the mean of what is under it: shown
+//! while a block is being drawn on a screenshot, and laid on the pictures of a recording.
 //!
 //! The squares are those the censor block of a screenshot has (see `render::pixelate` and
 //! `render::pixelate_turned`): an upright block takes the whole pixels it touches, a turned

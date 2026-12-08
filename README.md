@@ -78,7 +78,8 @@ The name is the Russian diminutive of "screenshot".
   ratios (1:1, 16:9, 4:3, 3:2, 21:9 and more).
 - **Annotations** — pen, highlighter, text, line, arrow, rectangle, oval, censor and numbered
   markers, with undo and redo.
-- **Censor strength** — with the censor tool the size slider sets how large the squares are.
+- **Censor strength** — with the censor tool the size slider sets how large the squares are;
+  the squares show while the block is being drawn, as they come out.
   It acts on the blocks drawn next and on the block just drawn, so the strength can be set
   by eye; with the Select tool it acts on the selected block.
 - **Text in a box** — a text has a frame with handles, shown when it is selected and while it

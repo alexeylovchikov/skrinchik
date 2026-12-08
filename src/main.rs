@@ -29,7 +29,6 @@ mod mp4;
 mod ocr;
 #[cfg(target_os = "linux")]
 mod overlay;
-#[cfg(target_os = "linux")]
 mod veil;
 mod picker;
 #[cfg(target_os = "linux")]
