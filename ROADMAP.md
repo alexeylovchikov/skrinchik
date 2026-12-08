@@ -1,12 +1,12 @@
 # Roadmap
 
-What is left to do in Skrinchik, as of version 0.10.0 (08.12.2026). The order of the
+What is left to do in Skrinchik, as of version 0.11.0 (08.12.2026). The order of the
 sections is the order the work is planned in; what is already released is in
 [CHANGELOG.md](CHANGELOG.md).
 
 ## 1. Screen recording on Windows
 
-Written, not yet released: the recording and its editor are built on Windows from the same
+Released in version 0.11.0: the recording and its editor are built on Windows from the same
 code as on Linux, with the pictures taken through Windows.Graphics.Capture (`wincap.rs`), the
 mouse pointer read from the system and drawn by the program, the win64 OpenH264 library of
 version 2.7.0 downloaded from Cisco, a list of screens and windows to choose from in place

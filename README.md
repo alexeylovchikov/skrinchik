@@ -19,8 +19,10 @@ A native program written in Rust, for Linux and Windows.
 
 Skrinchik takes a screenshot or any other picture and makes it presentable: a solid,
 gradient or image background behind it, padding around it, rounded corners and a shadow.
-You can draw on it, crop it, read the text in it, and save or copy the result. It is written
-in Rust with [egui](https://github.com/emilk/egui).
+You can draw on it, crop it, read the text in it, and save or copy the result. It also
+records the screen, on Linux and on Windows, and works on its recordings itself: cut them,
+draw over them, show a part larger around the mouse pointer, and make a GIF of them. It is
+written in Rust with [egui](https://github.com/emilk/egui).
 
 The name is the Russian diminutive of "screenshot".
 
@@ -29,6 +31,10 @@ The name is the Russian diminutive of "screenshot".
 | Annotations | Crop | Code snippet |
 |---|---|---|
 | ![A pen stroke, an arrow, a rectangle and a numbered marker on a picture](docs/annotations.png) | ![The crop frame pulled past the picture onto a clear sheet, with its size](docs/crop.png) | ![The code snippet window with a C example](docs/snippet.png) |
+
+| A recording of the screen | What to record (Windows) | While the screen is recorded |
+|---|---|---|
+| ![A recording with an arrow, a rectangle and a numbered mark drawn over it, and their strips on the time line above the green strip of the recording](docs/recording-editor.png) | ![The list of the screens and the open windows to choose from](docs/recording-choose.png) | ![The time and the size of a recording that goes on, with the Stop button](docs/recording-going.png) |
 
 ## What it does
 
@@ -362,6 +368,8 @@ first time you extract text with no model on the computer, that window opens by 
   written in: every extra one makes reading slower and a little less exact.
 
 ## Screen recording
+
+![A recording open in the window, with the list of Export over it: a frame to the editor, a GIF at four sizes, a smaller copy at three](docs/recording-export.png)
 
 On Linux and on Windows. The screen is recorded as H.264 video in an MP4 file, which plays
 everywhere. On Linux the pictures come from the system through the screen-sharing portal and
