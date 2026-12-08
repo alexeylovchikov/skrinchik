@@ -52,14 +52,16 @@ pub struct Choice {
 }
 
 impl Choice {
+    /// No sound: what a recording on Linux has, where it is not recorded yet.
+    #[cfg_attr(windows, allow(dead_code))]
     pub const NONE: Choice = Choice { system: false, microphone: false, device: None };
 
-    /// The choice made last: the sound of the system unless it was turned off, the
-    /// microphone only if it was turned on, and the one the system has by default unless
-    /// another was chosen.
+    /// The choice made in the preferences: the sound of the system and the microphone unless
+    /// they were turned off, and the microphone the system has by default unless another
+    /// was chosen.
     pub fn load() -> Choice {
-        let flag = |key: &str, default: bool| read_setting(key).map_or(default, |v| v == "on");
-        Choice { system: flag(SYSTEM, true), microphone: flag(MICROPHONE, false), device: read_setting(DEVICE).filter(|d| !d.is_empty()) }
+        let flag = |key: &str| read_setting(key).is_none_or(|v| v != "off");
+        Choice { system: flag(SYSTEM), microphone: flag(MICROPHONE), device: read_setting(DEVICE).filter(|d| !d.is_empty()) }
     }
 
     pub fn save(&self) {

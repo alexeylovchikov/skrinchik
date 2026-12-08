@@ -35,9 +35,9 @@ The capture cannot be built or run from Linux: `wincap.rs` and the Windows parts
 
 ## 2. Sound in recordings
 
-Done, not yet released: on Windows the sound of the computer and the microphone, chosen with
-two switches under the list of screens and windows (with a list of the microphones to choose
-one from and a wave of what the chosen one hears), are read through WASAPI (`winsound.rs`),
+Done, not yet released: on Windows the sound of the computer and the microphone, both on
+unless turned off in Preferences (with a list of the microphones to choose one from and a
+wave of what the chosen one hears), are read through WASAPI (`winsound.rs`),
 mixed and packed with Opus (`sound.rs`; libopus is built into the program) into a second
 track of the MP4 file (`mp4.rs`), which `movie.rs` reads back. The editor opens such a
 recording, shows the wave of its sound under the time line and plays it on Windows, and
@@ -64,7 +64,7 @@ Still to do:
   on which device plays and would follow a change of it; to be tried once the plain way is
   known to work.
 - **Linux**: read the sound through PipeWire (the monitor of the output and the microphone),
-  and offer the choice before the system asks what to share.
+  set in Preferences as on Windows (the system's dialog has no choice of sound).
 - **Play the sound in the editor on Linux** (PipeWire, as it will be read). On Windows it
   plays through WASAPI in step with the pictures (`player.rs`), and the time line shows its
   wave; to try by hand: going somewhere while it plays, passing over what is cut out, a

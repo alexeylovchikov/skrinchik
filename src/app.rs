@@ -732,6 +732,8 @@ impl App {
                     self.history_win.confirm = Some(Confirm::Clear);
                 }
                 "prefs" => self.prefs_win.open = true,
+                // the sound of the recordings, with the microphones to choose from
+                "prefs-sound" => self.prefs_win.pretend_sound(),
                 "prefs-help" => {
                     self.prefs_win.open = true;
                     self.prefs_win.show_help();

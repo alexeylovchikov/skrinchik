@@ -1,5 +1,6 @@
 //! The Preferences window: where screenshots are saved and in what format, the screenshot
-//! key, one window or a window each time, and running in the background.
+//! key, one window or a window each time, the video codec and the sound of the recordings
+//! of the screen, and running in the background.
 
 use crate::i18n::{self, tr};
 use crate::background;
@@ -82,12 +83,41 @@ pub struct Window {
     pub wants_codec: bool,
     /// The user asked to read the licence of the video codec.
     pub wants_license: bool,
+    /// The sound of the recordings, while the window is open.
+    #[cfg(windows)]
+    heard: Option<Heard>,
+}
+
+/// The sound that goes into a recording of the screen, as the window shows it: the choice,
+/// the microphones there are to choose from, and the one that is listened to meanwhile, to
+/// show that it hears.
+#[cfg(windows)]
+struct Heard {
+    choice: crate::sound::Choice,
+    microphones: Vec<crate::winsound::Microphone>,
+    meter: Option<crate::winsound::Meter>,
+    /// Nothing is listened to: the window only shows what it looks like.
+    pretend: bool,
 }
 
 impl Window {
     /// Opens the shortcut instructions over the window.
     pub fn show_help(&mut self) {
         self.help = true;
+    }
+
+    /// Opens the window as it looks with the microphone turned on and two of them to choose
+    /// from, for a picture of the program: nothing is listened to.
+    pub fn pretend_sound(&mut self) {
+        self.open = true;
+        #[cfg(windows)]
+        {
+            use crate::winsound::{Meter, Microphone};
+            let microphone = |id: &str, name: &str| Microphone { id: id.into(), name: name.into() };
+            let microphones = vec![microphone("1", "Microphone (USB Audio Device)"), microphone("2", "Headset Microphone (Wireless Headset)")];
+            let choice = crate::sound::Choice { system: true, microphone: true, device: Some("2".into()) };
+            self.heard = Some(Heard { choice, microphones, meter: Some(Meter::pretend(Some("2".into()))), pretend: true });
+        }
     }
 }
 
@@ -109,6 +139,11 @@ pub enum Told {
 /// Draws the window.
 pub fn ui(win: &mut Window, ui: &mut Ui, full: Rect, prefs: &mut Preferences, bg: &mut Option<background::Prefs>) -> Option<Told> {
     if !win.open {
+        // the microphone is listened to only while the window is open
+        #[cfg(windows)]
+        {
+            win.heard = None;
+        }
         return None;
     }
     let ctx = ui.ctx().clone();
@@ -215,6 +250,9 @@ pub fn ui(win: &mut Window, ui: &mut Ui, full: Rect, prefs: &mut Preferences, bg
                     if resp.clicked() {
                         win.wants_license = true;
                     }
+                    // the sound of a screen shared on Linux is not recorded yet
+                    #[cfg(windows)]
+                    sound_ui(win, ui);
                 }
 
                 ui.add_space(10.0);
@@ -273,6 +311,94 @@ pub fn ui(win: &mut Window, ui: &mut Ui, full: Rect, prefs: &mut Preferences, bg
         None => None,
     }
 }
+
+/// The sound of the recordings: a switch for the sound of the computer and one for the
+/// microphone, and while that is on, the microphones to choose one from and a wave of what
+/// the chosen one hears.
+#[cfg(windows)]
+fn sound_ui(win: &mut Window, ui: &mut Ui) {
+    use crate::winsound::{self, Meter};
+    let heard = win.heard.get_or_insert_with(|| Heard { choice: crate::sound::Choice::load(), microphones: winsound::microphones(), meter: None, pretend: false });
+    let mut now = heard.choice.clone();
+    ui.add_space(8.0);
+    let rows = card_rows(ui, &[58.0, 58.0]);
+    two_lines(ui, rows[0], tr("Sound of the Computer"), tr("What the computer plays is recorded with the screen"));
+    switch(ui, pos2(rows[0].right() - 14.0, rows[0].center().y), Id::new("prefs-sound-system"), &mut now.system);
+    two_lines(ui, rows[1], tr("Microphone"), tr("What the microphone hears is recorded with the screen"));
+    switch(ui, pos2(rows[1].right() - 14.0, rows[1].center().y), Id::new("prefs-sound-microphone"), &mut now.microphone);
+    if heard.choice.microphone && !heard.microphones.is_empty() {
+        ui.add_space(8.0);
+        // a microphone that was chosen and is gone counts as none chosen: the default one
+        // is recorded in its place
+        let chosen = heard.choice.device.as_deref().filter(|id| heard.microphones.iter().any(|m| m.id == *id));
+        let names: Vec<(Option<&str>, &str)> = std::iter::once((None, tr("Default Microphone"))).chain(heard.microphones.iter().map(|m| (Some(m.id.as_str()), m.name.as_str()))).collect();
+        let mut heights = vec![40.0; names.len()];
+        heights.push(56.0);
+        let rows = card_rows(ui, &heights);
+        for (n, (r, (id, name))) in rows.iter().zip(&names).enumerate() {
+            let resp = ui.interact(*r, Id::new(("prefs-microphone", n)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            hover_fill(ui, *r, &resp);
+            let on = *id == chosen;
+            let mut job = egui::text::LayoutJob::simple_singleline(name.to_string(), regular(14.0), if on { TEXT } else { DIM });
+            job.wrap = egui::text::TextWrapping { max_width: (r.width() - 14.0 - 48.0).max(0.0), max_rows: 1, break_anywhere: true, ..Default::default() };
+            let text = ui.painter().layout_job(job);
+            ui.painter().galley(pos2(r.left() + 14.0, r.center().y - text.size().y / 2.0), text, TEXT);
+            if on {
+                icon(ui, pos2(r.right() - 24.0, r.center().y), ic::CHECK, 16.0, ACCENT);
+            }
+            if resp.clicked() {
+                now.device = id.map(str::to_string);
+            }
+        }
+        if let (Some(meter), Some(r)) = (&heard.meter, rows.last()) {
+            wave(ui, *r, meter);
+        }
+        if heard.pretend {
+            // the picture of the window shows the microphones
+            ui.scroll_to_rect(rows[0].union(*rows.last().unwrap_or(&rows[0])), Some(egui::Align::Center));
+        }
+    }
+    if now != heard.choice {
+        // kept at once: the next recording is made with it
+        now.save();
+        heard.choice = now;
+    }
+    // the microphone that would be recorded is listened to while it can be chosen here
+    let wanted = heard.choice.microphone.then(|| heard.choice.device.clone());
+    if heard.meter.as_ref().map(|m| &m.of) != wanted.as_ref() {
+        let ctx = ui.ctx().clone();
+        heard.meter = wanted.map(|of| if heard.pretend { Meter::pretend(of) } else { winsound::listen(of, move || ctx.request_repaint()) });
+    }
+}
+
+/// What the microphone hears, as a wave in the card row `r`: a bar for each thirtieth of a
+/// second, as tall as that moment was loud, the newest at the right, and a dot where there
+/// was nothing to hear; or, in place of the wave, why the microphone is not heard.
+#[cfg(windows)]
+fn wave(ui: &Ui, r: Rect, meter: &crate::winsound::Meter) {
+    let field = Rect::from_min_max(pos2(r.left() + 14.0, r.top() + 10.0), pos2(r.right() - 14.0, r.bottom() - 10.0));
+    let p = ui.painter().with_clip_rect(r);
+    if let Some(why) = meter.problem() {
+        let text = p.layout_job(egui::text::LayoutJob::simple(crate::i18n::trf("The microphone is not heard: {}", &[&why]), regular(13.0), WARN, field.width()));
+        p.galley(pos2(field.left(), field.center().y - text.size().y / 2.0), text, WARN);
+        return;
+    }
+    // a bar and the gap after it
+    const STEP: f32 = 5.0;
+    let count = (field.width() / STEP) as usize;
+    let bars = meter.bars(count);
+    for n in 0..count {
+        // the bars that are not there yet are at the left
+        let tall = bars.len().checked_sub(count - n).map_or(0.0, |i| bars[i]);
+        let middle = pos2(field.right() - STEP * (count - n) as f32 + STEP / 2.0, field.center().y);
+        let size = vec2(3.0, (tall * field.height()).max(2.0));
+        p.rect_filled(Rect::from_center_size(middle, size), CornerRadius::same(1), if tall > 0.0 { ACCENT } else { SWITCH_OFF });
+    }
+}
+
+/// The colour of what is said about a microphone that is not heard.
+#[cfg(windows)]
+const WARN: Color32 = Color32::from_rgb(0xf0, 0x6a, 0x6a);
 
 /// A row of choices at the right of the card row `r`, one of them chosen: PNG | JPEG | WebP.
 /// Returns the one the user has just chosen instead.

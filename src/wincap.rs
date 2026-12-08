@@ -159,6 +159,42 @@ fn window_choice(handle: isize) -> Option<Choice> {
     }
 }
 
+/// A small picture of what a screen shows now, `width` pixels wide.
+pub fn screen_picture(what: What, width: u32) -> Option<image::RgbaImage> {
+    let What::Screen(handle) = what else { return None };
+    let ((left, top, ..), _) = monitor_place(handle)?;
+    // the library that takes screenshots knows the screens by where they are
+    let monitor = xcap::Monitor::all().ok()?.into_iter().find(|m| m.x().ok() == Some(left) && m.y().ok() == Some(top))?;
+    let shot = monitor.capture_image().ok()?;
+    let (w, h) = (shot.width(), shot.height());
+    let shot = image::RgbaImage::from_raw(w, h, shot.into_raw())?;
+    let high = (h as u64 * width as u64 / w.max(1) as u64).max(1) as u32;
+    Some(image::imageops::thumbnail(&shot, width, high))
+}
+
+/// The icon of a window, as its program gives it; None for a window that has none.
+pub fn icon(what: What) -> Option<image::RgbaImage> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, ICON_BIG, ICON_SMALL, ICON_SMALL2, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON};
+    let What::Window(handle) = what else { return None };
+    let window = handle as windows_sys::Win32::Foundation::HWND;
+    let mut found = 0usize;
+    for kind in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
+        // a program that does not answer is not waited for
+        let answered = unsafe { SendMessageTimeoutW(window, WM_GETICON, kind as usize, 0, SMTO_ABORTIFHUNG, 100, &mut found) };
+        if answered != 0 && found != 0 {
+            break;
+        }
+        found = 0;
+    }
+    if found == 0 {
+        found = unsafe { GetClassLongPtrW(window, GCLP_HICON) };
+    }
+    if found == 0 {
+        found = unsafe { GetClassLongPtrW(window, GCLP_HICONSM) };
+    }
+    (found != 0).then(|| crate::capture::pointer_look(found as _)).flatten().map(|(image, _)| image)
+}
+
 /// Where what is recorded lies on the desktop now; None when it is gone (the window was
 /// closed, the screen taken away).
 fn place(what: What) -> Option<Place> {
@@ -435,6 +471,31 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Saves a small picture of every screen of this computer and the icon of every window
+    /// there is to record into the folder `SKRINCHIK_TEST_OUT`, to be looked at:
+    /// `cargo test wincap -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn the_screens_and_windows_of_this_computer_have_looks() {
+        let Ok(out) = std::env::var("SKRINCHIK_TEST_OUT") else { return };
+        let out = std::path::PathBuf::from(out);
+        std::fs::create_dir_all(&out).unwrap();
+        for (n, screen) in screens().iter().enumerate() {
+            let picture = screen_picture(screen.what, 480);
+            println!("screen {}: {:?} {}", n + 1, screen.size, picture.as_ref().map_or("no picture".into(), |p| format!("{}x{}", p.width(), p.height())));
+            if let Some(p) = picture {
+                p.save(out.join(format!("screen-{}.png", n + 1))).unwrap();
+            }
+        }
+        for (n, window) in windows().iter().enumerate() {
+            let look = icon(window.what);
+            println!("window {n}: {} {}", window.title.chars().take(40).collect::<String>(), look.as_ref().map_or("no icon".into(), |p| format!("{}x{}", p.width(), p.height())));
+            if let Some(p) = look {
+                p.save(out.join(format!("window-{n}.png"))).unwrap();
+            }
+        }
+    }
 
     #[test]
     fn the_colours_of_a_pointer_are_multiplied_by_how_much_they_cover() {
