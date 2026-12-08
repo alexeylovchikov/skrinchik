@@ -46,15 +46,21 @@ windows-sys = { version = "0.61", features = [
 windows = { version = "0.62", features = [
     "Graphics_Capture",
     "Graphics_DirectX_Direct3D11",
+    "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_Shell_PropertiesSystem",
 ] }
 
 # Recording the screen and working on recordings, where the program can do that.
@@ -67,6 +73,9 @@ gif = "0.14"
 # The H.264 encoder for recordings. Only its interface is built in: the encoder itself is
 # the library Cisco provides, which the program downloads from Cisco when the user asks.
 openh264 = { version = "0.9.10", default-features = false, features = ["libloading"] }
+# The Opus codec for the sound of a recording: libopus, compiled from source and linked
+# into the program. It is free of patent fees, so nothing has to be downloaded for it.
+opusic-sys = "0.7.9"
 sha2 = "0.11"
 
 # The local time zone, for the names of screenshots and the days of the history.

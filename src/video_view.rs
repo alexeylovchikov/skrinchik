@@ -23,7 +23,7 @@ use crate::json::Json;
 use crate::movie::Unreadable;
 use crate::notes::{Held, Notes};
 use crate::overlay::Layer;
-use crate::player::{Player, Unopened};
+use crate::player::{Player, Unopened, Wave};
 use crate::record_view::free_path;
 use crate::render::{FontChoice, Shape};
 use crate::trim::{Change, Failed, Job, trim_to};
@@ -208,6 +208,8 @@ struct Showing {
     /// Where the mouse pointer is in each picture, if the recording says so: what can be
     /// made of the pointer is made from this.
     trail: Option<Trail>,
+    /// How loud the sound of the recording is along it, if it has sound.
+    wave: Option<Wave>,
     /// The picture on the screen, kept (not copied: the texture is made of the same one) for
     /// the colour picker to take colours from.
     pixels: Option<std::sync::Arc<egui::ColorImage>>,
@@ -301,10 +303,12 @@ const BUTTONS: f32 = 122.0;
 /// The row of buttons at the bottom, where a picture has its own.
 const ROW: f32 = 58.0;
 /// The time line above it: the times, under them the rows of what is drawn over the
-/// recording, and under those the lane of the parts of it that are kept.
+/// recording, under those the lane of the parts of it that are kept, and under that the
+/// wave of its sound, if it has sound.
 const RULER: f32 = 24.0;
 const NOTES: f32 = 30.0;
 const LANE: f32 = 44.0;
+const HEARD: f32 = 30.0;
 /// The room under it for the bar that moves a time line that is longer than its place.
 const BAR: f32 = 10.0;
 /// How many points a picture of the recording takes on a time line that is drawn as long
@@ -319,10 +323,11 @@ fn row_height(rows: usize) -> f32 {
     if rows <= 4 { NOTES } else { (4.0 * NOTES / rows as f32).max(16.0) }
 }
 
-/// How high the whole time line is, with the room around the lanes and between them, and
-/// for the bar under them when the line is longer than its place (`bar`).
-fn band(rows: usize, bar: bool) -> f32 {
-    8.0 + RULER + rows as f32 * row_height(rows) + 5.0 + LANE + 10.0 + if bar { BAR } else { 0.0 }
+/// How high the whole time line is, with the room around the lanes and between them, for
+/// the wave of the sound when there is one (`heard`), and for the bar under them when the
+/// line is longer than its place (`bar`).
+fn band(rows: usize, bar: bool, heard: bool) -> f32 {
+    8.0 + RULER + rows as f32 * row_height(rows) + 5.0 + LANE + if heard { 4.0 + HEARD } else { 0.0 } + 10.0 + if bar { BAR } else { 0.0 }
 }
 
 /// Where the times of a recording are on its time line: the line takes `wide` points from
@@ -445,6 +450,8 @@ const KEPT_PICKED: Color32 = Color32::from_rgb(0x45, 0xd0, 0x8c);
 /// The colour of the notes.
 const NOTE: Color32 = Color32::from_rgb(0x3a, 0x86, 0xe0);
 const NOTE_PICKED: Color32 = Color32::from_rgb(0x5a, 0xa2, 0xf2);
+/// The wave of the sound where it is heard in what is saved.
+const SOUND: Color32 = Color32::from_rgb(0xa0, 0x84, 0xf0);
 
 /// `0:03.2`, or `1:02:03.2` from an hour on: a time to the tenth of a second.
 /// A pace in words: `2×`, `0.5×`.
@@ -537,8 +544,9 @@ impl Showing {
         let least = (scale / 10).max(grid);
         let edit = Edit { parts: Parts::whole(length, least), notes: Notes::new(length, least), crop: None };
         let trail = player.as_ref().and_then(|p| p.trail());
+        let wave = player.as_ref().and_then(|p| p.wave());
         let weight = player.as_ref().and_then(|_| std::fs::metadata(&path).ok()).map_or(0, |m| m.len());
-        Showing { serial: serial(), path, weight, size, player, texture: None, shown: None, large: None, trail, pixels: None, hold: None, sent: None, line: (1.0, 0.0), head: 0, show: false, grip: None, pretend, grid, edit, steps: Steps::default(), picked: None, out: Vec::new(), stale: true, begun: None, chosen: None, follow: 0, saving: None, stored: None, menu: false, framed: None, framing: false, ask: None }
+        Showing { serial: serial(), path, weight, size, player, texture: None, shown: None, large: None, trail, wave, pixels: None, hold: None, sent: None, line: (1.0, 0.0), head: 0, show: false, grip: None, pretend, grid, edit, steps: Steps::default(), picked: None, out: Vec::new(), stale: true, begun: None, chosen: None, follow: 0, saving: None, stored: None, menu: false, framed: None, framing: false, ask: None }
     }
 
     /// Where the recording stands, how long it is, whether it plays, and how many units of
@@ -646,7 +654,7 @@ impl State {
     /// How much of the bottom of the window the time line and the buttons of a recording
     /// take: what is said to the user is shown above them.
     pub fn bottom(&self) -> f32 {
-        self.showing.as_ref().map_or(0.0, |s| ROW + band(s.rows(), s.line.0 > 1.0))
+        self.showing.as_ref().map_or(0.0, |s| ROW + band(s.rows(), s.line.0 > 1.0, s.wave.is_some()))
     }
 
     /// How much of the top of the window the name of a recording takes.
@@ -1139,6 +1147,15 @@ impl State {
             sh.edit.parts.set_rate(2, 50);
             sh.picked = Some(Pick::Part(1));
         }
+        if what == "sound" {
+            // a recording with sound, a part of it cut out and the end played faster
+            sh.wave = Some(Wave::pretend(83 * second, second));
+            for at in [22 * second, 31 * second, 64 * second] {
+                sh.edit.parts.split(at);
+            }
+            sh.edit.parts.remove(1);
+            sh.edit.parts.set_rate(2, 200);
+        }
         if matches!(what, "trim" | "saving") {
             for at in [9 * second + 8100, 22 * second, 31 * second, 58 * second] {
                 sh.edit.parts.split(at);
@@ -1427,7 +1444,8 @@ impl State {
         let rows = sh.rows();
         // the bar under a time line that is longer than its place has room of its own
         let barred = sh.line.0 > 1.0;
-        let (row_h, band) = (row_height(rows), band(rows, barred));
+        let heard = sh.wave.is_some();
+        let (row_h, band) = (row_height(rows), band(rows, barred, heard));
         let saving = sh.saving.is_some();
         // a key that moves the recording moves the time line to where it then stands
         if go.is_some() || step != 0 || toggle {
@@ -1461,7 +1479,8 @@ impl State {
         let line = Rect::from_min_max(pos2(band.left() + 20.0, band.top() + 8.0), pos2(band.right() - 20.0, band.bottom() - 10.0 - if barred { BAR } else { 0.0 }));
         let ruler = Rect::from_min_max(line.min, pos2(line.right(), line.top() + RULER));
         let drawn = Rect::from_min_max(pos2(line.left(), ruler.bottom()), pos2(line.right(), ruler.bottom() + rows as f32 * row_h));
-        let lane = Rect::from_min_max(pos2(line.left(), drawn.bottom() + 5.0), line.max);
+        let lane = Rect::from_min_max(pos2(line.left(), drawn.bottom() + 5.0), pos2(line.right(), line.bottom() - if heard { 4.0 + HEARD } else { 0.0 }));
+        let heard_lane = Rect::from_min_max(pos2(line.left(), lane.bottom() + 4.0), line.max);
         let mut released = None;
         // the line can be drawn longer than its place, until every picture has a mark of its
         // own, and is moved along then. `span` is the line as it is drawn now, `next` as it
@@ -1581,10 +1600,26 @@ impl State {
                 let glyph = if follow.zoom > 100 { Some(ic::MAGNIFYING_GLASS_PLUS) } else if follow.light { Some(ic::CURSOR_CLICK) } else { None };
                 paint_strip(strip_of(lane, part), if picked { KEPT_PICKED } else { KEPT }, picked, glyph, words, Color32::from_rgb(0x0c, 0x2a, 0x1c), 7);
             }
+            // the sound: a bar for every few points of the line, as tall as the sound there
+            // is loud at its loudest, standing on the middle of its lane
+            if let Some(wave) = &sh.wave {
+                painter.rect_filled(heard_lane, CornerRadius::same(8), Color32::from_rgb(0x1a, 0x1a, 0x1d));
+                const COLUMN: f32 = 3.0;
+                let (a, b) = (x_of(0).max(line.left()), x_of(length).min(line.right()));
+                let columns = ((b - a) / COLUMN).floor().max(0.0) as usize;
+                let edges: Vec<u64> = (0..=columns).map(|i| time_of(a + i as f32 * COLUMN)).collect();
+                for (i, tall) in wave.heights(&edges).into_iter().enumerate() {
+                    let middle = time_of(a + (i as f32 + 0.5) * COLUMN);
+                    // what is cut out, or played at another pace, is not heard in what is saved
+                    let kept = sh.edit.parts.at(middle).is_some_and(|k| sh.edit.parts.rate(k) == 100);
+                    let size = vec2(2.0, (tall * (heard_lane.height() - 8.0)).max(1.0));
+                    painter.rect_filled(Rect::from_center_size(pos2(a + (i as f32 + 0.5) * COLUMN, heard_lane.center().y), size), CornerRadius::ZERO, if kept { SOUND } else { SWITCH_OFF });
+                }
+            }
             // where the recording stands
             let head = x_of(at).round();
             if span.sees(at) {
-                wider.vline(head, ruler.top() + 6.0..=lane.bottom() + 3.0, Stroke::new(2.0, TEXT));
+                wider.vline(head, ruler.top() + 6.0..=line.bottom() + 3.0, Stroke::new(2.0, TEXT));
                 wider.rect_filled(Rect::from_center_size(pos2(head, ruler.top() + 6.0), vec2(10.0, 12.0)), CornerRadius::same(3), TEXT);
             }
 
@@ -1595,7 +1630,8 @@ impl State {
             // of the parts (`None`), or neither: the times above them
             let row_at = |p: Pos2| ((drawn.bottom() - p.y) / row_h).floor().max(0.0) as usize;
             let lane_at = |p: Pos2| -> Option<Option<usize>> {
-                if p.y < drawn.top() {
+                // the times and the wave of the sound only send the recording somewhere
+                if p.y < drawn.top() || (heard && p.y > lane.bottom() + 2.0) {
                     None
                 } else if p.y < drawn.bottom() + 2.5 {
                     Some(Some(row_at(p).min(rows - 1)))
@@ -2488,12 +2524,14 @@ mod tests {
 
     #[test]
     fn the_time_line_grows_by_a_row_for_notes_that_are_seen_together() {
-        assert_eq!((row_height(1), row_height(4), band(1, false)), (NOTES, NOTES, 8.0 + RULER + NOTES + 5.0 + LANE + 10.0));
-        assert_eq!(band(3, false) - band(1, false), 2.0 * NOTES);
+        assert_eq!((row_height(1), row_height(4), band(1, false, false)), (NOTES, NOTES, 8.0 + RULER + NOTES + 5.0 + LANE + 10.0));
+        assert_eq!(band(3, false, false) - band(1, false, false), 2.0 * NOTES);
+        // the wave of the sound has a lane of its own
+        assert_eq!(band(3, true, true) - band(3, true, false), 4.0 + HEARD);
         // with many rows they are made lower, and never too low to take hold of
-        assert!(band(6, false) == band(4, false) && row_height(12) >= 16.0);
+        assert!(band(6, false, false) == band(4, false, false) && row_height(12) >= 16.0);
         // and the bar of a line that is longer than its place has room under them
-        assert_eq!(band(2, true) - band(2, false), BAR);
+        assert_eq!(band(2, true, false) - band(2, false, false), BAR);
         let (mut state, mut sheet) = window(10);
         let one = state.bottom();
         sheet.draw(&mut state, line(1.0));

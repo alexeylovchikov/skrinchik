@@ -51,6 +51,8 @@ mod render;
 mod sample;
 #[cfg(any(target_os = "linux", windows))]
 mod screen;
+#[cfg(any(target_os = "linux", windows))]
+mod sound;
 mod snippet;
 #[cfg(any(target_os = "linux", windows))]
 mod trim;
@@ -65,6 +67,8 @@ mod video_view;
 mod widgets;
 #[cfg(windows)]
 mod wincap;
+#[cfg(windows)]
+mod winsound;
 
 use std::sync::Arc;
 

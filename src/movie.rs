@@ -1,12 +1,12 @@
 //! Reading a recording back: what its track is, where each picture lies in the file and when
-//! it is shown.
+//! it is shown, and the same of the packets of its sound, if it has any.
 //!
 //! Only files written by [`crate::mp4`] are read, in both of their layouts: the plain one of
 //! a finished recording and the fragments of one that was cut short. Anything else is refused
 //! as a whole, never half understood. The file may be any file the user dropped on the
 //! window, so every length and count in it is checked against what is really there.
 
-use crate::mp4::{SPOT_AWAY, SPOTS_BOX, Spot, Track};
+use crate::mp4::{SOUND_RATE, SPOT_AWAY, SPOTS_BOX, Sound, Spot, Track};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -25,14 +25,28 @@ pub struct Picture {
     pub key: bool,
 }
 
+/// One packet of the sound of a recording: Opus, a few hundredths of a second.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Packet {
+    /// Where its bytes start in the file.
+    pub at: u64,
+    pub size: u32,
+    /// When it starts and how long it lasts, in samples ([`SOUND_RATE`] a second).
+    pub time: u64,
+    pub duration: u32,
+}
+
 /// A recording that can be played.
 pub struct Movie {
+    /// What the pictures are and, in `track.sound`, what the sound is if there is any.
     pub track: Track,
     /// The pictures in the order they are shown, the first one a key picture.
     pub pictures: Vec<Picture>,
     /// Where the mouse pointer is in each of the pictures, if the recording says that of all
     /// of them: one for every picture.
     pub spots: Option<Vec<Spot>>,
+    /// The packets of the sound in the order they are heard; none in a silent recording.
+    pub sound: Vec<Packet>,
 }
 
 /// Why a file cannot be played.
@@ -56,6 +70,8 @@ impl From<io::Error> for Unreadable {
 const MAX_HEAD: u64 = 256 << 20;
 /// More pictures than a day of recording has.
 const MAX_PICTURES: usize = 4_000_000;
+/// More packets of sound than a day of recording has.
+const MAX_PACKETS: usize = 8_000_000;
 /// The largest picture the program records or shows.
 const MAX_SIDE: u32 = 8192;
 
@@ -64,7 +80,8 @@ impl Movie {
     pub fn open(path: &Path) -> Result<(Movie, File), Unreadable> {
         let mut file = File::open(path)?;
         let len = file.metadata()?.len();
-        let (mut track, mut pictures, mut at, mut first) = (None, Vec::new(), 0u64, true);
+        let (mut track, mut pictures, mut at, mut first): (Option<Track>, _, _, _) = (None, Vec::new(), 0u64, true);
+        let mut sound: Vec<Packet> = Vec::new();
         // where the pointer is: told before each heading, for the pictures of that heading
         let (mut spots, mut told): (Option<Vec<Spot>>, Option<Vec<Spot>>) = (Some(Vec::new()), None);
         while at + 8 <= len {
@@ -101,11 +118,12 @@ impl Movie {
                     if track.is_some() {
                         return Err(Unreadable::Foreign("two tables of contents"));
                     }
-                    track = Some(moov(&body, &mut pictures).ok_or(Unreadable::Foreign("not a recording of this program"))?);
+                    track = Some(moov(&body, &mut pictures, &mut sound).ok_or(Unreadable::Foreign("not a recording of this program"))?);
                 } else {
-                    moof(&body, at, &mut pictures).ok_or(Unreadable::Foreign("a fragment that is not of this program"))?;
+                    let heard = track.as_ref().is_some_and(|t| t.sound.is_some());
+                    moof(&body, at, &mut pictures, heard.then_some(&mut sound)).ok_or(Unreadable::Foreign("a fragment that is not of this program"))?;
                 }
-                if pictures.len() > MAX_PICTURES {
+                if pictures.len() > MAX_PICTURES || sound.len() > MAX_PACKETS {
                     return Err(Unreadable::Foreign("too many pictures"));
                 }
                 // pictures that are not all told of leave the whole recording untold
@@ -139,13 +157,16 @@ impl Movie {
         if let Some(s) = &mut spots {
             s.truncate(whole);
         }
+        // the same of the sound: what was not written whole is not there
+        let heard = sound.iter().position(|p| p.at.checked_add(p.size as u64).is_none_or(|end| end > len)).unwrap_or(sound.len());
+        sound.truncate(heard);
         if pictures.is_empty() {
             return Err(Unreadable::Empty);
         }
         if !pictures[0].key || pictures.windows(2).any(|w| w[1].time < w[0].time + w[0].duration as u64) {
             return Err(Unreadable::Foreign("pictures out of order"));
         }
-        Ok((Movie { track, pictures, spots }, file))
+        Ok((Movie { track, pictures, spots, sound }, file))
     }
 
     /// The length of the recording in units of the track.
@@ -255,21 +276,43 @@ fn spots_of(d: &[u8]) -> Option<Vec<Spot>> {
     Some(out)
 }
 
-/// Reads the table of contents: the track, and its pictures if they are listed here.
-fn moov(d: &[u8], pictures: &mut Vec<Picture>) -> Option<Track> {
+/// Reads the table of contents: the track of the pictures and the track of the sound if there
+/// is one, with the pictures and the packets if they are listed here.
+fn moov(d: &[u8], pictures: &mut Vec<Picture>, sound: &mut Vec<Packet>) -> Option<Track> {
     let top = boxes(d)?;
-    let trak = boxes(one(&top, b"trak")?)?;
-    let mdia = boxes(one(&trak, b"mdia")?)?;
-    let (v, _, mut mdhd) = full(one(&mdia, b"mdhd")?)?;
+    let (mut track, mut heard) = (None, None);
+    for trak in top.iter().filter(|b| b.0 == b"trak") {
+        let mdia = boxes(one(&boxes(trak.1)?, b"mdia")?)?;
+        let (_, _, mut hdlr) = full(one(&mdia, b"hdlr")?)?;
+        hdlr.u32()?;
+        // one track of pictures and at most one of sound: anything else is not ours
+        match hdlr.take(4)? {
+            b"vide" if track.is_none() => track = Some(seen(&mdia, pictures)?),
+            b"soun" if heard.is_none() => heard = Some(heard_in(&mdia, sound)?),
+            _ => return None,
+        }
+    }
+    Some(Track { sound: heard, ..track? })
+}
+
+/// When a track was made, how it counts time and its tables.
+#[allow(clippy::type_complexity)]
+fn media<'a>(mdia: &[(&'a [u8], &'a [u8])]) -> Option<(u64, u32, Vec<(&'a [u8], &'a [u8])>)> {
+    let (v, _, mut mdhd) = full(one(mdia, b"mdhd")?)?;
     let created = if v == 1 { mdhd.u64()? } else { mdhd.u32()? as u64 };
     mdhd.take(if v == 1 { 8 } else { 4 })?;
     let timescale = mdhd.u32()?;
-    let stbl = boxes(one(&boxes(one(&mdia, b"minf")?)?, b"stbl")?)?;
-    // pictures shown in another order than they are stored: this program writes none
+    let stbl = boxes(one(&boxes(one(mdia, b"minf")?)?, b"stbl")?)?;
+    // shown in another order than they are stored: this program writes nothing so
     if stbl.iter().any(|b| b.0 == b"ctts") {
         return None;
     }
+    Some((created, timescale, stbl))
+}
 
+/// Reads the track of the pictures, and the pictures if they are listed here.
+fn seen(mdia: &[(&[u8], &[u8])], pictures: &mut Vec<Picture>) -> Option<Track> {
+    let (created, timescale, stbl) = media(mdia)?;
     let (_, _, mut stsd) = full(one(&stbl, b"stsd")?)?;
     if stsd.u32()? != 1 {
         return None;
@@ -296,20 +339,45 @@ fn moov(d: &[u8], pictures: &mut Vec<Picture>) -> Option<Track> {
     if timescale == 0 || !sides.contains(&width) || !sides.contains(&height) || sps.is_empty() || pps.is_empty() {
         return None;
     }
+    pictures.extend(listed(&stbl, MAX_PICTURES)?);
+    Some(Track { width, height, timescale, sps, pps, created: created.saturating_sub(2_082_844_800), sound: None })
+}
 
-    // the plain layout: how long each picture is shown, how many bytes it has, which are key
-    // ones, and where the chunks they lie in start
-    let (_, _, mut stsz) = full(one(&stbl, b"stsz")?)?;
+/// Reads the track of the sound, and its packets if they are listed here.
+fn heard_in(mdia: &[(&[u8], &[u8])], sound: &mut Vec<Packet>) -> Option<Sound> {
+    let (_, timescale, stbl) = media(mdia)?;
+    let (_, _, mut stsd) = full(one(&stbl, b"stsd")?)?;
+    if stsd.u32()? != 1 || timescale != SOUND_RATE {
+        return None;
+    }
+    let entry = boxes(stsd.d)?;
+    let mut opus = Cur { d: one(&entry, b"Opus")? };
+    opus.take(28)?;
+    let mut dops = Cur { d: one(&boxes(opus.d)?, b"dOps")? };
+    let (version, channels, pre_skip, _rate, _gain, family) = (dops.u8()?, dops.u8()?, dops.u16()?, dops.u32()?, dops.u16()?, dops.u8()?);
+    // one or two channels in their usual order, which is all this program writes
+    if version != 0 || family != 0 || !(1..=2).contains(&channels) {
+        return None;
+    }
+    sound.extend(listed(&stbl, MAX_PACKETS)?.into_iter().map(|p| Packet { at: p.at, size: p.size, time: p.time, duration: p.duration }));
+    Some(Sound { channels, pre_skip })
+}
+
+/// What the tables of a track list, in the plain layout: how long each picture or packet
+/// lasts, how many bytes it has, which are key ones, and where the chunks they lie in start.
+/// Nothing in a recording that is written in fragments.
+fn listed(stbl: &[(&[u8], &[u8])], most: usize) -> Option<Vec<Picture>> {
+    let (_, _, mut stsz) = full(one(stbl, b"stsz")?)?;
     let same = stsz.u32()?;
     let total = stsz.u32()? as usize;
-    if total > MAX_PICTURES || (same == 0 && total * 4 > stsz.d.len()) {
+    if total > most || (same == 0 && total * 4 > stsz.d.len()) {
         return None;
     }
     let mut sizes = Vec::with_capacity(total);
     for _ in 0..total {
         sizes.push(if same == 0 { stsz.u32()? } else { same });
     }
-    let (_, _, mut stts) = full(one(&stbl, b"stts")?)?;
+    let (_, _, mut stts) = full(one(stbl, b"stts")?)?;
     let mut durations = Vec::with_capacity(total);
     for _ in 0..stts.count(8)? {
         let (n, d) = (stts.u32()? as usize, stts.u32()?);
@@ -321,7 +389,7 @@ fn moov(d: &[u8], pictures: &mut Vec<Picture>) -> Option<Track> {
     if durations.len() != total {
         return None;
     }
-    let mut keys = match one(&stbl, b"stss") {
+    let mut keys = match one(stbl, b"stss") {
         Some(d) => {
             let (_, _, mut stss) = full(d)?;
             let mut keys = vec![false; total];
@@ -335,7 +403,7 @@ fn moov(d: &[u8], pictures: &mut Vec<Picture>) -> Option<Track> {
         None => vec![true; total],
     };
     let mut chunks: Vec<u64> = Vec::new();
-    match (one(&stbl, b"stco"), one(&stbl, b"co64")) {
+    match (one(stbl, b"stco"), one(stbl, b"co64")) {
         (Some(d), None) => {
             let (_, _, mut c) = full(d)?;
             for _ in 0..c.count(4)? {
@@ -350,13 +418,14 @@ fn moov(d: &[u8], pictures: &mut Vec<Picture>) -> Option<Track> {
         }
         _ => return None,
     }
-    // which chunks hold how many pictures: runs of chunks that hold the same number
-    let (_, _, mut stsc) = full(one(&stbl, b"stsc")?)?;
+    // which chunks hold how many: runs of chunks that hold the same number
+    let (_, _, mut stsc) = full(one(stbl, b"stsc")?)?;
     let mut runs = Vec::new();
     for _ in 0..stsc.count(12)? {
         let (first, per, _) = (stsc.u32()? as usize, stsc.u32()? as usize, stsc.u32()?);
         runs.push((first.checked_sub(1)?, per));
     }
+    let mut out = Vec::with_capacity(total);
     let (mut i, mut time) = (0usize, 0u64);
     for (r, &(first, per)) in runs.iter().enumerate() {
         let until = runs.get(r + 1).map_or(chunks.len(), |next| next.0);
@@ -364,21 +433,36 @@ fn moov(d: &[u8], pictures: &mut Vec<Picture>) -> Option<Track> {
             let mut at = start;
             for _ in 0..per {
                 let (size, duration) = (*sizes.get(i)?, durations[i]);
-                pictures.push(Picture { at, size, time, duration, key: std::mem::take(&mut keys[i]) });
+                out.push(Picture { at, size, time, duration, key: std::mem::take(&mut keys[i]) });
                 at = at.checked_add(size as u64)?;
                 time = time.checked_add(duration as u64)?;
                 i += 1;
             }
         }
     }
-    (i == total).then_some(Track { width, height, timescale, sps, pps, created: created.saturating_sub(2_082_844_800) })
+    (i == total).then_some(out)
 }
 
-/// Reads the heading of a fragment that starts at `start` in the file, and adds its pictures.
-fn moof(d: &[u8], start: u64, pictures: &mut Vec<Picture>) -> Option<()> {
-    let traf = boxes(one(&boxes(d)?, b"traf")?)?;
+/// Reads the heading of a fragment that starts at `start` in the file, and adds its pictures
+/// and, where the recording has sound, its packets of sound.
+fn moof(d: &[u8], start: u64, pictures: &mut Vec<Picture>, mut sound: Option<&mut Vec<Packet>>) -> Option<()> {
+    let (mut seen, mut heard) = (false, false);
+    for traf in boxes(d)?.iter().filter(|b| b.0 == b"traf") {
+        let (track, list) = traf_of(traf.1, start)?;
+        match (track, &mut sound) {
+            (1, _) if !std::mem::replace(&mut seen, true) => pictures.extend(list),
+            (2, Some(sound)) if !std::mem::replace(&mut heard, true) => sound.extend(list.into_iter().map(|p| Packet { at: p.at, size: p.size, time: p.time, duration: p.duration })),
+            _ => return None,
+        }
+    }
+    seen.then_some(())
+}
+
+/// What one track has in a fragment: the number of the track and its pictures or packets.
+fn traf_of(d: &[u8], start: u64) -> Option<(u32, Vec<Picture>)> {
+    let traf = boxes(d)?;
     let (_, flags, mut tfhd) = full(one(&traf, b"tfhd")?)?;
-    tfhd.u32()?;
+    let track = tfhd.u32()?;
     // where the bytes of the pictures are counted from: this program counts from the heading
     let base = if flags & 1 != 0 { tfhd.u64()? } else { start };
     if flags & 2 != 0 {
@@ -402,16 +486,17 @@ fn moof(d: &[u8], start: u64, pictures: &mut Vec<Picture>) -> Option<()> {
         return None;
     }
     let mut at = base.checked_add_signed(offset)?;
+    let mut out = Vec::with_capacity(n.min(1 << 16));
     for i in 0..n {
         let duration = if flags & 0x100 != 0 { trun.u32()? } else { each_duration? };
         let size = if flags & 0x200 != 0 { trun.u32()? } else { each_size? };
         let of_this = if flags & 0x400 != 0 { Some(trun.u32()?) } else { None };
         let sample = of_this.or(first_flags.filter(|_| i == 0)).or(each_flags)?;
-        pictures.push(Picture { at, size, time, duration, key: sample & 0x1_0000 == 0 });
+        out.push(Picture { at, size, time, duration, key: sample & 0x1_0000 == 0 });
         at = at.checked_add(size as u64)?;
         time = time.checked_add(duration as u64)?;
     }
-    Some(())
+    Some((track, out))
 }
 
 #[cfg(test)]
@@ -421,7 +506,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn track() -> Track {
-        Track { width: 640, height: 360, timescale: 30000, sps: vec![0x67, 66, 0xc0, 31, 1, 2, 3], pps: vec![0x68, 1, 2], created: 1_800_000_000 }
+        Track { width: 640, height: 360, timescale: 30000, sps: vec![0x67, 66, 0xc0, 31, 1, 2, 3], pps: vec![0x68, 1, 2], created: 1_800_000_000, sound: None }
     }
 
     fn temp(name: &str) -> PathBuf {
@@ -633,5 +718,78 @@ mod tests {
             let spot = movie.spots.as_ref().map_or("untold".to_string(), |s| s[i].map_or("away".to_string(), |(x, y)| format!("{x},{y}")));
             println!("picture {} {} {} {} {spot}", p.time, p.duration, p.size, if p.key { "K" } else { "_" });
         }
+    }
+
+    /// The seven pictures of `record` with sound: a packet for every picture, filled with a
+    /// number of its own and 960 samples long, in a track of two channels.
+    fn record_with_sound(path: &Path) -> Writer {
+        let mut w = Writer::create(path, Track { sound: Some(Sound { channels: 2, pre_skip: 312 }), ..track() }).unwrap();
+        for (i, (time, key)) in [(0, true), (1000, false), (2000, false), (5000, true), (6000, false), (7000, false), (8000, true)].into_iter().enumerate() {
+            w.push(&vec![i as u8 + 1; 100 + i], time, key).unwrap();
+            w.push_sound(&vec![0x80 + i as u8; 30 + i], 960);
+        }
+        w
+    }
+
+    fn heard(file: &mut File, p: &Packet) -> Vec<u8> {
+        bytes_of(file, &Picture { at: p.at, size: p.size, time: 0, duration: 0, key: true })
+    }
+
+    #[test]
+    fn the_sound_of_a_finished_recording_is_read_back_beside_its_pictures() {
+        let path = temp("sound");
+        let w = record_with_sound(&path);
+        assert_eq!(w.sound_samples(), 7 * 960);
+        w.finish(9500).unwrap();
+        let (movie, mut file) = Movie::open(&path).unwrap();
+        assert_eq!(movie.track.sound, Some(Sound { channels: 2, pre_skip: 312 }));
+        // the pictures are as in a recording without sound
+        assert_eq!(movie.pictures.iter().map(|p| p.time).collect::<Vec<_>>(), [0, 1000, 2000, 5000, 6000, 7000, 8000]);
+        for (i, picture) in movie.pictures.iter().enumerate() {
+            assert_eq!(bytes_of(&mut file, picture), vec![i as u8 + 1; 100 + i]);
+        }
+        assert_eq!(movie.sound.iter().map(|p| (p.time, p.duration)).collect::<Vec<_>>(), (0..7).map(|i| (i * 960, 960)).collect::<Vec<_>>());
+        for (i, packet) in movie.sound.iter().enumerate() {
+            assert_eq!(heard(&mut file, packet), vec![0x80 + i as u8; 30 + i]);
+        }
+        // the sound of a fragment lies right after its pictures: three, three and one of each
+        let (p, s) = (&movie.pictures, &movie.sound);
+        assert_eq!(s[0].at, p[2].at + p[2].size as u64);
+        assert_eq!(p[3].at, s[2].at + s[2].size as u64);
+        assert_eq!(s[3].at, p[5].at + p[5].size as u64);
+        assert_eq!(s[6].at, p[6].at + p[6].size as u64);
+        tidy(&path);
+    }
+
+    #[test]
+    fn the_sound_of_a_recording_cut_short_is_read_from_its_fragments() {
+        let path = temp("sound-fragments");
+        let w = record_with_sound(&path);
+        // the program stops here: two fragments are written, the seventh picture is not
+        let (movie, mut file) = Movie::open(&path).unwrap();
+        drop(w);
+        assert_eq!(movie.track.sound, Some(Sound { channels: 2, pre_skip: 312 }));
+        assert_eq!(movie.pictures.len(), 6);
+        // the packet of the fourth picture came before that picture closed the first fragment
+        assert_eq!(movie.sound.iter().map(|p| p.time).collect::<Vec<_>>(), (0..6).map(|i| i * 960).collect::<Vec<_>>());
+        for (i, packet) in movie.sound.iter().enumerate() {
+            assert_eq!(heard(&mut file, packet), vec![0x80 + i as u8; 30 + i]);
+        }
+        for (i, picture) in movie.pictures.iter().enumerate() {
+            assert_eq!(bytes_of(&mut file, picture), vec![i as u8 + 1; 100 + i]);
+        }
+        tidy(&path);
+    }
+
+    #[test]
+    fn a_track_of_sound_that_is_not_opus_is_refused() {
+        let path = temp("sound-other");
+        record_with_sound(&path).finish(9500).unwrap();
+        let mut data = std::fs::read(&path).unwrap();
+        let at = data.windows(4).position(|w| w == b"Opus").unwrap();
+        data[at..at + 4].copy_from_slice(b"mp4a");
+        std::fs::write(&path, &data).unwrap();
+        assert!(matches!(Movie::open(&path), Err(Unreadable::Foreign(_))));
+        tidy(&path);
     }
 }

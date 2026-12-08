@@ -6,10 +6,18 @@
 //! to another place in the recording means decoding from the key picture before it; a newer
 //! wish to go somewhere takes the place of an older one between two pictures, so dragging
 //! along the time line never queues up work.
+//!
+//! A recording with sound has two more threads: one unpacks all of its sound once to make
+//! the wave that the time line shows, and on Windows the other plays the sound along with
+//! the pictures. The sound goes by the same clock as the pictures, and when it is found
+//! further from where the pictures are than can be heard (playing went somewhere else, or
+//! past what is cut out), it is started anew from there. A stretch played at another pace
+//! is silent, as it is in a saved file.
 
 use crate::codec::{self, Decoder, Planes};
 use crate::cuts::{Paced, Part, rate_at};
 use crate::movie::{Movie, Unreadable};
+use crate::sound;
 use egui::Color32;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -93,11 +101,95 @@ impl Shared {
     }
 }
 
-/// A recording that is open for playing. Dropping it ends the thread.
+/// Where playing stands by the clock while it plays, in units of the track: it does not
+/// leave the stretch it is in before the thread of the pictures takes it on.
+fn place_of(s: &State, movie: &Movie) -> u64 {
+    match s.clock {
+        Some((since, from)) => {
+            let (stop, rate) = leg(&s.parts, &s.pace, from, movie.length()).unwrap_or((movie.length(), 100));
+            (from + (since.elapsed().as_secs_f64() * movie.track.timescale as f64 * rate as f64 / 100.0) as u64).min(stop)
+        }
+        None => s.at,
+    }
+}
+
+/// What of the sound is to be heard now, while playing goes on at the pace the recording
+/// was made at: where it stands and where the sound that goes on from there without a break
+/// ends (at the end of a part that is followed by one that is cut out, or played at another
+/// pace), in units of the track. None while nothing is to be heard.
+fn hearing(s: &State, movie: &Movie) -> Option<(u64, u64)> {
+    let (_, from) = s.clock.filter(|_| s.playing)?;
+    let length = movie.length();
+    let (mut stop, rate) = leg(&s.parts, &s.pace, from, length)?;
+    if rate != 100 {
+        return None;
+    }
+    // a part that begins right where the one before it ends goes on without a break
+    while let Some((start, _)) = part_from(&s.parts, stop, length).filter(|p| p.0 <= stop) {
+        match leg(&s.parts, &s.pace, start, length) {
+            Some((further, 100)) if further > stop => stop = further,
+            _ => break,
+        }
+    }
+    Some((place_of(s, movie), stop))
+}
+
+/// How long one point of the wave of a recording's sound is, in samples: a hundredth of a
+/// second.
+const POINT: u64 = sound::RATE / 100;
+
+/// The wave of the sound of a recording: how loud each hundredth of a second of it is, from
+/// nothing to one. It is made on a thread of its own, from the start on, so it may not be
+/// whole yet.
+#[derive(Clone)]
+pub struct Wave {
+    points: Arc<Mutex<Vec<f32>>>,
+    /// How many units of the pictures' track make a second.
+    scale: u64,
+}
+
+impl Wave {
+    /// How loud each stretch between two `edges` is at its loudest, the edges given in units
+    /// of the pictures' track, in their order: one height less than there are edges. What
+    /// is not made yet is silent.
+    pub fn heights(&self, edges: &[u64]) -> Vec<f32> {
+        let points = self.points.lock().unwrap_or_else(|e| e.into_inner());
+        let point = |units: u64| ((units as u128 * sound::RATE as u128 / self.scale.max(1) as u128) / POINT as u128) as usize;
+        edges
+            .windows(2)
+            .map(|e| {
+                let (a, b) = (point(e[0]), point(e[1]));
+                // a stretch shorter than a point is as loud as the point it lies in
+                let (a, b) = (a.min(points.len()), b.max(a + 1).min(points.len()));
+                points[a..b].iter().fold(0f32, |m, h| m.max(*h))
+            })
+            .collect()
+    }
+
+    /// A wave that was made up, as of somebody who speaks and stops now and then, `length`
+    /// units of a track of `scale` long: for a picture of the window.
+    pub fn pretend(length: u64, scale: u64) -> Wave {
+        let count = (length as u128 * 100 / scale.max(1) as u128) as usize;
+        let points = (0..count)
+            .map(|i| {
+                let t = i as f32 / 100.0;
+                // words come in phrases of a few seconds, with a pause between them
+                let speaking = (t * 0.42).sin() + 0.35 * (t * 1.3).sin() > -0.2;
+                let syllables = (t * 4.3 * std::f32::consts::TAU).sin().abs() * (0.6 + 0.4 * (t * 0.9).sin().abs());
+                let grain = ((i as u32).wrapping_mul(2654435761) >> 24) as f32 / 255.0;
+                if speaking { 0.35 + 0.5 * syllables + 0.08 * grain } else { 0.04 + 0.06 * grain }
+            })
+            .collect();
+        Wave { points: Arc::new(Mutex::new(points)), scale }
+    }
+}
+
+/// A recording that is open for playing. Dropping it ends the threads.
 pub struct Player {
     movie: Arc<Movie>,
     shared: Arc<Shared>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+    wave: Option<Wave>,
 }
 
 /// The picture to decode next on the way to picture `want`, when `have` is the one decoded
@@ -115,9 +207,10 @@ fn toward(movie: &Movie, have: Option<usize>, want: usize) -> Option<usize> {
 }
 
 impl Player {
-    /// Opens a recording and shows its first picture. `wake` is called from the thread
-    /// whenever there is something new for the window: a picture, the end, a failure.
-    pub fn open(path: &Path, wake: impl Fn() + Send + 'static) -> Result<Player, Unopened> {
+    /// Opens a recording and shows its first picture. `wake` is called from the threads
+    /// whenever there is something new for the window: a picture, more of the wave of the
+    /// sound, the end, a failure.
+    pub fn open(path: &Path, wake: impl Fn() + Send + Sync + 'static) -> Result<Player, Unopened> {
         let (movie, file) = Movie::open(path).map_err(Unopened::Unreadable)?;
         if !codec::installed() {
             return Err(Unopened::NoCodec);
@@ -125,9 +218,33 @@ impl Player {
         let decoder = Decoder::new(&movie.track.sps, &movie.track.pps).map_err(Unopened::Failed)?;
         let movie = Arc::new(movie);
         let shared = Arc::new(Shared { state: Mutex::new(State { seek: Some(0), view: (usize::MAX, usize::MAX), ..State::default() }), changed: Condvar::new() });
-        let (m, s) = (movie.clone(), shared.clone());
-        let thread = std::thread::Builder::new().name("player".into()).spawn(move || run(&m, file, decoder, &s, &wake)).map_err(|e| Unopened::Failed(e.to_string()))?;
-        Ok(Player { movie, shared, thread: Some(thread) })
+        let wake = Arc::new(wake);
+        let (m, s, w) = (movie.clone(), shared.clone(), wake.clone());
+        let thread = std::thread::Builder::new().name("player".into()).spawn(move || run(&m, file, decoder, &s, &*w)).map_err(|e| Unopened::Failed(e.to_string()))?;
+        let mut player = Player { movie, shared, threads: vec![thread], wave: None };
+        // the sound is not needed to watch the pictures: what fails of it is left out
+        if player.movie.track.sound.is_some() && !player.movie.sound.is_empty() {
+            let wave = Wave { points: Arc::default(), scale: player.scale() };
+            let (m, s, points) = (player.movie.clone(), player.shared.clone(), wave.points.clone());
+            let made = File::open(path).and_then(|file| std::thread::Builder::new().name("wave".into()).spawn(move || make_wave(&m, file, &s, &points, &*wake)));
+            if let Ok(thread) = made {
+                player.threads.push(thread);
+                player.wave = Some(wave);
+            }
+            #[cfg(windows)]
+            {
+                let (m, s) = (player.movie.clone(), player.shared.clone());
+                if let Ok(thread) = File::open(path).and_then(|file| std::thread::Builder::new().name("speaker".into()).spawn(move || speak(&m, file, &s))) {
+                    player.threads.push(thread);
+                }
+            }
+        }
+        Ok(player)
+    }
+
+    /// The wave of the sound of the recording, if it has sound.
+    pub fn wave(&self) -> Option<Wave> {
+        self.wave.clone()
     }
 
     /// Where the mouse pointer is in each picture, if the recording says so.
@@ -153,14 +270,7 @@ impl Player {
     }
 
     fn units(&self, s: &State) -> u64 {
-        match s.clock {
-            // playing does not leave the stretch it is in before the thread takes it on
-            Some((since, from)) => {
-                let (stop, rate) = leg(&s.parts, &s.pace, from, self.movie.length()).unwrap_or((self.movie.length(), 100));
-                (from + (since.elapsed().as_secs_f64() * self.movie.track.timescale as f64 * rate as f64 / 100.0) as u64).min(stop)
-            }
-            None => s.at,
-        }
+        place_of(s, &self.movie)
     }
 
     /// Keeps playing to parts of the recording, given in units of the track, in the order
@@ -308,9 +418,214 @@ impl Drop for Player {
     fn drop(&mut self) {
         self.shared.lock().quit = true;
         self.shared.changed.notify_all();
-        // the thread looks at this between two pictures: one picture at most is waited for
-        if let Some(t) = self.thread.take() {
+        // the threads look at this between two pictures, or two pieces of sound: one
+        // picture at most is waited for
+        for t in self.threads.drain(..) {
             let _ = t.join();
+        }
+    }
+}
+
+/// Unpacks the sound of `movie` from `file` from start to end, and adds a point to the wave
+/// for each hundredth of a second of it, until the player is closed.
+fn make_wave(movie: &Movie, mut file: File, shared: &Shared, points: &Mutex<Vec<f32>>, wake: &dyn Fn()) {
+    let Ok(mut decoder) = sound::Decoder::new() else { return };
+    // the samples the encoder put out before the sound itself began
+    let mut skip = movie.track.sound.map_or(0, |s| s.pre_skip as usize);
+    let (mut data, mut pcm, mut made) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut loudest, mut had, mut told) = (0f32, 0u64, Instant::now());
+    for (n, p) in movie.sound.iter().enumerate() {
+        if n % 50 == 0 && shared.lock().quit {
+            return;
+        }
+        pcm.clear();
+        unpack(&mut file, &mut decoder, p, &mut data, &mut pcm);
+        let skipped = skip.min(pcm.len() / sound::CHANNELS);
+        skip -= skipped;
+        for both in pcm[skipped * sound::CHANNELS..].chunks_exact(sound::CHANNELS) {
+            loudest = both.iter().fold(loudest, |m, s| m.max(s.abs()));
+            had += 1;
+            if had == POINT {
+                made.push(sound::height(loudest));
+                (loudest, had) = (0.0, 0);
+            }
+        }
+        // the window is told of more of the wave twice a second, and once it is whole
+        if n + 1 == movie.sound.len() || told.elapsed() >= Duration::from_millis(500) {
+            points.lock().unwrap_or_else(|e| e.into_inner()).append(&mut made);
+            told = Instant::now();
+            wake();
+        }
+    }
+}
+
+/// Adds the sound of packet `p` to `pcm`; silence as long as the packet when it cannot be
+/// read or unpacked.
+fn unpack(file: &mut File, decoder: &mut sound::Decoder, p: &crate::movie::Packet, data: &mut Vec<u8>, pcm: &mut Vec<f32>) {
+    data.resize(p.size as usize, 0);
+    let at = pcm.len();
+    let read = file.seek(SeekFrom::Start(p.at)).and_then(|_| file.read_exact(data)).is_ok();
+    if !read || decoder.decode(data, pcm).is_err() {
+        pcm.truncate(at);
+        pcm.resize(at + p.duration as usize * sound::CHANNELS, 0.0);
+    }
+}
+
+/// The sound of a recording, unpacked in its order from a place on.
+struct Sound<'a> {
+    movie: &'a Movie,
+    file: File,
+    decoder: Option<sound::Decoder>,
+    /// The packet to unpack next.
+    next: usize,
+    /// What is unpacked and not taken yet, left and right in turn.
+    pcm: std::collections::VecDeque<f32>,
+    /// The time of the first of them, in samples of the recording: below nought for those
+    /// the encoder put out before the sound began.
+    at: i64,
+    data: Vec<u8>,
+    piece: Vec<f32>,
+}
+
+/// How many packets are unpacked before the place the sound is to start from: the decoder
+/// needs a moment of what came before to make it as it was.
+const PRE_ROLL: usize = 8;
+
+impl<'a> Sound<'a> {
+    fn new(movie: &'a Movie, file: File) -> Sound<'a> {
+        Sound { movie, file, decoder: None, next: 0, pcm: Default::default(), at: 0, data: Vec::new(), piece: Vec::new() }
+    }
+
+    fn pre_skip(&self) -> i64 {
+        self.movie.track.sound.map_or(0, |s| s.pre_skip as i64)
+    }
+
+    /// Goes to `to`, in samples of the recording: what is taken next starts there.
+    fn go(&mut self, to: u64) {
+        // the packets count from the first sample the encoder put out
+        let packets = &self.movie.sound;
+        let within = to as i64 + self.pre_skip();
+        let first = packets.partition_point(|p| (p.time + p.duration as u64) as i64 <= within).saturating_sub(PRE_ROLL);
+        (self.decoder, self.next) = (sound::Decoder::new().ok(), first);
+        self.pcm.clear();
+        self.at = packets.get(first).map_or(within, |p| p.time as i64) - self.pre_skip();
+        // what comes before the place is unpacked only to be passed over
+        while self.at < to as i64 && self.more() {
+            let over = ((to as i64 - self.at) as usize).min(self.pcm.len() / sound::CHANNELS);
+            self.pcm.drain(..over * sound::CHANNELS);
+            self.at += over as i64;
+        }
+        self.at = self.at.max(to as i64);
+    }
+
+    /// Unpacks one more packet; false after the last one.
+    fn more(&mut self) -> bool {
+        let Some(p) = self.movie.sound.get(self.next) else { return false };
+        self.next += 1;
+        self.piece.clear();
+        match &mut self.decoder {
+            Some(decoder) => unpack(&mut self.file, decoder, p, &mut self.data, &mut self.piece),
+            None => self.piece.resize(p.duration as usize * sound::CHANNELS, 0.0),
+        }
+        self.pcm.extend(self.piece.iter().copied());
+        true
+    }
+
+    /// The next `count` samples (of each channel), left and right in turn; those from `end`
+    /// on, in samples of the recording, and those after the last packet are silent.
+    fn take(&mut self, count: usize, end: u64) -> Vec<f32> {
+        while self.pcm.len() < count * sound::CHANNELS && self.more() {}
+        let have = (self.pcm.len() / sound::CHANNELS).min(count);
+        let mut out: Vec<f32> = self.pcm.drain(..have * sound::CHANNELS).collect();
+        out.resize(count * sound::CHANNELS, 0.0);
+        let heard = (end.min(i64::MAX as u64) as i64 - self.at).clamp(0, count as i64) as usize;
+        out[heard * sound::CHANNELS..].fill(0.0);
+        self.at += count as i64;
+        out
+    }
+}
+
+/// A time of the pictures' track in samples of the sound.
+fn samples(movie: &Movie, units: u64) -> u64 {
+    (units as u128 * sound::RATE as u128 / movie.track.timescale.max(1) as u128) as u64
+}
+
+/// How far ahead of what is heard the sound is handed over: enough that a late turn of the
+/// thread is not heard as a gap.
+#[cfg(windows)]
+const AHEAD: u64 = sound::RATE * 60 / 1000;
+/// Sound that is further than this from where the pictures are is started anew from there.
+#[cfg(windows)]
+const ASTRAY: u64 = sound::RATE * 80 / 1000;
+/// How often the thread of the sound looks at where playing stands.
+#[cfg(windows)]
+const LOOK: Duration = Duration::from_millis(10);
+
+/// Plays the sound of `movie` from `file` while the pictures play, until the player is
+/// closed. The device is opened when playing begins, and when it cannot be, the recording
+/// plays without sound until playing begins once more.
+#[cfg(windows)]
+fn speak(movie: &Movie, file: File, shared: &Shared) {
+    use crate::winsound::{Com, Speaker};
+    let _com = Com::new();
+    let (mut speaker, mut refused): (Option<Speaker>, bool) = (None, false);
+    let mut sound = Sound::new(movie, file);
+    // where the sound handed over last ends, in samples of the recording; none while
+    // nothing is handed over
+    let mut fed: Option<u64> = None;
+    loop {
+        let heard = {
+            let s = shared.lock();
+            if s.quit {
+                return;
+            }
+            let heard = hearing(&s, movie);
+            if heard.is_none() && fed.is_none() {
+                // silent: until something changes
+                refused = false;
+                drop(shared.changed.wait(s).unwrap_or_else(|e| e.into_inner()));
+                continue;
+            }
+            heard
+        };
+        match heard {
+            None => {
+                if let Some(sp) = &mut speaker {
+                    sp.hush();
+                }
+                fed = None;
+            }
+            Some((place, stop)) => {
+                if speaker.is_none() && !refused {
+                    speaker = Speaker::open().ok();
+                    refused = speaker.is_none();
+                }
+                let Some(sp) = &mut speaker else {
+                    std::thread::sleep(LOOK * 10);
+                    continue;
+                };
+                let (want, end) = (samples(movie, place), samples(movie, stop));
+                let now = fed.map(|f| f.saturating_sub(sp.waiting() + sp.latency));
+                if now.is_none_or(|now| now.abs_diff(want) > ASTRAY) {
+                    sp.hush();
+                    let from = want + sp.latency;
+                    sound.go(from);
+                    fed = Some(from);
+                }
+                let f = fed.unwrap_or_default();
+                let count = (AHEAD + sp.latency).saturating_sub(sp.waiting()).min(sp.free());
+                let pcm = sound.take(count as usize, end);
+                if sp.play(&pcm).is_err() {
+                    // the device is gone: another is looked for when playing begins anew
+                    (speaker, refused, fed) = (None, true, None);
+                    continue;
+                }
+                fed = Some(f + count);
+            }
+        }
+        let s = shared.lock();
+        if !s.quit {
+            drop(shared.changed.wait_timeout(s, LOOK).unwrap_or_else(|e| e.into_inner()));
         }
     }
 }
@@ -467,9 +782,9 @@ pub(crate) mod tests {
     }
 
     fn movie_of(times: &[(u64, bool)]) -> Movie {
-        let track = Track { width: 64, height: 48, timescale: 30000, sps: vec![1], pps: vec![1], created: 0 };
+        let track = Track { width: 64, height: 48, timescale: 30000, sps: vec![1], pps: vec![1], created: 0, sound: None };
         let pictures = times.iter().map(|&(time, key)| crate::movie::Picture { at: 0, size: 0, time, duration: 1000, key }).collect();
-        Movie { track, pictures, spots: None }
+        Movie { track, pictures, spots: None, sound: Vec::new() }
     }
 
     #[test]
@@ -521,7 +836,7 @@ pub(crate) mod tests {
             assert_eq!(p.key, i % KEY_EVERY == 0);
             let writer = writer.get_or_insert_with(|| {
                 let (sps, pps) = enc.parameter_sets().unwrap();
-                let mut writer = Writer::create(path, Track { width: w as u32, height: h as u32, timescale: 30000, sps: sps.to_vec(), pps: pps.to_vec(), created: 0 }).unwrap();
+                let mut writer = Writer::create(path, Track { width: w as u32, height: h as u32, timescale: 30000, sps: sps.to_vec(), pps: pps.to_vec(), created: 0, sound: None }).unwrap();
                 if pointer.is_some() {
                     writer.tell_pointer();
                 }
@@ -732,6 +1047,154 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn sound_is_heard_while_playing_goes_at_the_pace_it_was_recorded_at() {
+        let movie = movie_of(&[(0, true), (100_000, false)]);
+        let state = |at: u64, parts: &[Part], pace: &[Paced]| State { playing: true, clock: Some((Instant::now(), at)), at, parts: parts.to_vec(), pace: pace.to_vec(), ..State::default() };
+        let heard = |s: &State| hearing(s, &movie).map(|(place, stop)| (place / 1000, stop));
+        // the whole recording, to its end
+        assert_eq!(heard(&state(10_000, &[], &[])), Some((10, 101_000)));
+        // a part followed by what is cut out, and two parts that touch
+        assert_eq!(heard(&state(10_000, &[(0, 40_000), (50_000, 80_000)], &[])), Some((10, 40_000)));
+        assert_eq!(heard(&state(10_000, &[(0, 50_000), (50_000, 80_000), (90_000, 95_000)], &[])), Some((10, 80_000)));
+        // up to where another pace begins, and nothing in it
+        assert_eq!(heard(&state(10_000, &[], &[((30_000, 60_000), 200)])), Some((10, 30_000)));
+        assert_eq!(heard(&state(35_000, &[], &[((30_000, 60_000), 200)])), None);
+        // nothing while it stands still
+        assert_eq!(heard(&State { playing: false, ..state(10_000, &[], &[]) }), None);
+    }
+
+    #[test]
+    fn the_wave_says_how_loud_each_stretch_is_at_its_loudest() {
+        // a hundredth of a second is 300 units of a track of 30000 a second
+        let wave = Wave { points: Arc::new(Mutex::new(vec![0.1, 0.5, 0.2, 0.9, 0.3])), scale: 30_000 };
+        assert_eq!(wave.heights(&[0, 300, 900, 1500]), [0.1, 0.5, 0.9]);
+        // a stretch shorter than a point is as loud as its point, and what is not made yet
+        // is silent
+        assert_eq!(wave.heights(&[1000, 1100, 1400, 3000, 6000]), [0.9, 0.9, 0.3, 0.0]);
+        assert!(wave.heights(&[0]).is_empty());
+        // a made-up wave is as long as it is asked to be, and goes up and down
+        let pretend = Wave::pretend(30_000 * 60, 30_000);
+        assert_eq!(pretend.points.lock().unwrap().len(), 6000);
+        let heights = pretend.heights(&(0..=60).map(|s| s * 30_000).collect::<Vec<_>>());
+        assert!(heights.iter().any(|h| *h > 0.6) && heights.iter().any(|h| *h < 0.2), "{heights:?}");
+    }
+
+    /// A recording of a second and a half of pictures, and a second of sound in it: a tone
+    /// that grows louder every tenth of a second, from a tenth of the loudest there can be
+    /// to all of it. Gives it with what the sound is when it is unpacked from the start.
+    fn record_heard(path: &Path) -> (Movie, Vec<f32>) {
+        let mut encoder = sound::Encoder::new().unwrap();
+        let pre_skip = encoder.pre_skip();
+        let track = Track { width: 64, height: 48, timescale: 30000, sps: vec![1], pps: vec![1], created: 0, sound: Some(crate::mp4::Sound { channels: 2, pre_skip }) };
+        let mut w = Writer::create(path, track).unwrap();
+        let loud = |i: usize| ((i / 4800) as f32 + 1.0) / 10.0 * (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin();
+        let (mut packets, mut tone) = (0usize, (0..48_000).map(loud).collect::<Vec<f32>>());
+        // the encoder's own delay is made up for at the end
+        tone.resize(48_000 + pre_skip as usize + sound::FRAME, 0.0);
+        for (i, time) in (0..45u64).map(|i| (i, i * 1000)) {
+            w.push(&[i as u8 + 1; 20], time, i % 15 == 0).unwrap();
+            // a packet lasts 600 units of the pictures' track
+            while packets * 600 <= time as usize && (packets + 1) * sound::FRAME <= tone.len() {
+                let both: Vec<f32> = tone[packets * sound::FRAME..][..sound::FRAME].iter().flat_map(|s| [*s, *s]).collect();
+                let packet = encoder.encode(&both).unwrap().to_vec();
+                w.push_sound(&packet, sound::FRAME as u32);
+                packets += 1;
+            }
+        }
+        w.finish(45_000).unwrap();
+        let (movie, mut file) = Movie::open(path).unwrap();
+        let (mut decoder, mut all, mut data) = (sound::Decoder::new().unwrap(), Vec::new(), Vec::new());
+        for p in &movie.sound {
+            unpack(&mut file, &mut decoder, p, &mut data, &mut all);
+        }
+        all.drain(..pre_skip as usize * sound::CHANNELS);
+        (movie, all)
+    }
+
+    #[test]
+    fn the_sound_is_taken_from_any_place_as_it_was_recorded() {
+        let path = temp("heard");
+        let (movie, all) = record_heard(&path);
+        assert!(movie.sound.len() >= 50, "{} packets", movie.sound.len());
+        let mut heard = Sound::new(&movie, File::open(&path).unwrap());
+        // from places in the middle of a packet, at its start, at the very start; and on
+        for (from, count) in [(30_000usize, 2000usize), (9600, 4000), (0, 3000), (12_345, 960), (47_000, 500)] {
+            heard.go(from as u64);
+            for (start, count) in [(from, count), (from + count, 700)] {
+                let got = heard.take(count, u64::MAX);
+                let want = &all[start * 2..(start + count) * 2];
+                let off = got.iter().zip(want).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+                assert!(off < 0.05, "from {start}: {off} off");
+            }
+        }
+        // silence from the end that is given on, and after the last packet
+        heard.go(20_000);
+        let got = heard.take(1000, 20_400);
+        assert!(got[..800].iter().any(|s| s.abs() > 0.1) && got[800..].iter().all(|s| *s == 0.0));
+        heard.go(48_000);
+        assert!(heard.take(5000, u64::MAX)[4000..].iter().all(|s| *s == 0.0));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn the_wave_of_the_sound_grows_louder_as_the_sound_does() {
+        let path = temp("wave");
+        let (movie, _) = record_heard(&path);
+        let shared = Shared { state: Mutex::new(State::default()), changed: Condvar::new() };
+        let (points, told) = (Mutex::new(Vec::new()), std::cell::Cell::new(0));
+        make_wave(&movie, File::open(&path).unwrap(), &shared, &points, &|| told.set(told.get() + 1));
+        let points = points.into_inner().unwrap();
+        // a point for every hundredth of a second of the sound, the window told once at least
+        assert!((100..=102).contains(&points.len()), "{} points", points.len());
+        assert!(told.get() >= 1);
+        for tenth in 0..10 {
+            let want = sound::height((tenth as f32 + 1.0) / 10.0);
+            let got = points[tenth * 10 + 5];
+            assert!((got - want).abs() < 0.05, "the tenth {tenth} is {got}, not {want}");
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Plays the recording `SKRINCHIK_TEST_HEARD` (with sound, the codec in
+    /// `SKRINCHIK_DATA_DIR`) for a second and a half, out loud, and listens to what the
+    /// computer plays meanwhile: the sound is heard while it plays, and not once it stands.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn the_sound_of_a_recording_is_heard_as_it_plays() {
+        let Ok(movie) = std::env::var("SKRINCHIK_TEST_HEARD") else { return };
+        let (tx, woken) = mpsc::channel();
+        let player = Player::open(Path::new(&movie), move || {
+            let _ = tx.send(());
+        })
+        .unwrap();
+        woken.recv_timeout(Duration::from_secs(10)).expect("the first picture");
+        let (capture, lines, failed) = crate::winsound::open(&[crate::winsound::Source::System]);
+        assert!(failed.is_empty(), "{failed:?}");
+        let mut mixer = sound::Mixer::new(lines).unwrap();
+        let t0 = Instant::now();
+        mixer.begin(t0);
+        std::thread::sleep(Duration::from_millis(300));
+        player.play();
+        std::thread::sleep(Duration::from_millis(1500));
+        player.pause();
+        std::thread::sleep(Duration::from_millis(900));
+        let mut packets = Vec::new();
+        mixer.run(t0 + Duration::from_millis(2600), |p, _| packets.push(p.to_vec())).unwrap();
+        drop(capture);
+        let (mut decoder, mut pcm) = (sound::Decoder::new().unwrap(), Vec::new());
+        for p in &packets {
+            decoder.decode(p, &mut pcm).unwrap();
+        }
+        // how loud each tenth of a second was
+        let tenths: Vec<f32> = pcm.chunks(4800 * 2).map(|c| (c.iter().map(|s| s * s).sum::<f32>() / c.len() as f32).sqrt()).collect();
+        println!("{}", tenths.iter().map(|t| format!("{t:.3}")).collect::<Vec<_>>().join(" "));
+        let playing = &tenths[5..17];
+        assert!(playing.iter().all(|t| *t > 0.01), "silent while playing: {playing:?}");
+        assert!(tenths[22..].iter().all(|t| *t < 0.005), "heard after it stopped: {tenths:?}");
+    }
+
+    #[test]
     #[ignore]
     fn playing_goes_at_the_pace_of_each_stretch() {
         let w = open("pace", 320, 240);
@@ -931,7 +1394,7 @@ pub(crate) mod tests {
                 let p = enc.encode(&yuv, n as u64 * 1000 / 30, n % 30 == 0).unwrap().expect("a picture");
                 let writer = writer.get_or_insert_with(|| {
                     let (sps, pps) = enc.parameter_sets().unwrap();
-                    Writer::create(&path, Track { width: w as u32, height: h as u32, timescale: 30000, sps: sps.to_vec(), pps: pps.to_vec(), created: 0 }).unwrap()
+                    Writer::create(&path, Track { width: w as u32, height: h as u32, timescale: 30000, sps: sps.to_vec(), pps: pps.to_vec(), created: 0, sound: None }).unwrap()
                 });
                 writer.push(&p.data, n as u64 * 1000, p.key).unwrap();
             }

@@ -2,8 +2,9 @@
 """Writes THIRD-PARTY-NOTICES.md (in the repository root): everything by other authors that
 is built into the Skrinchik program file for Linux and Windows, with its licence and the
 licence texts and their copyright lines. The texts are taken from the sources themselves:
-the Rust libraries' packages in the cargo registry, the Tesseract and Leptonica sources that
-the build downloads, and the font licences in assets/fonts.
+the Rust libraries' packages in the cargo registry (the Opus library comes inside one of
+them), the Tesseract and Leptonica sources that the build downloads, and the font licences
+in assets/fonts.
 
     python3 packaging/third-party-notices.py
 
@@ -122,9 +123,22 @@ def engine_sources(packages):
     return found
 
 
+def sound_codec(packages):
+    """The Opus library as the `opusic-sys` package carries and builds it: (name, version,
+    licence, home page). Its licence text is the package's own licence file, which is among
+    the texts of the Rust libraries."""
+    crate = next(p for p in packages if p["name"] == "opusic-sys")
+    folder = os.path.join(os.path.dirname(crate["manifest_path"]), "opus")
+    version = re.search(r'PACKAGE_VERSION="([^"]+)"', read(os.path.join(folder, "package_version")))
+    if not version or not os.path.isfile(os.path.join(folder, "COPYING")):
+        sys.exit(f"Opus: no version or no licence in {folder}.")
+    return ("Opus (libopus)", version.group(1), "BSD-3-Clause", "https://opus-codec.org")
+
+
 def main():
     packages = used_packages()
     engine = engine_sources(packages)
+    opus = sound_codec(packages)
     apache_text = None
     blocks = {}  # hash of text -> [text, [who]]
     order = []
@@ -164,7 +178,8 @@ def main():
     w("# Third-party notices\n")
     w("Skrinchik itself is free software under the GNU General Public License, version 3 or")
     w("later (see `LICENSE`). Its program file for Linux and Windows also contains the work of")
-    w("other authors listed below: the text recognition engine, fonts and Rust libraries. Each")
+    w("other authors listed below: the text recognition engine, the codec for the sound of")
+    w("recordings, fonts and Rust libraries. Each")
     w("is used under the licence named beside it. Where a library offers a choice of licences,")
     w("Skrinchik uses it under the MIT licence when that is one of the choices, otherwise under")
     w("the Apache License 2.0.\n")
@@ -184,6 +199,14 @@ def main():
     w("|---|---|---|---|")
     for name, version, licence, home, _ in engine:
         w(f"| {name} | {version} | {licence} | {home} |")
+    w("")
+    w("## Sound codec\n")
+    w("The sound of screen recordings is packed with Opus. Its library is compiled from source")
+    w("and linked into the program through the `opusic-sys` library, whose licence text below")
+    w("is the one of Opus itself.\n")
+    w("| Library | Version | Licence | Source |")
+    w("|---|---|---|---|")
+    w("| {} | {} | {} | {} |".format(*opus))
     w("")
     w("## Fonts\n")
     w("| Font | Licence | Source |")

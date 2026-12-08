@@ -12,12 +12,17 @@
 //!
 //! Parts can be cut out of the middle as well: what is kept is then several parts, written
 //! one after the other, each of them started in the way just told.
+//!
+//! The sound of a recording goes with its pictures: the packets of what is kept are copied
+//! as they are, a part after a part, so the sound stays beside the pictures it was recorded
+//! with to a fiftieth of a second. A stretch that is played at another pace than it was
+//! recorded at is silent: its sound would have to be made anew to last as long.
 
 use crate::codec::{Decoder, Encoder, Yuv};
 use crate::cuts::{Followed, Paced, Part, merged, paced, rate_at};
 use crate::follow::{Scene, Trail, View};
-use crate::movie::{Movie, Unreadable};
-use crate::mp4::{Summary, Track, Writer};
+use crate::movie::{Movie, Packet, Unreadable};
+use crate::mp4::{SOUND_RATE, Summary, Track, Writer};
 use crate::overlay::Layer;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -233,6 +238,77 @@ pub(crate) fn makes(from: u64, to: u64, notes: &[(Part, Layer)], scene: Option<&
     out
 }
 
+/// The sound of the old recording on its way into the new one.
+struct Heard<'a> {
+    packets: &'a [Packet],
+    file: std::fs::File,
+    /// The packet that is looked at next.
+    next: usize,
+    /// Up to where, in the times of the old recording, the sound of the part being written
+    /// has been carried over.
+    at: u64,
+    /// Units of the pictures' track a second.
+    scale: u64,
+    /// A packet of silence, once one was needed.
+    quiet: Vec<u8>,
+    data: Vec<u8>,
+}
+
+impl<'a> Heard<'a> {
+    /// The sound of `movie`, if it has any; `file` is the recording, to read the packets from.
+    fn of(movie: &'a Movie, file: &std::fs::File) -> Result<Option<Heard<'a>>, Failed> {
+        if movie.track.sound.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(Heard { packets: &movie.sound, file: file.try_clone()?, next: 0, at: 0, scale: movie.track.timescale.max(1) as u64, quiet: Vec::new(), data: Vec::new() }))
+    }
+
+    /// A time of the pictures' track in samples of the sound.
+    fn samples(&self, units: u64) -> u64 {
+        units * SOUND_RATE as u64 / self.scale
+    }
+
+    /// A part that starts at `start` begins: its sound is carried over from there.
+    fn part(&mut self, start: u64) {
+        let from = self.samples(start);
+        // a packet belongs where its middle is
+        self.next = self.packets.partition_point(|p| p.time + p.duration as u64 / 2 < from);
+        self.at = start;
+    }
+
+    /// Carries the sound of the part that starts at `start` over to `w`, up to the time
+    /// `until` of the old recording; `written` is how long the parts before it take in the
+    /// new one. The sound never runs more than a packet ahead of this time or behind it:
+    /// what is missing is silence, and a packet too many is left out.
+    fn carry(&mut self, w: &mut Writer, pace: &[Paced], written: u64, start: u64, until: u64) -> Result<(), Failed> {
+        while self.at < until {
+            let rate = rate_at(pace, self.at);
+            // as far as the pace stays the same
+            let to = pace.iter().flat_map(|&((a, b), _)| [a, b]).filter(|t| *t > self.at).min().map_or(until, |t| t.min(until));
+            let (from_sample, to_sample) = (self.samples(self.at), self.samples(to));
+            // where this stretch ends in the new recording
+            let end = self.samples(written + paced(pace, start, to));
+            while let Some(p) = self.packets.get(self.next).filter(|p| p.time + p.duration as u64 / 2 < to_sample) {
+                if rate == 100 && p.time + p.duration as u64 / 2 >= from_sample && w.sound_samples() < end {
+                    self.data.resize(p.size as usize, 0);
+                    self.file.seek(SeekFrom::Start(p.at))?;
+                    self.file.read_exact(&mut self.data)?;
+                    w.push_sound(&self.data, p.duration);
+                }
+                self.next += 1;
+            }
+            while w.sound_samples() + crate::sound::FRAME as u64 <= end {
+                if self.quiet.is_empty() {
+                    self.quiet = crate::sound::Encoder::new()?.encode(&[0.0; crate::sound::FRAME * crate::sound::CHANNELS])?.to_vec();
+                }
+                w.push_sound(&self.quiet, crate::sound::FRAME as u32);
+            }
+            self.at = to;
+        }
+        Ok(())
+    }
+}
+
 fn cut(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Job, way: Way, change: &Change) -> Result<(Summary, How), Stopped> {
     let (movie, mut file) = Movie::open(from).map_err(|e| match e {
         Unreadable::Io(e) => Failed::Other(e.to_string()),
@@ -259,6 +335,7 @@ fn cut(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Jo
     let shown = |i: usize, start: u64, end: u64| makes(pictures[i].time.max(start), pictures.get(i + 1).map_or(movie.length(), |p| p.time).min(end), notes, scene.as_ref(), &change.pace, scale);
     job.total.store(kept.iter().map(|&(start, end, first, last)| (first..=last).map(|i| shown(i, start, end).len() as u64).sum::<u64>()).sum(), Ordering::Relaxed);
     let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let mut heard = Heard::of(&movie, &file)?;
     let mut data = Vec::new();
     let mut read = |i: usize, data: &mut Vec<u8>| -> Result<(), Failed> {
         if job.cancel.load(Ordering::Relaxed) {
@@ -283,6 +360,9 @@ fn cut(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Jo
         // a picture encoded anew after a copy has to be a key picture: the encoder knows
         // nothing of the copies
         let mut after_copy = true;
+        if let Some(h) = &mut heard {
+            h.part(start);
+        }
         for i in first..=last {
             let makes = shown(i, start, end);
             let drawn = makes.len() > 1 || makes[0].drawn();
@@ -297,6 +377,10 @@ fn cut(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Jo
                     None => writer.insert(Writer::create(to, Track { created, ..movie.track.clone() })?),
                 };
                 read(i, &mut data)?;
+                // the sound up to this picture goes before it
+                if let Some(h) = &mut heard {
+                    h.carry(w, &change.pace, written, start, makes[0].at)?;
+                }
                 w.push(&data, then(written, start, makes[0].at), pictures[i].key)?;
                 job.done.fetch_add(1, Ordering::Relaxed);
                 after_copy = true;
@@ -371,10 +455,17 @@ fn cut(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Jo
                     Some(w) => w,
                     None => writer.insert(Writer::create(to, Track { sps: sps.to_vec(), pps: pps.to_vec(), created, width: made.width as u32, height: made.height as u32, ..movie.track.clone() })?),
                 };
+                if let Some(h) = &mut heard {
+                    h.carry(w, &change.pace, written, start, at)?;
+                }
                 w.push(&packet.data, time, packet.key)?;
                 job.done.fetch_add(1, Ordering::Relaxed);
                 after_copy = false;
             }
+        }
+        // the sound of the part to its end
+        if let (Some(h), Some(w)) = (&mut heard, &mut writer) {
+            h.carry(w, &change.pace, written, start, end)?;
         }
         written = then(written, start, end);
     }
@@ -393,7 +484,7 @@ mod tests {
     }
 
     fn track() -> Track {
-        Track { width: 640, height: 360, timescale: 30000, sps: vec![0x67, 66, 0xc0, 31, 1, 2, 3], pps: vec![0x68, 1, 2], created: 1_800_000_000 }
+        Track { width: 640, height: 360, timescale: 30000, sps: vec![0x67, 66, 0xc0, 31, 1, 2, 3], pps: vec![0x68, 1, 2], created: 1_800_000_000, sound: None }
     }
 
     fn temp(name: &str) -> PathBuf {
@@ -1094,5 +1185,71 @@ mod tests {
         let way = if change.crop.is_some() || change.size.is_some() { Way::Encode } else { way };
         let (summary, how) = trim_as(Path::new(&movie), Path::new(&out), &parts, &notes, &Job::default(), way, &change).unwrap();
         println!("cut: {how:?}, {} pictures, {} ms, {} bytes", summary.pictures, summary.millis, summary.bytes);
+    }
+
+
+    /// The recording of `record_plain` with sound beside its pictures: sixteen packets of a
+    /// fiftieth of a second, each made of a byte of its own.
+    fn record_heard(path: &Path) {
+        let mut w = Writer::create(path, Track { sound: Some(crate::mp4::Sound { channels: 2, pre_skip: 312 }), ..track() }).unwrap();
+        let mut packets = 0u8;
+        // a packet lasts 600 units of the pictures' track
+        let mut sound = |w: &mut Writer, until: u64| {
+            while (packets as u64) * 600 < until {
+                w.push_sound(&vec![packets + 1; 20 + packets as usize], 960);
+                packets += 1;
+            }
+        };
+        for (i, (time, key)) in [(0, true), (1000, false), (2000, false), (5000, true), (6000, false), (7000, false), (8000, true)].into_iter().enumerate() {
+            sound(&mut w, time);
+            w.push(&vec![i as u8 + 1; 100 + i], time, key).unwrap();
+        }
+        sound(&mut w, 9500);
+        w.finish(9500).unwrap();
+    }
+
+    /// The packets of sound of a recording: the byte each is made of (none for one that was
+    /// not recorded but put in as silence) and the sample it starts at.
+    fn heard(path: &Path) -> Vec<(u8, u64)> {
+        let (movie, mut file) = Movie::open(path).unwrap();
+        movie
+            .sound
+            .iter()
+            .map(|p| {
+                let mut data = vec![0; p.size as usize];
+                file.seek(SeekFrom::Start(p.at)).unwrap();
+                file.read_exact(&mut data).unwrap();
+                let recorded = data.iter().all(|b| *b == data[0]) && data.len() == 19 + data[0] as usize;
+                (if recorded { data[0] } else { 0 }, p.time)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_sound_of_what_is_kept_goes_with_its_pictures() {
+        let from = temp("heard");
+        let to = from.with_file_name("cut.mp4");
+        record_heard(&from);
+        // these packets one after the other, each a fiftieth of a second after the one before
+        let in_a_row = |packets: &[u8]| packets.iter().enumerate().map(|(n, p)| (*p, n as u64 * 960)).collect::<Vec<_>>();
+        assert_eq!(heard(&from), in_a_row(&(1..=16).collect::<Vec<u8>>()));
+        // the whole of it: the same pictures and the same sound
+        trim_one(&from, &to, 0, 9500, &Job::default()).unwrap();
+        assert_eq!(listed(&to), listed(&from));
+        assert_eq!(heard(&to), heard(&from));
+        assert_eq!(Movie::open(&to).unwrap().0.track.sound, Some(crate::mp4::Sound { channels: 2, pre_skip: 312 }));
+        // from the fourth picture on: the sound that was heard from there on
+        trim_one(&from, &to, 5000, 9500, &Job::default()).unwrap();
+        assert_eq!(listed(&to), [(4, 0, 1000, true), (5, 1000, 1000, false), (6, 2000, 1000, false), (7, 3000, 1500, true)]);
+        assert_eq!(heard(&to), in_a_row(&[9, 10, 11, 12, 13, 14, 15, 16]));
+        // two parts: the sound of the first, and right after it the sound of the second
+        trim(&from, &to, &[(0, 1500), (5000, 6500)], &[], &Job::default()).unwrap();
+        assert_eq!(heard(&to), in_a_row(&[1, 2, 9, 10, 11]));
+        // a stretch played twice as fast is silent for the half of the time it takes now
+        let change = Change { pace: vec![((5000, 8000), 200)], ..Default::default() };
+        trim_to(&from, &to, &[(0, 9500)], &[], &change, &Job::default()).unwrap();
+        assert_eq!(listed(&to).iter().map(|p| p.1).collect::<Vec<_>>(), [0, 1000, 2000, 5000, 5500, 6000, 6500]);
+        assert_eq!(heard(&to), in_a_row(&[1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 14, 15, 16]));
+        tidy(&from);
     }
 }

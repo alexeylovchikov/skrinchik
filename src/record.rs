@@ -14,6 +14,7 @@ use crate::mp4;
 #[cfg(target_os = "linux")]
 use crate::pipewire;
 use crate::screen::{self, What};
+use crate::sound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
@@ -57,9 +58,15 @@ pub struct Status {
     /// How much is recorded so far.
     pub millis: AtomicU64,
     pub bytes: AtomicU64,
+    /// What the user should know while the recording goes on: a sound that is not in it.
+    note: Mutex<Option<String>>,
 }
 
 impl Status {
+    pub fn note(&self) -> Option<String> {
+        self.note.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub fn phase(&self) -> Phase {
         match self.phase.load(Ordering::Relaxed) {
             0 => Phase::Starting,
@@ -93,14 +100,14 @@ impl Recording {
     }
 }
 
-/// Starts a recording of `what` into `path`. `wake` is called whenever there is news for
-/// the window.
-pub fn start(path: PathBuf, what: What, wake: impl Fn() + Send + 'static) -> Recording {
+/// Starts a recording of `what` into `path`, with the sound of `sound` beside the pictures.
+/// `wake` is called whenever there is news for the window.
+pub fn start(path: PathBuf, what: What, sound: sound::Choice, wake: impl Fn() + Send + 'static) -> Recording {
     let status = Arc::new(Status::default());
     let (tx, done) = mpsc::channel();
     let st = status.clone();
     std::thread::spawn(move || {
-        let outcome = run(&path, what, &st, &wake);
+        let outcome = run(&path, what, sound, &st, &wake);
         let _ = tx.send(outcome);
         wake();
     });
@@ -511,26 +518,107 @@ fn arrow() -> screen::Look {
     screen::Look { rgba, width, height, hot: (0, 0) }
 }
 
+// ------------------------------------------------------------ the sound beside the pictures
+
+/// The sound that goes into a recording: what reads it from the system and what makes one
+/// track of it. Dropping it ends the reading.
+struct Heard {
+    mixer: sound::Mixer,
+    #[cfg(windows)]
+    _capture: Option<crate::winsound::Capture>,
+    tone: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for Heard {
+    fn drop(&mut self) {
+        if let Some(t) = &self.tone {
+            t.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Opens the sound the user chose. Gives nothing when no sound was chosen or none could be
+/// opened, and beside it what there is to say about the sound that will not be in the
+/// recording.
+fn open_sound(choice: sound::Choice) -> (Option<Heard>, Option<String>) {
+    if !choice.any() {
+        return (None, None);
+    }
+    let mut problems: Vec<String> = Vec::new();
+    let mut tone = None;
+    #[cfg(windows)]
+    let mut capture = None;
+    let lines: Vec<sound::Line> = if std::env::var_os("SKRINCHIK_FAKE_CAPTURE").is_some() {
+        // For automated checks: a quiet tone in place of what the system would hand over.
+        let off = Arc::new(AtomicBool::new(false));
+        tone = Some(off.clone());
+        vec![sound::tone(off)]
+    } else {
+        #[cfg(windows)]
+        {
+            use crate::winsound::Source;
+            let sources: Vec<Source> = [(choice.system, Source::System), (choice.microphone, Source::Microphone(choice.device.clone()))].into_iter().filter_map(|(on, s)| on.then_some(s)).collect();
+            let (reading, lines, failed) = crate::winsound::open(&sources);
+            capture = Some(reading);
+            problems.extend(failed.into_iter().map(|(source, why)| match source {
+                Source::System => trf("The sound of the computer is not recorded: {}", &[&why]),
+                Source::Microphone(_) => trf("The microphone is not recorded: {}", &[&why]),
+            }));
+            lines
+        }
+        // the sound of a screen shared on Linux is not read yet
+        #[cfg(not(windows))]
+        Vec::new()
+    };
+    let heard = if lines.is_empty() {
+        None
+    } else {
+        match sound::Mixer::new(lines) {
+            Ok(mixer) => Some(Heard {
+                mixer,
+                #[cfg(windows)]
+                _capture: capture,
+                tone,
+            }),
+            Err(e) => {
+                problems.push(trf("The sound is not recorded: {}", &[&e]));
+                None
+            }
+        }
+    };
+    (heard, (!problems.is_empty()).then(|| problems.join("\n")))
+}
+
 // ------------------------------------------------------------ the recording itself
 
-fn run(path: &Path, what: What, status: &Status, wake: &dyn Fn()) -> Outcome {
+fn run(path: &Path, what: What, sound: sound::Choice, status: &Status, wake: &dyn Fn()) -> Outcome {
     let slot = Arc::new(Slot::default());
     let source = match open_source(&slot, what) {
         Ok(s) => s,
         Err(NoSource::Cancelled) => return Outcome::Cancelled,
         Err(NoSource::Failed(e)) => return Outcome::Failed(e),
     };
+    let (mut heard, unheard) = open_sound(sound);
+    *status.note.lock().unwrap_or_else(|e| e.into_inner()) = unheard.clone();
     status.phase.store(1, Ordering::Relaxed);
     wake();
     let mut writer = None;
     let mut end = 0;
-    let problem = write(path, status, &slot, wake, &mut writer, &mut end).err();
+    let problem = write(path, status, &slot, wake, &mut writer, &mut end, &mut heard).err();
     drop(source);
+    drop(heard);
     status.phase.store(3, Ordering::Relaxed);
     wake();
     match (writer, problem) {
         (Some(w), problem) => match w.finish(end) {
-            Ok(sum) => Outcome::Saved { path: path.to_path_buf(), millis: sum.millis, bytes: sum.bytes, problem },
+            Ok(sum) => {
+                // a sound that is not in the recording is told of once more, beside it
+                let problem = match (problem, unheard) {
+                    (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+                    (a, b) => a.or(b),
+                };
+                Outcome::Saved { path: path.to_path_buf(), millis: sum.millis, bytes: sum.bytes, problem }
+            }
             Err(e) => Outcome::Failed(problem.unwrap_or_else(|| trf("Couldn't save the recording: {}", &[&e]))),
         },
         (None, Some(problem)) => Outcome::Failed(problem),
@@ -538,9 +626,10 @@ fn run(path: &Path, what: What, status: &Status, wake: &dyn Fn()) -> Outcome {
     }
 }
 
-/// Encodes and writes pictures until the recording is stopped or the pictures are over.
-/// `writer` is the file, once there is one, and `end` the time the recording ends at.
-fn write(path: &Path, status: &Status, slot: &Slot, wake: &dyn Fn(), writer: &mut Option<mp4::Writer>, end: &mut u64) -> Result<(), String> {
+/// Encodes and writes pictures, and the sound in `heard` beside them, until the recording is
+/// stopped or the pictures are over. `writer` is the file, once there is one, and `end` the
+/// time the recording ends at.
+fn write(path: &Path, status: &Status, slot: &Slot, wake: &dyn Fn(), writer: &mut Option<mp4::Writer>, end: &mut u64, heard: &mut Option<Heard>) -> Result<(), String> {
     let opened = Instant::now();
     let mut encoder: Option<codec::Encoder> = None;
     // the newest picture, kept to be written again while the screen stays the same
@@ -552,6 +641,10 @@ fn write(path: &Path, status: &Status, slot: &Slot, wake: &dyn Fn(), writer: &mu
     let result = loop {
         if status.stop.load(Ordering::Relaxed) {
             break Ok(());
+        }
+        // the sound that has come since the last picture, a moment behind the clock
+        if let (Some(w), Some(h), Some(until)) = (writer.as_mut(), heard.as_mut(), Instant::now().checked_sub(sound::BEHIND)) {
+            h.mixer.run(until, |packet, samples| w.push_sound(packet, samples)).map_err(|e| trf("Couldn't write the recording: {}", &[&e]))?;
         }
         let (picture, ended) = slot.take(Duration::from_millis(100));
         let now = Instant::now();
@@ -580,6 +673,10 @@ fn write(path: &Path, status: &Status, slot: &Slot, wake: &dyn Fn(), writer: &mu
         let Some(yuv) = &held else { continue };
         let first = start.is_none();
         let start = *start.get_or_insert(at);
+        if let (true, Some(h)) = (first, heard.as_mut()) {
+            // the sound is counted from the first picture, as the pictures are
+            h.mixer.begin(start);
+        }
         let tick = if first { 0 } else { tick_at(start, at).max(last + 1) };
         let key = first || tick - last_key >= KEY_EVERY;
         let enc = match &mut encoder {
@@ -592,7 +689,7 @@ fn write(path: &Path, status: &Status, slot: &Slot, wake: &dyn Fn(), writer: &mu
             None => {
                 let (sps, pps) = enc.parameter_sets().ok_or("the encoder gave no parameter sets")?;
                 let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                let track = mp4::Track { width: yuv.width as u32, height: yuv.height as u32, timescale: TIMESCALE, sps: sps.to_vec(), pps: pps.to_vec(), created };
+                let track = mp4::Track { width: yuv.width as u32, height: yuv.height as u32, timescale: TIMESCALE, sps: sps.to_vec(), pps: pps.to_vec(), created, sound: heard.as_ref().map(|h| mp4::Sound { channels: sound::CHANNELS as u8, pre_skip: h.mixer.pre_skip() }) };
                 let mut w = mp4::Writer::create(path, track).map_err(|e| trf("Couldn't write the recording: {}", &[&e]))?;
                 if slot.lock().apart {
                     w.tell_pointer();
@@ -613,7 +710,12 @@ fn write(path: &Path, status: &Status, slot: &Slot, wake: &dyn Fn(), writer: &mu
     };
     // the last picture is shown until the moment the recording ends
     if let Some(start) = start {
-        *end = tick_at(start, Instant::now()).max(last + 1) * 1000;
+        let now = Instant::now();
+        *end = tick_at(start, now).max(last + 1) * 1000;
+        // the sound goes on to the same moment
+        if let (Some(w), Some(h)) = (writer.as_mut(), heard.as_mut()) {
+            let _ = h.mixer.run(now, |packet, samples| w.push_sound(packet, samples));
+        }
     }
     result
 }
@@ -790,7 +892,8 @@ mod tests {
     /// `SKRINCHIK_FAKE_CAPTURE=1 SKRINCHIK_DATA_DIR=<folder with codecs/> SKRINCHIK_TEST_OUT=<file.mp4>
     /// cargo test record -- --ignored`. With `SKRINCHIK_RECORD_NODE=<node>` in place of
     /// `SKRINCHIK_FAKE_CAPTURE` it records a screen that is already shared (Linux); with
-    /// neither, on Windows, the main screen.
+    /// neither, on Windows, the main screen. `SKRINCHIK_TEST_SOUND=system,microphone` records
+    /// sound beside the pictures (a tone with `SKRINCHIK_FAKE_CAPTURE`) and says how loud it is.
     #[test]
     #[ignore]
     fn a_recording_is_written() {
@@ -802,7 +905,9 @@ mod tests {
         let what = What::Asked;
         #[cfg(windows)]
         let what = crate::wincap::screens().first().map(|s| s.what).expect("a screen");
-        let rec = start(path.clone(), what, || {});
+        let asked = std::env::var("SKRINCHIK_TEST_SOUND").unwrap_or_default();
+        let sound = sound::Choice { system: asked.contains("system"), microphone: asked.contains("microphone"), device: None };
+        let rec = start(path.clone(), what, sound.clone(), || {});
         // stopped after `secs`, unless the pictures are over before that
         let outcome = match rec.done.recv_timeout(Duration::from_secs(secs)) {
             Ok(outcome) => outcome,
@@ -818,6 +923,23 @@ mod tests {
                 assert!(millis >= 1000 && millis <= (secs + 1) * 1000);
                 assert_eq!(bytes, std::fs::metadata(&path).unwrap().len());
                 assert!(problem.is_none());
+                if sound.any() {
+                    use std::io::{Read, Seek, SeekFrom};
+                    let (movie, mut file) = crate::movie::Movie::open(&path).unwrap_or_else(|_| panic!("the recording cannot be read"));
+                    assert!(movie.track.sound.is_some());
+                    let (mut decoder, mut pcm, mut packet) = (sound::Decoder::new().unwrap(), Vec::new(), Vec::new());
+                    for p in &movie.sound {
+                        packet.resize(p.size as usize, 0);
+                        file.seek(SeekFrom::Start(p.at)).unwrap();
+                        file.read_exact(&mut packet).unwrap();
+                        decoder.decode(&packet, &mut pcm).unwrap();
+                    }
+                    let heard = pcm.len() as u64 * 1000 / (sound::RATE * sound::CHANNELS as u64);
+                    let loudness = (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len().max(1) as f32).sqrt();
+                    println!("{} packets of sound, {heard} ms, loudness {loudness:.4}", movie.sound.len());
+                    // the sound lasts as long as the pictures, to a piece or two
+                    assert!(heard + 100 >= millis && heard <= millis + 100, "{heard} ms of sound beside {millis} ms of pictures");
+                }
             }
             other => panic!("{other:?}"),
         }

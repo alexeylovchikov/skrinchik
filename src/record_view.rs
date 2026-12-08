@@ -1,8 +1,8 @@
 //! Recording the screen, as the user sees it: the question about the video codec before
 //! the first recording, with its download and Cisco's licence for it; on Windows, the list of
 //! screens and windows to choose what is recorded from (on Linux the system asks that
-//! itself); the notice that a recording is going on, with the button that ends it; and what
-//! became of the recording.
+//! itself), with the sound that goes into the recording; the notice that a recording is
+//! going on, with the button that ends it; and what became of the recording.
 
 use crate::codec;
 use crate::i18n::{tr, trf};
@@ -10,6 +10,7 @@ use crate::models::{DownloadError, Progress, human_size};
 use crate::preferences::{frame, header, shade};
 use crate::record::{self, Outcome, Phase};
 use crate::screen::What;
+use crate::sound;
 use crate::widgets::*;
 use egui::{Align2, Color32, CornerRadius, Id, Rect, RichText, Ui, pos2, vec2};
 use std::path::{Path, PathBuf};
@@ -32,8 +33,12 @@ pub struct State {
     pending: Option<PathBuf>,
     /// The window was asked to get out of the way of this recording.
     out_of_the_way: bool,
-    /// A recording that only shows itself, for a picture of the window.
-    shown: Option<(Phase, u64, u64)>,
+    /// A recording that only shows itself, for a picture of the window: what it is doing,
+    /// how long and how large it is, and what it has to say about its sound.
+    shown: Option<(Phase, u64, u64, Option<String>)>,
+    /// The microphone is only pretended to be listened to, for a picture of the window.
+    #[cfg(windows)]
+    pretend: bool,
 }
 
 #[derive(Default)]
@@ -44,9 +49,11 @@ enum View {
     Ask,
     Downloading(Arc<Progress>, Receiver<Result<(), DownloadError>>),
     DownloadFailed(String),
-    /// What to record into this file: the screens and the windows there are to choose from.
+    /// What to record into this file: the screens and the windows there are to choose from,
+    /// the sound that goes with them, the microphones there are to hear it with, and the
+    /// one of them that is listened to meanwhile, to show that it hears.
     #[cfg(windows)]
-    Choose(PathBuf, Vec<crate::wincap::Choice>, Vec<crate::wincap::Choice>),
+    Choose(PathBuf, Vec<crate::wincap::Choice>, Vec<crate::wincap::Choice>, sound::Choice, Vec<crate::winsound::Microphone>, Option<crate::winsound::Meter>),
     /// Cisco's licence; `true` when it was opened from the question, to go back to it.
     License(bool),
     Failed(String),
@@ -181,23 +188,24 @@ impl State {
     /// The codec is there: on Linux the recording starts, and the system asks what to
     /// share; on Windows the user is asked here what to record.
     fn begin(&mut self, ctx: &egui::Context, path: PathBuf) {
+        // the sound of a screen shared on Linux is not recorded yet
         #[cfg(not(windows))]
-        self.launch(ctx, path, What::Asked);
+        self.launch(ctx, path, What::Asked, sound::Choice::NONE);
         #[cfg(windows)]
         {
             let screens = crate::wincap::screens();
             // a check without a desktop records stripes: there is nothing to choose
             match (std::env::var_os("SKRINCHIK_FAKE_CAPTURE").is_some(), screens.first()) {
-                (true, screen) => self.launch(ctx, path, screen.map_or(What::Screen(0), |s| s.what)),
+                (true, screen) => self.launch(ctx, path, screen.map_or(What::Screen(0), |s| s.what), sound::Choice::load()),
                 (_, None) => self.view = View::Failed(tr("There is no screen to record").into()),
                 _ if !crate::wincap::supported() => self.view = View::Failed(tr("This version of Windows cannot record the screen: it takes Windows 10 of May 2019 or later").into()),
-                _ => self.view = View::Choose(path, screens, crate::wincap::windows()),
+                _ => self.view = View::Choose(path, screens, crate::wincap::windows(), sound::Choice::load(), crate::winsound::microphones(), None),
             }
         }
     }
 
-    /// Starts recording `what` into `path`.
-    fn launch(&mut self, ctx: &egui::Context, path: PathBuf, what: What) {
+    /// Starts recording `what` into `path`, with the sound of `sound`.
+    fn launch(&mut self, ctx: &egui::Context, path: PathBuf, what: What, sound: sound::Choice) {
         self.view = View::Nothing;
         self.out_of_the_way = false;
         // the folder of a new project is made for its recording; if it cannot be, the
@@ -206,7 +214,7 @@ impl State {
             let _ = std::fs::create_dir_all(dir);
         }
         let ctx = ctx.clone();
-        self.recording = Some(record::start(path, what, move || ctx.request_repaint()));
+        self.recording = Some(record::start(path, what, sound, move || ctx.request_repaint()));
     }
 
     /// Opens the question about the codec with nothing to record after it (from the preferences).
@@ -307,11 +315,23 @@ impl State {
             "choose" => {
                 let window = |n: isize, title: &str, size| crate::wincap::Choice { what: What::Window(n), title: title.into(), size, main: false };
                 let screen = |n: isize, size, main| crate::wincap::Choice { what: What::Screen(n), title: String::new(), size, main };
-                self.view = View::Choose(sample(), vec![screen(1, [2560, 1440], true), screen(2, [1920, 1080], false)], vec![window(1, "Quarterly report.xlsx - Excel", [1600, 900]), window(2, "Inbox - Mail", [1280, 800]), window(3, "Documents", [1100, 700])]);
+                self.view = View::Choose(sample(), vec![screen(1, [2560, 1440], true), screen(2, [1920, 1080], false)], vec![window(1, "Quarterly report.xlsx - Excel", [1600, 900]), window(2, "Inbox - Mail", [1280, 800]), window(3, "Documents", [1100, 700])], sound::Choice { system: true, microphone: false, device: None }, Vec::new(), None);
+                self.pretend = true;
             }
-            "starting" => self.shown = Some((Phase::Starting, 0, 0)),
-            "going" => self.shown = Some((Phase::Recording, 83_000, 4_600_000)),
-            "saving" => self.shown = Some((Phase::Saving, 83_000, 4_600_000)),
+            // the same with the microphone turned on and two of them to choose from
+            #[cfg(windows)]
+            "choose-microphone" => {
+                self.show_as("choose");
+                if let View::Choose(.., sound, microphones, _) = &mut self.view {
+                    let microphone = |id: &str, name: &str| crate::winsound::Microphone { id: id.into(), name: name.into() };
+                    *microphones = vec![microphone("1", "Microphone (USB Audio Device)"), microphone("2", "Headset Microphone (Wireless Headset)")];
+                    *sound = sound::Choice { system: true, microphone: true, device: Some("2".into()) };
+                }
+            }
+            "starting" => self.shown = Some((Phase::Starting, 0, 0, None)),
+            "going" => self.shown = Some((Phase::Recording, 83_000, 4_600_000, None)),
+            "going-unheard" => self.shown = Some((Phase::Recording, 83_000, 4_600_000, Some(trf("The microphone is not recorded: {}", &[&"the device did not answer"])))),
+            "saving" => self.shown = Some((Phase::Saving, 83_000, 4_600_000, None)),
             "failed" => self.view = View::Failed(trf("The system didn't share the screen: {}", &[&"org.freedesktop.portal.Desktop: no such interface"])),
             _ => {}
         }
@@ -320,9 +340,9 @@ impl State {
     /// Draws what there is to show. A recording that is going on covers the window.
     pub fn ui(&mut self, ui: &mut Ui, full: Rect) -> Option<Event> {
         let ctx = ui.ctx().clone();
-        let going = self.recording.as_ref().map(|r| (r.status.phase(), r.status.millis.load(Ordering::Relaxed), r.status.bytes.load(Ordering::Relaxed))).or(self.shown);
-        if let Some((phase, millis, bytes)) = going {
-            if self.going_ui(&ctx, full, phase, millis, bytes) {
+        let going = self.recording.as_ref().map(|r| (r.status.phase(), r.status.millis.load(Ordering::Relaxed), r.status.bytes.load(Ordering::Relaxed), r.status.note())).or_else(|| self.shown.clone());
+        if let Some((phase, millis, bytes, note)) = going {
+            if self.going_ui(&ctx, full, phase, millis, bytes, note.as_deref()) {
                 if let Some(r) = &self.recording {
                     r.stop();
                 }
@@ -342,6 +362,9 @@ impl State {
         // set only where what is recorded is chosen here
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut chosen: Option<What> = None;
+        // the sound, when one of its switches was turned
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut heard: Option<sound::Choice> = None;
         egui::Area::new(Id::new("record")).order(egui::Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(&ctx, |ui| {
             frame().show(ui, |ui| {
                 ui.set_width(w);
@@ -400,11 +423,16 @@ impl State {
                         ctx.request_repaint_after(std::time::Duration::from_millis(100));
                     }
                     #[cfg(windows)]
-                    View::Choose(_, screens, windows) => {
+                    View::Choose(_, screens, windows, sound, microphones, meter) => {
                         let mut close = header(ui, tr("Choose what to record")) || esc;
                         say(ui, tr("When the recording starts, this window gets out of the way."), 13.0, DIM);
                         ui.add_space(6.0);
-                        egui::ScrollArea::vertical().max_height((full.height() - 230.0).clamp(140.0, 420.0)).show(ui, |ui| {
+                        // the microphones to choose from take room under their switch
+                        let rows = if sound.microphone && !microphones.is_empty() { (microphones.len() + 1).min(3) as f32 * 30.0 + 4.0 } else { 0.0 };
+                        // and so does the wave of the one that is listened to
+                        let meter = meter.as_ref().filter(|_| sound.microphone);
+                        let wave_room = if meter.is_some() { WAVE + 6.0 } else { 0.0 };
+                        egui::ScrollArea::vertical().id_salt("record-what").max_height((full.height() - 330.0 - rows - wave_room).clamp(100.0, 420.0)).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 2.0;
                             say(ui, tr("Screens"), 12.5, DIM);
@@ -426,6 +454,33 @@ impl State {
                                 }
                             }
                         });
+                        ui.add_space(8.0);
+                        say(ui, tr("Sound"), 12.5, DIM);
+                        let mut now = sound.clone();
+                        switch_row(ui, "record-sound-system", egui_phosphor::regular::SPEAKER_HIGH, tr("Sound of the Computer"), &mut now.system);
+                        switch_row(ui, "record-sound-microphone", egui_phosphor::regular::MICROPHONE, tr("Microphone"), &mut now.microphone);
+                        if rows > 0.0 {
+                            // a microphone that was chosen and is gone counts as none chosen
+                            let chosen = sound.device.as_deref().filter(|id| microphones.iter().any(|m| m.id == *id));
+                            egui::ScrollArea::vertical().id_salt("record-microphones").max_height(rows).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                if device_row(ui, tr("Default Microphone"), chosen.is_none()) {
+                                    now.device = None;
+                                }
+                                for m in microphones {
+                                    if device_row(ui, &m.name, chosen == Some(m.id.as_str())) {
+                                        now.device = Some(m.id.clone());
+                                    }
+                                }
+                            });
+                        }
+                        if let Some(meter) = meter {
+                            wave(ui, meter);
+                        }
+                        if now != *sound {
+                            heard = Some(now);
+                        }
                         ui.add_space(10.0);
                         close |= button(ui, tr("Cancel"), false);
                         if close {
@@ -456,10 +511,30 @@ impl State {
                 }
             });
         });
+        #[cfg(windows)]
+        if let (Some(now), View::Choose(_, _, _, sound, _, _)) = (heard, &mut self.view) {
+            // kept for the next recording as well
+            now.save();
+            *sound = now;
+        }
+        // the microphone that would be recorded is listened to for as long as it can be
+        // chosen, and no other
+        #[cfg(windows)]
+        if let View::Choose(_, _, _, sound, _, meter) = &mut self.view {
+            let wanted = sound.microphone.then(|| sound.device.clone());
+            if meter.as_ref().map(|m| &m.of) != wanted.as_ref() {
+                let wake = ctx.clone();
+                *meter = wanted.map(|of| if self.pretend { crate::winsound::Meter::pretend(of) } else { crate::winsound::listen(of, move || wake.request_repaint()) });
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = heard;
         if let Some(what) = chosen {
             #[cfg(windows)]
-            if let View::Choose(path, ..) = std::mem::take(&mut self.view) {
-                self.launch(&ctx, path, what);
+            if let View::Choose(path, _, _, sound, _, meter) = std::mem::take(&mut self.view) {
+                // the recording opens the microphone for itself
+                drop(meter);
+                self.launch(&ctx, path, what, sound);
             }
             #[cfg(not(windows))]
             let _ = what;
@@ -476,10 +551,14 @@ impl State {
         None
     }
 
-    /// The notice over the whole window while a recording goes on; true when Stop is pressed.
-    fn going_ui(&self, ctx: &egui::Context, full: Rect, phase: Phase, millis: u64, bytes: u64) -> bool {
+    /// The notice over the whole window while a recording goes on, with `note` when there
+    /// is something to say about its sound; true when Stop is pressed.
+    fn going_ui(&self, ctx: &egui::Context, full: Rect, phase: Phase, millis: u64, bytes: u64, note: Option<&str>) -> bool {
         shade(ctx, "record-shade", full);
-        let size = vec2((full.width() - 40.0).min(480.0), 250.0);
+        // a sound that is not recorded is said under the rest, while the screen is recorded
+        let note = note.filter(|_| matches!(phase, Phase::Settling | Phase::Recording));
+        let more = if note.is_some() { 44.0 } else { 0.0 };
+        let size = vec2((full.width() - 40.0).min(480.0), 250.0 + more);
         let rect = Rect::from_center_size(full.center(), size);
         let mut stop = false;
         egui::Area::new(Id::new("record-going")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
@@ -518,7 +597,10 @@ impl State {
                     lines(&trf("The screen is being recorded  ·  {}", &[&human_size(bytes)]), r.top() + 114.0, bold(15.0), TEXT);
                     let how = if cfg!(windows) { tr("To finish, open this window again and press Stop.") } else { tr("To finish, press Stop here or stop sharing the screen in the system's panel.") };
                     lines(how, r.top() + 150.0, regular(13.0), DIM);
-                    let b = Rect::from_center_size(pos2(cx, r.top() + 208.0), vec2(150.0, 38.0));
+                    if let Some(note) = note {
+                        lines(note, r.top() + 190.0, regular(13.0), WARN);
+                    }
+                    let b = Rect::from_center_size(pos2(cx, r.top() + 208.0 + more), vec2(150.0, 38.0));
                     stop = pill_button(ui, b, Id::new("record-stop"), tr("Stop"), Some(egui_phosphor::regular::STOP), RED, Color32::from_rgb(0xf0, 0x5d, 0x62), 19.0).clicked();
                 }
                 Phase::Saving => {
@@ -528,6 +610,71 @@ impl State {
             }
         });
         stop
+    }
+}
+
+/// One row of the sound of a recording: its sign, its name and the switch that turns it on,
+/// which a click anywhere on the row turns as well.
+#[cfg(windows)]
+fn switch_row(ui: &mut Ui, id: &str, glyph: &str, name: &str, on: &mut bool) {
+    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), egui::Sense::click());
+    icon(ui, pos2(row.left() + 20.0, row.center().y), glyph, 18.0, TEXT);
+    let name = ui.painter().layout_no_wrap(name.to_string(), regular(14.0), TEXT);
+    ui.painter().galley(pos2(row.left() + 40.0, row.center().y - name.size().y / 2.0), name, TEXT);
+    let turned = switch(ui, pos2(row.right() - 12.0, row.center().y), Id::new(id), on).clicked();
+    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !turned {
+        *on = !*on;
+    }
+}
+
+/// One row of the microphones to choose from, under their switch: its name, cut off where
+/// the row ends, and a tick at the right when it is the one chosen. True when it is clicked.
+#[cfg(windows)]
+fn device_row(ui: &mut Ui, name: &str, chosen: bool) -> bool {
+    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = ui.painter().with_clip_rect(row);
+    if resp.hovered() {
+        p.rect_filled(row, CornerRadius::same(8), BTN);
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(name.to_string(), regular(13.5), if chosen { TEXT } else { DIM });
+    job.wrap = egui::text::TextWrapping { max_width: (row.width() - 40.0 - 44.0).max(0.0), max_rows: 1, break_anywhere: true, ..Default::default() };
+    let name = p.layout_job(job);
+    p.galley(pos2(row.left() + 40.0, row.center().y - name.size().y / 2.0), name, TEXT);
+    if chosen {
+        icon(ui, pos2(row.right() - 24.0, row.center().y), egui_phosphor::regular::CHECK, 16.0, ACCENT);
+    }
+    resp.clicked()
+}
+
+/// How tall the wave of the microphone is.
+#[cfg(windows)]
+const WAVE: f32 = 40.0;
+
+/// What the microphone hears while it can be chosen, as a wave under the list of
+/// microphones: a bar for each thirtieth of a second, as tall as that moment was loud, the
+/// newest at the right, and a dot where there was nothing to hear; or, in place of the wave,
+/// why the microphone is not heard.
+#[cfg(windows)]
+fn wave(ui: &mut Ui, meter: &crate::winsound::Meter) {
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), WAVE), egui::Sense::hover());
+    let field = Rect::from_min_max(pos2(row.left() + 40.0, row.top() + 2.0), pos2(row.right() - 12.0, row.bottom() - 2.0));
+    let p = ui.painter().with_clip_rect(row);
+    if let Some(why) = meter.problem() {
+        let text = p.layout_job(egui::text::LayoutJob::simple(trf("The microphone is not heard: {}", &[&why]), regular(13.0), WARN, field.width()));
+        p.galley(pos2(field.left(), field.center().y - text.size().y / 2.0), text, WARN);
+        return;
+    }
+    // a bar and the gap after it
+    const STEP: f32 = 5.0;
+    let count = (field.width() / STEP) as usize;
+    let bars = meter.bars(count);
+    for n in 0..count {
+        // the bars that are not there yet are at the left
+        let tall = bars.len().checked_sub(count - n).map_or(0.0, |i| bars[i]);
+        let middle = pos2(field.right() - STEP * (count - n) as f32 + STEP / 2.0, field.center().y);
+        let size = vec2(3.0, (tall * field.height()).max(2.0));
+        p.rect_filled(Rect::from_center_size(middle, size), CornerRadius::same(1), if tall > 0.0 { ACCENT } else { SWITCH_OFF });
     }
 }
 
