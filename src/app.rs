@@ -392,6 +392,10 @@ pub struct App {
     dirty: bool,
     img_rect: Rect,
     disp_scale: f32,
+    /// What is seen of the picture on the screen. That is where `img_rect` is, unless a
+    /// recording is shown larger around its pointer: then `img_rect` is where the picture
+    /// would be at that size, and this the part of the screen it is seen in.
+    seen_rect: Rect,
 
     drag: Option<Drag>,
     selected: Option<usize>,
@@ -569,6 +573,7 @@ impl App {
             dirty: true,
             img_rect: Rect::NOTHING,
             disp_scale: 1.0,
+            seen_rect: Rect::NOTHING,
             drag: None,
             obj_crop: None,
             cut: None,
@@ -2600,7 +2605,7 @@ impl App {
     fn colour_at(&self, p: Pos2) -> Option<Color32> {
         let img = self.shown.as_ref()?;
         let r = self.img_rect;
-        if !r.contains(p) {
+        if !r.contains(p) || !self.seen_rect.contains(p) {
             return None;
         }
         let (across, down) = ((p.x - r.left()) / r.width(), (p.y - r.top()) / r.height());
@@ -4443,6 +4448,7 @@ impl App {
         // on whole screen pixels, or a picture at its real size comes out blurred
         let min = ((center - size / 2.0).to_vec2() * ppp).round() / ppp;
         self.img_rect = Rect::from_min_size(min.to_pos2(), size);
+        self.seen_rect = self.img_rect;
         if self.sheet.a() < 255 && !video {
             // a clear sheet is shown as a chequered one, to tell it from a dark picture
             checker(ui, self.img_rect.intersect(area), 9.0, 0);
@@ -4457,8 +4463,21 @@ impl App {
             if cresp.is_pointer_button_down_on() {
                 self.video.pause();
             }
+            // where the picture is shown larger around the pointer, what is drawn is in the
+            // picture and is larger with it: the sheet is as large as the picture is shown,
+            // and lies where the part of the picture that is seen fills the frame. What is
+            // drawn now is drawn on that sheet, and so is as large as it looks
+            if let Some((camera, _)) = self.video.large() {
+                let larger = self.img_rect.width() / (camera[2].max(1.0) * self.disp_scale.max(0.001));
+                if larger.is_finite() && larger > 1.0 {
+                    let scale = self.disp_scale * larger;
+                    let off = vec2(camera[0] + self.layout.off[0], camera[1] + self.layout.off[1]);
+                    self.img_rect = Rect::from_min_size(self.seen_rect.min - off * scale, ts * scale);
+                    self.disp_scale = scale;
+                }
+            }
         }
-        painter.image(tex.id(), self.img_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        painter.with_clip_rect(area.intersect(self.seen_rect)).image(tex.id(), self.img_rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
 
         // zoom & pan with the wheel
         if cresp.hovered() {
@@ -5923,7 +5942,7 @@ impl App {
         });
         self.pop_rect = Some(resp.response.rect);
         let clicked_outside = ctx.input(|i| i.pointer.any_pressed())
-            && ctx.input(|i| i.pointer.interact_pos()).map(|p| !resp.response.rect.contains(p) && !(dropping && self.img_rect.contains(p))).unwrap_or(false)
+            && ctx.input(|i| i.pointer.interact_pos()).map(|p| !resp.response.rect.contains(p) && !(dropping && self.seen_rect.contains(p))).unwrap_or(false)
             && self.frame_no > self.pop_opened_frame;
         if clicked_outside {
             self.pop_just_closed = Some(pop);
@@ -6029,7 +6048,7 @@ impl App {
         // nor does a press on the options of the text, or in a popover they open, end the writing
         let options = |p: Pos2| self.options_rect.contains(p) || self.pop_rect.is_some_and(|r| r.contains(p));
         let outside = ctx.input(|i| i.pointer.any_pressed())
-            && ctx.input(|i| i.pointer.interact_pos()).map(|p| !resp.response.rect.contains(p) && !self.img_rect.contains(p) && !frame.contains(p) && !options(p)).unwrap_or(false);
+            && ctx.input(|i| i.pointer.interact_pos()).map(|p| !resp.response.rect.contains(p) && !self.seen_rect.contains(p) && !frame.contains(p) && !options(p)).unwrap_or(false);
         if done || outside {
             self.finish_text();
         }

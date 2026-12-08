@@ -325,13 +325,16 @@ fn cut(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Jo
                     return Err(Failed::Cancelled.into());
                 }
                 planes.copy_to(&mut yuv);
-                // the pointer is in the picture, and so is what is made of it; what is drawn
-                // lies over that, as on a pane of glass
-                if let Some(scene) = &scene {
-                    scene.apply(&view, &mut yuv, light.as_ref(), &mut spare);
-                }
-                if let Some(note) = note {
-                    notes[note].1.lay(&mut yuv);
+                // the pointer is in the picture, and so is the light on it; what is drawn
+                // lies over that, in the picture too, and is shown larger with it
+                let note = note.map(|n| &notes[n].1);
+                match &scene {
+                    Some(scene) => scene.apply(&view, &mut yuv, light.as_ref(), note, &mut spare),
+                    None => {
+                        if let Some(note) = note {
+                            note.lay(&mut yuv);
+                        }
+                    }
                 }
                 // what is drawn lies where it was drawn: the frame is cut out after it
                 let made = match frame {

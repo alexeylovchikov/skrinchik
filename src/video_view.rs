@@ -813,18 +813,21 @@ impl State {
         }
     }
 
-    /// The colour of the picture on the screen at a place in it: how far across and how far
-    /// down, the whole being one.
+    /// The part of the picture that was last painted over the frame that is kept of it,
+    /// larger than it is, and that frame: each left, top, width and height in pixels of the
+    /// picture. None while the picture is shown as it is. What is drawn over the recording
+    /// is in the picture, and is shown larger with it.
+    pub fn large(&self) -> Option<([f32; 4], [f32; 4])> {
+        self.showing.as_ref()?.large
+    }
+
+    /// The colour of the picture at a place in it: how far across and how far down, the
+    /// whole being one. Where the picture is shown larger, the one who asks knows which
+    /// place of it is under the pointer (see `large`).
     pub fn colour_at(&self, across: f32, down: f32) -> Option<Color32> {
         let sh = self.showing.as_ref()?;
         let image = sh.pixels.as_ref()?;
         let [w, h] = image.size();
-        // where the picture is shown larger, the place shows another place of it
-        let [wide, high] = sh.size.map(|v| v.max(1) as f32);
-        let (across, down) = match sh.large {
-            Some((c, f)) if (f[0]..f[0] + f[2]).contains(&(across * wide)) && (f[1]..f[1] + f[3]).contains(&(down * high)) => ((c[0] + (across * wide - f[0]) / f[2] * c[2]) / wide, (c[1] + (down * high - f[1]) / f[3] * c[3]) / high),
-            _ => (across, down),
-        };
         let at = |part: f32, of: usize| ((part * of as f32) as usize).min(of.saturating_sub(1));
         image.pixels().get(at(down, h) * w + at(across, w)).copied()
     }

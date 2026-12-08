@@ -421,8 +421,10 @@ second of the part and smaller again over the last, and in between follows the p
 without shaking with every move of the hand, never showing anything outside the frame that
 is kept. Two parts in a row that are both shown larger stay large from one into the other.
 Cut the recording in two with the scissors to do this to a stretch of it; the strip of a
-part shows a sign for it. What is drawn over the recording is not made larger: it lies on
-the picture as on a pane of glass. The window shows all of it as it will be saved, and
+part shows a sign for it. What is drawn over the recording is in the picture: it stays on
+what it was drawn on, is larger where the picture is and moves with it, and what is drawn
+while the picture is shown larger is as large as it looks then (so it is smaller, with
+finer lines, once the picture is its own size again). The window shows all of it as it will be saved, and
 **Save**, a GIF, a smaller copy and the frame for the editor come out the same; only the
 pictures of such a part are encoded anew, and a picture that stands still while it gets
 larger is written once for each thirtieth of a second of that. All of this needs a

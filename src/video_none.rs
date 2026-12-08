@@ -87,6 +87,10 @@ impl State {
 
     pub fn picture(&mut self, _painter: &egui::Painter, _rect: Rect, _ppp: f32) {}
 
+    pub fn large(&self) -> Option<([f32; 4], [f32; 4])> {
+        None
+    }
+
     pub fn show(&mut self, _ctx: &egui::Context, _path: &Path) -> Option<Event> {
         None
     }

@@ -222,13 +222,18 @@ pub fn picture(from: &Path, time: u64, note: Option<&Layer>, frame: Option<[usiz
     let mut reel = Reel::open(from)?;
     let mut yuv = Yuv::default();
     reel.picture(reel.movie.at_time(time), &mut yuv, None)?;
-    if let Some(trail) = Trail::of(&reel.movie).filter(|_| !follow.is_empty()) {
-        let kept = (Change { crop: frame, ..Change::default() }).frame(yuv.width, yuv.height)?;
-        let scene = Scene::new(&trail, follow, kept, [yuv.width, yuv.height], reel.movie.track.timescale as u64);
-        scene.apply(&scene.view(time), &mut yuv, scene.light().as_ref(), &mut Yuv::default());
-    }
-    if let Some(note) = note {
-        note.lay(&mut yuv);
+    // what is drawn is in the picture: it is shown larger with it
+    match Trail::of(&reel.movie).filter(|_| !follow.is_empty()) {
+        Some(trail) => {
+            let kept = (Change { crop: frame, ..Change::default() }).frame(yuv.width, yuv.height)?;
+            let scene = Scene::new(&trail, follow, kept, [yuv.width, yuv.height], reel.movie.track.timescale as u64);
+            scene.apply(&scene.view(time), &mut yuv, scene.light().as_ref(), note, &mut Yuv::default());
+        }
+        None => {
+            if let Some(note) = note {
+                note.lay(&mut yuv);
+            }
+        }
     }
     if let Some(frame) = (Change { crop: frame, ..Change::default() }).frame(yuv.width, yuv.height)? {
         let whole = std::mem::take(&mut yuv);
@@ -520,11 +525,14 @@ fn write_gif(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], ch
                 let picture = if made.drawn() {
                     (yuv.width, yuv.height) = (whole.width, whole.height);
                     yuv.data.clone_from(&whole.data);
-                    if let Some(scene) = &scene {
-                        scene.apply(&made.view, &mut yuv, light.as_ref(), &mut spare);
-                    }
-                    if let Some(note) = note {
-                        notes[note].1.lay(&mut yuv);
+                    let note = note.map(|n| &notes[n].1);
+                    match &scene {
+                        Some(scene) => scene.apply(&made.view, &mut yuv, light.as_ref(), note, &mut spare),
+                        None => {
+                            if let Some(note) = note {
+                                note.lay(&mut yuv);
+                            }
+                        }
                     }
                     &yuv
                 } else {

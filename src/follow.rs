@@ -223,11 +223,16 @@ impl<'a> Scene<'a> {
     }
 
     /// Makes a picture of the recording what `view` shows of it: the light is laid on it,
-    /// and the part of it that is shown is made to fill the frame. `spare` is memory to work
-    /// in, kept from one picture to the next.
-    pub fn apply(&self, view: &View, yuv: &mut Yuv, light: Option<&Light>, spare: &mut Yuv) {
+    /// over the light what is drawn over the recording at that time (`note`), and the part
+    /// of it that is shown is made to fill the frame. What is drawn is in the picture: it is
+    /// larger where the picture is, and stays on what it was drawn on. `spare` is memory to
+    /// work in, kept from one picture to the next.
+    pub fn apply(&self, view: &View, yuv: &mut Yuv, light: Option<&Light>, note: Option<&Layer>, spare: &mut Yuv) {
         if let (Some(at), Some(light)) = (view.light, light) {
             light.lay(yuv, at);
+        }
+        if let Some(note) = note {
+            note.lay(yuv);
         }
         if let Some(camera) = view.camera {
             crate::export::zoom(yuv, camera, self.frame, spare);
@@ -403,7 +408,7 @@ mod tests {
         let mut yuv = Yuv::default();
         crate::codec::convert(&[40u8, 40, 40, 255].repeat(96 * 64), 96, 64, 96 * 4, false, (96, 64, 1), &mut yuv);
         let before = yuv.data.clone();
-        scene.apply(&scene.view(0), &mut yuv, scene.light().as_ref(), &mut Yuv::default());
+        scene.apply(&scene.view(0), &mut yuv, scene.light().as_ref(), None, &mut Yuv::default());
         // brighter within its reach, untouched outside it
         let radius = light_radius([96, 64]);
         for y in 0..64 {
@@ -419,7 +424,46 @@ mod tests {
         }
         // nothing is laid where there is no light to lay
         let mut plain = Yuv { width: 96, height: 64, data: before.clone() };
-        scene.apply(&View::default(), &mut plain, scene.light().as_ref(), &mut Yuv::default());
+        scene.apply(&View::default(), &mut plain, scene.light().as_ref(), None, &mut Yuv::default());
         assert_eq!(plain.data, before);
+    }
+
+    #[test]
+    fn what_is_drawn_over_the_recording_is_shown_larger_with_the_picture() {
+        // the pointer stands in the middle: twice as large, the middle half is seen
+        let t = trail(4, |_| Some((48, 32)));
+        let parts = [large((0, 4), 200)];
+        let scene = Scene::new(&t, &parts, None, [96, 64], SCALE);
+        let view = scene.view(2 * SCALE);
+        // (the pointer is in the middle of its pixel)
+        assert_eq!(view.camera, Some([24.5, 16.5, 48.0, 32.0]));
+        // a white square of four pixels, drawn at 60, 40 of the picture
+        let mut sheet = vec![0u8; 96 * 64 * 4];
+        for y in 40..44 {
+            for x in 60..64 {
+                sheet[(y * 96 + x) * 4..][..4].copy_from_slice(&[255; 4]);
+            }
+        }
+        let note = Layer::new(&sheet, 96, 64).unwrap();
+        let mut yuv = Yuv::default();
+        crate::codec::convert(&[40u8, 40, 40, 255].repeat(96 * 64), 96, 64, 96 * 4, false, (96, 64, 1), &mut yuv);
+        let dark = yuv.data[0];
+        scene.apply(&view, &mut yuv, None, Some(&note), &mut Yuv::default());
+        // it is where that place of the picture is now, and twice as large: from 71, 47 on
+        for y in 0..64 {
+            for x in 0..96 {
+                let now = yuv.data[y * 96 + x];
+                if (72..78).contains(&x) && (48..54).contains(&y) {
+                    assert!(now > 200, "at {x}, {y}: {now}");
+                } else if !(70..80).contains(&x) || !(46..56).contains(&y) {
+                    assert_eq!(now, dark, "at {x}, {y}");
+                }
+            }
+        }
+        // and where it was drawn when the picture is shown as it is
+        let mut plain = Yuv::default();
+        crate::codec::convert(&[40u8, 40, 40, 255].repeat(96 * 64), 96, 64, 96 * 4, false, (96, 64, 1), &mut plain);
+        scene.apply(&View::default(), &mut plain, None, Some(&note), &mut Yuv::default());
+        assert!(plain.data[41 * 96 + 61] > 200 && plain.data[51 * 96 + 75] == dark);
     }
 }
