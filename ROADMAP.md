@@ -1,6 +1,6 @@
 # Roadmap
 
-What is left to do in Skrinchik, as of version 0.11.0 (08.12.2026). The order of the
+What is left to do in Skrinchik, as of version 0.12.0 (08.12.2026). The order of the
 sections is the order the work is planned in; what is already released is in
 [CHANGELOG.md](CHANGELOG.md).
 
@@ -35,17 +35,53 @@ The capture cannot be built or run from Linux: `wincap.rs` and the Windows parts
 
 ## 2. Sound in recordings
 
-A recording has no sound yet.
+Released in version 0.12.0: on Windows the sound of the computer and the microphone, both on
+unless turned off in Preferences (with a list of the microphones to choose one from and a
+wave of what the chosen one hears), are read through WASAPI (`winsound.rs`),
+mixed and packed with Opus (`sound.rs`; libopus is built into the program) into a second
+track of the MP4 file (`mp4.rs`), which `movie.rs` reads back. The editor opens such a
+recording, shows the wave of its sound under the time line and plays it on Windows, and
+**Save** and the smaller copy keep the sound of the parts that are left (`trim.rs`); a GIF
+stays silent.
 
-- Record the sound of the system and/or the microphone, chosen before the recording starts
-  (PipeWire on Linux, WASAPI on Windows).
-- Write it as a second track of the MP4 file (AAC or Opus; the choice decides what has to be
-  downloaded or built in, as with the video codec).
-- Play it in the editor, in step with the pictures, also at the pace of a part (0.5×–4×) and
-  past the pieces that are cut out.
-- Keep it when saving what is left of a recording and in the smaller copy; a GIF stays
-  silent. A way to mute a part, or the whole recording, before saving.
-- Open recordings with sound in the editor (today a file with a sound track is refused).
+Still to do:
+
+- **Try more by hand on Windows.** Tried so far: the sound of the computer, the default
+  microphone and a microphone chosen by name all open (`cargo test winsound -- --ignored
+  --nocapture` reads them for a second), and a recording of a real screen while a tone
+  played has the tone in its sound, as loud as it was played and as long as the pictures.
+  Still to try: a recording with the microphone and the sound of the computer together,
+  listened to; a recording during which nothing plays for a while; a computer with several
+  microphones; what the window says when a microphone is missing. Endpoint protection can
+  refuse every recording of sound, for any program (Windows then answers "the parameter is
+  incorrect" for the microphone and for the sound of the computer alike, while playing
+  sound works); the screen is then recorded without sound and the window says so. What is
+  tested without the system: the track in the file (also played in a web browser), the
+  mixer, and a whole recording of a pretend screen with a pretend tone
+  (`SKRINCHIK_FAKE_CAPTURE=1`).
+- **The sound of the programs in place of the sound of a device**: taking what all programs
+  but this one play ("process loopback", Windows 10 of May 2020 and later) would not depend
+  on which device plays and would follow a change of it; to be tried once the plain way is
+  known to work.
+- **Linux**: read the sound through PipeWire (the monitor of the output and the microphone),
+  set in Preferences as on Windows (the system's dialog has no choice of sound).
+- **Play the sound in the editor on Linux** (PipeWire, as it will be read). On Windows it
+  plays through WASAPI in step with the pictures (`player.rs`), and the time line shows its
+  wave; to try by hand: going somewhere while it plays, passing over what is cut out, a
+  long recording, a device that is changed while it plays.
+- **Sound at another pace**: a part played at 0.5×–4× is silent in the saved file; its sound
+  would have to be made anew to last as long. When a part is made faster, its sound should
+  first be made shorter by cutting out the pauses in it, so that the voice keeps its own
+  pace; only when the pauses are not enough is the rest of it played faster, and only as
+  much faster as is still needed.
+- **Work on the sound apart from the pictures**: a lane of the sound on the time line that
+  can be split, with a part of the sound taken out (or muted) while the pictures stay, and
+  a way to mute the whole recording before saving.
+- **Record a new sound in the editor**: speak over the recording again, from the
+  microphone, while it plays, in place of the sound of a part or of the whole of it, when
+  the voice has to be said anew or was recorded badly.
+- A device that is changed or unplugged while the screen is recorded is not followed: its
+  sound is silent from there on.
 
 ## 3. macOS
 

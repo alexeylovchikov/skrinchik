@@ -3475,6 +3475,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
+name = "opusic-sys"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c7b752cb64088a92cecccb3de3a6f23db8c237faa3ed2191f3ba4479af91532"
+dependencies = [
+ "cmake",
+ "pkg-config",
+]
+
+[[package]]
 name = "orbclient"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4626,7 +4636,7 @@ dependencies = [
 
 [[package]]
 name = "skrinchik"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "ab_glyph",
  "arboard",
@@ -4643,6 +4653,7 @@ dependencies = [
  "libc",
  "libloading",
  "openh264",
+ "opusic-sys",
  "pollster 0.4.0",
  "raw-window-handle",
  "rfd",

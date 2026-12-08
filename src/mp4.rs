@@ -1,4 +1,5 @@
-//! Writing an MP4 file with one H.264 video track.
+//! Writing an MP4 file with one H.264 video track and, if the recording has sound, one Opus
+//! sound track.
 //!
 //! While a recording goes on, the file is written in fragments, each one whole in itself: if
 //! the program or the computer stops half-way, what was written up to the last fragment still
@@ -22,6 +23,22 @@ pub struct Track {
     pub pps: Vec<u8>,
     /// When the recording was started, in seconds since 1970.
     pub created: u64,
+    /// The sound of the recording, if it has any.
+    pub sound: Option<Sound>,
+}
+
+/// Samples of sound in a second: the rate Opus works at, and how time is counted in the
+/// sound track.
+pub const SOUND_RATE: u32 = 48_000;
+
+/// What the sound track is: Opus packets, each a few hundredths of a second of sound.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sound {
+    /// One for mono, two for stereo.
+    pub channels: u8,
+    /// How many samples at the very start a player leaves out: what the encoder puts out
+    /// before the sound itself begins.
+    pub pre_skip: u16,
 }
 
 /// Where the mouse pointer is in a picture: its point (the tip of an arrow) in pixels of the
@@ -56,8 +73,19 @@ pub struct Writer {
     track: Track,
     /// Every picture written to the file so far.
     samples: Vec<Sample>,
-    /// Where their bytes lie in the file: a start and a length for each fragment.
+    /// Where their bytes lie in the file: a start and a length for each fragment. With sound,
+    /// the bytes of a fragment are its pictures and then its sound.
     spans: Vec<(u64, u64)>,
+    /// Every packet of sound written to the file so far, and those of the fragment being
+    /// gathered with their bytes.
+    sound: Vec<Sample>,
+    sound_fragment: Vec<Sample>,
+    sound_data: Vec<u8>,
+    /// When the sound of the fragment being gathered starts, in samples.
+    sound_time: u64,
+    /// For each fragment written: how many pictures and bytes of pictures it holds, and how
+    /// many packets and bytes of sound.
+    parts: Vec<Part>,
     /// The length of the file so far.
     pos: u64,
     /// The fragment being gathered: its pictures and their bytes.
@@ -73,6 +101,15 @@ pub struct Writer {
     spots: Option<(Vec<Spot>, Vec<Spot>)>,
 }
 
+/// What one fragment holds: its pictures first, then its sound.
+#[derive(Clone, Copy)]
+struct Part {
+    pictures: u32,
+    picture_bytes: u64,
+    packets: u32,
+    sound_bytes: u64,
+}
+
 /// What a finished recording came to.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Summary {
@@ -86,9 +123,42 @@ impl Writer {
         let mut file = File::create(path)?;
         let mut head = Vec::new();
         ftyp(&mut head, true);
-        moov(&mut head, &track, &[], None);
+        moov(&mut head, &track, &[], &[], None);
         file.write_all(&head)?;
-        Ok(Writer { path: path.to_path_buf(), file, track, samples: Vec::new(), spans: Vec::new(), pos: head.len() as u64, fragment: Vec::new(), data: Vec::new(), fragment_time: 0, last: None, seq: 0, spots: None })
+        Ok(Writer {
+            path: path.to_path_buf(),
+            file,
+            track,
+            samples: Vec::new(),
+            spans: Vec::new(),
+            sound: Vec::new(),
+            sound_fragment: Vec::new(),
+            sound_data: Vec::new(),
+            sound_time: 0,
+            parts: Vec::new(),
+            pos: head.len() as u64,
+            fragment: Vec::new(),
+            data: Vec::new(),
+            fragment_time: 0,
+            last: None,
+            seq: 0,
+            spots: None,
+        })
+    }
+
+    /// Adds a packet of sound that lasts `samples` samples, after the ones added before it.
+    /// It is written with the pictures of the fragment being gathered. A recording without
+    /// a sound track takes none.
+    pub fn push_sound(&mut self, data: &[u8], samples: u32) {
+        if self.track.sound.is_some() && !data.is_empty() {
+            self.sound_fragment.push(Sample { size: data.len() as u32, duration: samples.max(1), key: true });
+            self.sound_data.extend_from_slice(data);
+        }
+    }
+
+    /// How much sound was added so far, in samples.
+    pub fn sound_samples(&self) -> u64 {
+        self.sound_time + self.sound_fragment.iter().map(|s| s.duration as u64).sum::<u64>()
     }
 
     /// Adds a picture: its NAL units, each with its length in four bytes in front, and the
@@ -136,28 +206,35 @@ impl Writer {
             return Ok(());
         }
         self.seq += 1;
-        let mut out = Vec::with_capacity(self.data.len() + 20 * self.fragment.len() + 160);
+        let bytes = self.data.len() + self.sound_data.len();
+        let mut out = Vec::with_capacity(bytes + 20 * self.fragment.len() + 12 * self.sound_fragment.len() + 240);
         if let Some((all, fragment)) = &mut self.spots {
             spots(&mut out, fragment);
             all.append(fragment);
         }
-        moof(&mut out, self.seq, self.fragment_time, &self.fragment);
+        let sound = self.track.sound.map(|_| (self.sound_time, &self.sound_fragment[..], self.data.len()));
+        moof(&mut out, self.seq, self.fragment_time, &self.fragment, sound);
         let payload = out.len() as u64 + 8;
-        out.u32(self.data.len() as u32 + 8);
+        out.u32(bytes as u32 + 8);
         out.extend_from_slice(b"mdat");
         out.extend_from_slice(&self.data);
+        out.extend_from_slice(&self.sound_data);
         self.file.write_all(&out)?;
-        self.spans.push((self.pos + payload, self.data.len() as u64));
+        self.spans.push((self.pos + payload, bytes as u64));
+        self.parts.push(Part { pictures: self.fragment.len() as u32, picture_bytes: self.data.len() as u64, packets: self.sound_fragment.len() as u32, sound_bytes: self.sound_data.len() as u64 });
         self.pos += out.len() as u64;
         self.fragment_time += self.fragment.iter().map(|s| s.duration as u64).sum::<u64>();
+        self.sound_time += self.sound_fragment.iter().map(|s| s.duration as u64).sum::<u64>();
         self.samples.append(&mut self.fragment);
+        self.sound.append(&mut self.sound_fragment);
         self.data.clear();
+        self.sound_data.clear();
         Ok(())
     }
 
     /// How much of the file is written so far.
     pub fn bytes(&self) -> u64 {
-        self.pos + self.data.len() as u64
+        self.pos + self.data.len() as u64 + self.sound_data.len() as u64
     }
 
     /// Ends the recording at `end` (the time the last picture stops being shown) and writes
@@ -200,11 +277,32 @@ impl Writer {
             spots(&mut head, all);
         }
         let before = head.len() as u64;
-        let mut probe = Vec::new();
-        moov(&mut probe, &self.track, &self.samples, Some(0));
         let long = payload + 8 > u32::MAX as u64;
+        // without sound the pictures lie one after another, as one chunk; with sound every
+        // fragment is a chunk of pictures and then a chunk of sound, so that a player finds
+        // the sound of a moment beside its pictures
+        let chunks = |start: u64| -> (Vec<(u64, u32)>, Vec<(u64, u32)>) {
+            if self.track.sound.is_none() {
+                return (vec![(start, self.samples.len() as u32)], Vec::new());
+            }
+            let (mut at, mut pictures, mut sound) = (start, Vec::new(), Vec::new());
+            for p in &self.parts {
+                pictures.push((at, p.pictures));
+                if p.packets > 0 {
+                    sound.push((at + p.picture_bytes, p.packets));
+                }
+                at += p.picture_bytes + p.sound_bytes;
+            }
+            (pictures, sound)
+        };
+        // the tables are as long whatever the offsets, as long as the offsets are as wide
+        let wide = before + payload + (64 << 20) > u32::MAX as u64;
+        let mut probe = Vec::new();
+        let (pictures, sound) = chunks(0);
+        moov(&mut probe, &self.track, &self.samples, &self.sound, Some(Layout { pictures: &pictures, sound: &sound, wide }));
         let start = before + probe.len() as u64 + if long { 16 } else { 8 };
-        moov(&mut head, &self.track, &self.samples, Some(start));
+        let (pictures, sound) = chunks(start);
+        moov(&mut head, &self.track, &self.samples, &self.sound, Some(Layout { pictures: &pictures, sound: &sound, wide }));
         if long {
             head.u32(1);
             head.extend_from_slice(b"mdat");
@@ -296,16 +394,29 @@ fn spots(out: &mut Vec<u8>, list: &[Spot]) {
 
 const MATRIX: [u32; 9] = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000];
 
-/// The table of contents. With `start` (where the bytes of the first picture lie in the file)
-/// it lists `samples`, for the plain layout; without, it only describes the track and says
-/// that the pictures follow in fragments.
-fn moov(out: &mut Vec<u8>, t: &Track, samples: &[Sample], start: Option<u64>) {
+/// Where the chunks of the plain layout lie: for the pictures and for the sound, where each
+/// chunk starts in the file and how many pictures or packets it holds.
+struct Layout<'a> {
+    pictures: &'a [(u64, u32)],
+    sound: &'a [(u64, u32)],
+    /// Offsets of eight bytes: the file is longer than four bytes can count.
+    wide: bool,
+}
+
+/// The table of contents. With a layout it lists `samples` and the packets of `sound`, for
+/// the plain layout; without, it only describes the tracks and says that what they hold
+/// follows in fragments.
+fn moov(out: &mut Vec<u8>, t: &Track, samples: &[Sample], sound: &[Sample], layout: Option<Layout<'_>>) {
     let total: u64 = samples.iter().map(|s| s.duration as u64).sum();
+    let sound_total: u64 = sound.iter().map(|s| s.duration as u64).sum();
+    // the sound as the pictures count time; the file is as long as the longer of the two
+    let sound_long = sound_total * t.timescale as u64 / SOUND_RATE as u64;
+    let whole = if t.sound.is_some() { total.max(sound_long) } else { total };
     // seconds since 1904, as the format counts them
     let created = t.created + 2_082_844_800;
     // long times take the 64-bit form of the three boxes that hold them
-    let v: u8 = if total > u32::MAX as u64 || created > u32::MAX as u64 { 1 } else { 0 };
-    let times = move |out: &mut Vec<u8>, timescale: Option<u32>, track: Option<u32>| {
+    let v: u8 = if whole.max(sound_total) > u32::MAX as u64 || created > u32::MAX as u64 { 1 } else { 0 };
+    let times = move |out: &mut Vec<u8>, timescale: Option<u32>, track: Option<u32>, total: u64| {
         let put = |out: &mut Vec<u8>, x: u64| if v == 1 { out.u64(x) } else { out.u32(x as u32) };
         put(out, created);
         put(out, created);
@@ -318,19 +429,29 @@ fn moov(out: &mut Vec<u8>, t: &Track, samples: &[Sample], start: Option<u64>) {
         }
         put(out, total);
     };
+    let dinf = |out: &mut Vec<u8>| {
+        boxed(out, b"dinf", |out| {
+            full(out, b"dref", 0, 0, |out| {
+                out.u32(1);
+                full(out, b"url ", 0, 1, |_| {});
+            });
+        });
+    };
+    let wide = layout.as_ref().is_some_and(|l| l.wide);
     boxed(out, b"moov", |out| {
         full(out, b"mvhd", v, 0, |out| {
-            times(out, Some(t.timescale), None);
+            times(out, Some(t.timescale), None, whole);
             out.u32(0x10000);
             out.u16(0x100);
             out.zeros(10);
             MATRIX.iter().for_each(|m| out.u32(*m));
             out.zeros(24);
-            out.u32(2);
+            // the number the next track would get
+            out.u32(if t.sound.is_some() { 3 } else { 2 });
         });
         boxed(out, b"trak", |out| {
             full(out, b"tkhd", v, 3, |out| {
-                times(out, None, Some(1));
+                times(out, None, Some(1), total);
                 out.zeros(16);
                 MATRIX.iter().for_each(|m| out.u32(*m));
                 out.u32(t.width << 16);
@@ -338,7 +459,7 @@ fn moov(out: &mut Vec<u8>, t: &Track, samples: &[Sample], start: Option<u64>) {
             });
             boxed(out, b"mdia", |out| {
                 full(out, b"mdhd", v, 0, |out| {
-                    times(out, Some(t.timescale), None);
+                    times(out, Some(t.timescale), None, total);
                     // the language: undetermined
                     out.u16(0x55c4);
                     out.u16(0);
@@ -351,29 +472,64 @@ fn moov(out: &mut Vec<u8>, t: &Track, samples: &[Sample], start: Option<u64>) {
                 });
                 boxed(out, b"minf", |out| {
                     full(out, b"vmhd", 0, 1, |out| out.zeros(8));
-                    boxed(out, b"dinf", |out| {
-                        full(out, b"dref", 0, 0, |out| {
-                            out.u32(1);
-                            full(out, b"url ", 0, 1, |_| {});
-                        });
+                    dinf(out);
+                    boxed(out, b"stbl", |out| {
+                        pictures_entry(out, t);
+                        tables(out, samples, layout.as_ref().map(|l| l.pictures), wide);
                     });
-                    boxed(out, b"stbl", |out| stbl(out, t, samples, start));
                 });
             });
         });
-        if start.is_none() {
-            boxed(out, b"mvex", |out| {
-                full(out, b"trex", 0, 0, |out| {
-                    out.u32(1);
-                    out.u32(1);
+        if let Some(s) = &t.sound {
+            boxed(out, b"trak", |out| {
+                full(out, b"tkhd", v, 3, |out| {
+                    times(out, None, Some(2), sound_long);
                     out.zeros(12);
+                    // at its full loudness
+                    out.u16(0x100);
+                    out.zeros(2);
+                    MATRIX.iter().for_each(|m| out.u32(*m));
+                    out.zeros(8);
                 });
+                boxed(out, b"mdia", |out| {
+                    full(out, b"mdhd", v, 0, |out| {
+                        times(out, Some(SOUND_RATE), None, sound_total);
+                        out.u16(0x55c4);
+                        out.u16(0);
+                    });
+                    full(out, b"hdlr", 0, 0, |out| {
+                        out.u32(0);
+                        out.extend_from_slice(b"soun");
+                        out.zeros(12);
+                        out.extend_from_slice(b"SoundHandler\0");
+                    });
+                    boxed(out, b"minf", |out| {
+                        full(out, b"smhd", 0, 0, |out| out.zeros(4));
+                        dinf(out);
+                        boxed(out, b"stbl", |out| {
+                            sound_entry(out, s);
+                            tables(out, sound, layout.as_ref().map(|l| l.sound), wide);
+                        });
+                    });
+                });
+            });
+        }
+        if layout.is_none() {
+            boxed(out, b"mvex", |out| {
+                for id in 1..=if t.sound.is_some() { 2 } else { 1 } {
+                    full(out, b"trex", 0, 0, |out| {
+                        out.u32(id);
+                        out.u32(1);
+                        out.zeros(12);
+                    });
+                }
             });
         }
     });
 }
 
-fn stbl(out: &mut Vec<u8>, t: &Track, samples: &[Sample], start: Option<u64>) {
+/// What the pictures are: H.264, with the parameter sets of the stream.
+fn pictures_entry(out: &mut Vec<u8>, t: &Track) {
     full(out, b"stsd", 0, 0, |out| {
         out.u32(1);
         boxed(out, b"avc1", |out| {
@@ -414,7 +570,38 @@ fn stbl(out: &mut Vec<u8>, t: &Track, samples: &[Sample], start: Option<u64>) {
             });
         });
     });
-    // how long each picture is shown, runs of the same length counted together
+}
+
+/// What the sound is: Opus, as the Opus project says it is to be put into this format.
+fn sound_entry(out: &mut Vec<u8>, s: &Sound) {
+    full(out, b"stsd", 0, 0, |out| {
+        out.u32(1);
+        boxed(out, b"Opus", |out| {
+            out.zeros(6);
+            out.u16(1);
+            out.zeros(8);
+            out.u16(s.channels as u16);
+            // sixteen bits a sample, as every sound entry says whatever it holds
+            out.u16(16);
+            out.zeros(4);
+            out.u32(SOUND_RATE << 16);
+            boxed(out, b"dOps", |out| {
+                out.push(0);
+                out.push(s.channels);
+                out.u16(s.pre_skip);
+                out.u32(SOUND_RATE);
+                // no change of loudness; one or two channels in their usual order
+                out.u16(0);
+                out.push(0);
+            });
+        });
+    });
+}
+
+/// The tables of a track: how long each of `samples` lasts, which are key ones, how many
+/// bytes each has and, in the plain layout, the `chunks` they lie in.
+fn tables(out: &mut Vec<u8>, samples: &[Sample], chunks: Option<&[(u64, u32)]>, wide: bool) {
+    // how long each is shown or heard, runs of the same length counted together
     full(out, b"stts", 0, 0, |out| {
         let mut runs: Vec<(u32, u32)> = Vec::new();
         for s in samples {
@@ -437,14 +624,14 @@ fn stbl(out: &mut Vec<u8>, t: &Track, samples: &[Sample], start: Option<u64>) {
             keys.iter().for_each(|k| out.u32(*k));
         });
     }
-    // all the pictures lie one after another, as one chunk
+    let chunks = chunks.filter(|_| !samples.is_empty()).unwrap_or(&[]);
+    // how many each chunk holds: said once for every run of chunks that hold the same number
     full(out, b"stsc", 0, 0, |out| {
-        if samples.is_empty() {
-            out.u32(0);
-        } else {
-            out.u32(1);
-            out.u32(1);
-            out.u32(samples.len() as u32);
+        let runs: Vec<(u32, u32)> = chunks.iter().enumerate().filter(|(i, c)| *i == 0 || chunks[i - 1].1 != c.1).map(|(i, c)| (i as u32 + 1, c.1)).collect();
+        out.u32(runs.len() as u32);
+        for (first, holds) in runs {
+            out.u32(first);
+            out.u32(holds);
             out.u32(1);
         }
     });
@@ -453,24 +640,25 @@ fn stbl(out: &mut Vec<u8>, t: &Track, samples: &[Sample], start: Option<u64>) {
         out.u32(samples.len() as u32);
         samples.iter().for_each(|s| out.u32(s.size));
     });
-    match start {
-        Some(at) if !samples.is_empty() && at > u32::MAX as u64 => full(out, b"co64", 0, 0, |out| {
-            out.u32(1);
-            out.u64(at);
-        }),
-        Some(at) if !samples.is_empty() => full(out, b"stco", 0, 0, |out| {
-            out.u32(1);
-            out.u32(at as u32);
-        }),
-        _ => full(out, b"stco", 0, 0, |out| out.u32(0)),
+    if wide && !chunks.is_empty() {
+        full(out, b"co64", 0, 0, |out| {
+            out.u32(chunks.len() as u32);
+            chunks.iter().for_each(|c| out.u64(c.0));
+        });
+    } else {
+        full(out, b"stco", 0, 0, |out| {
+            out.u32(chunks.len() as u32);
+            chunks.iter().for_each(|c| out.u32(c.0 as u32));
+        });
     }
 }
 
 /// The heading of a fragment: its number, when it starts and its pictures. Their bytes follow
-/// it at once, in a box of their own.
-fn moof(out: &mut Vec<u8>, seq: u32, time: u64, samples: &[Sample]) {
+/// it at once, in a box of their own. With `sound` (when it starts, its packets, and how many
+/// bytes of pictures lie before their bytes) the fragment has the sound of that time too.
+fn moof(out: &mut Vec<u8>, seq: u32, time: u64, samples: &[Sample], sound: Option<(u64, &[Sample], usize)>) {
     let at = out.len();
-    let mut offset_at = 0;
+    let (mut offset_at, mut sound_offset_at) = (0, 0);
     boxed(out, b"moof", |out| {
         full(out, b"mfhd", 0, 0, |out| out.u32(seq));
         boxed(out, b"traf", |out| {
@@ -489,10 +677,33 @@ fn moof(out: &mut Vec<u8>, seq: u32, time: u64, samples: &[Sample]) {
                 }
             });
         });
+        if let Some((time, packets, _)) = sound {
+            boxed(out, b"traf", |out| {
+                // every packet can be played without the ones before it
+                full(out, b"tfhd", 0, 0x02_0020, |out| {
+                    out.u32(2);
+                    out.u32(0x0200_0000);
+                });
+                full(out, b"tfdt", 1, 0, |out| out.u64(time));
+                // for each packet: how long it is heard and its length
+                full(out, b"trun", 0, 0x301, |out| {
+                    out.u32(packets.len() as u32);
+                    sound_offset_at = out.len();
+                    out.u32(0);
+                    for s in packets {
+                        out.u32(s.duration);
+                        out.u32(s.size);
+                    }
+                });
+            });
+        }
     });
     // the bytes start after this heading and the eight bytes that head their own box
     let offset = (out.len() - at) as u32 + 8;
     out[offset_at..offset_at + 4].copy_from_slice(&offset.to_be_bytes());
+    if let Some((_, _, before)) = sound {
+        out[sound_offset_at..sound_offset_at + 4].copy_from_slice(&(offset + before as u32).to_be_bytes());
+    }
 }
 
 #[cfg(test)]
@@ -526,7 +737,7 @@ mod tests {
     }
 
     fn track() -> Track {
-        Track { width: 640, height: 360, timescale: 30000, sps: vec![0x67, 66, 0xc0, 31, 1, 2, 3], pps: vec![0x68, 1, 2], created: 1_800_000_000 }
+        Track { width: 640, height: 360, timescale: 30000, sps: vec![0x67, 66, 0xc0, 31, 1, 2, 3], pps: vec![0x68, 1, 2], created: 1_800_000_000, sound: None }
     }
 
     fn temp(name: &str) -> PathBuf {
@@ -675,7 +886,7 @@ mod tests {
     #[test]
     fn the_codec_settings_are_written_as_given() {
         let mut out = Vec::new();
-        moov(&mut out, &track(), &[], None);
+        moov(&mut out, &track(), &[], &[], None);
         let stsd = find(&out, &["moov", "trak", "mdia", "minf", "stbl", "stsd"]);
         // past the count and the heading of the entry: the size of the pictures
         assert_eq!(&stsd[8 + 8 + 24..8 + 8 + 28], &[2, 128, 1, 104]);
@@ -683,5 +894,96 @@ mod tests {
         assert_eq!(&avcc[..8], &[1, 66, 0xc0, 31, 0xff, 0xe1, 0, 7]);
         assert_eq!(&avcc[8..15], &track().sps[..]);
         assert_eq!(&avcc[15..], &[1, 0, 3, 0x68, 1, 2]);
+    }
+
+    /// The five pictures of `record` with sound: two packets of 960 samples after each.
+    fn record_with_sound(path: &Path) -> Writer {
+        let mut w = Writer::create(path, Track { sound: Some(Sound { channels: 2, pre_skip: 312 }), ..track() }).unwrap();
+        for (i, key) in [true, false, false, true, false].into_iter().enumerate() {
+            w.push(&vec![i as u8 + 1; 100 + i], i as u64 * 1000, key).unwrap();
+            w.push_sound(&[0xa0 + i as u8; 40], 960);
+            w.push_sound(&[0xb0 + i as u8; 41], 960);
+        }
+        w
+    }
+
+    /// The boxes named `name` among those of `data`.
+    fn all<'a>(data: &'a [u8], name: &str) -> Vec<&'a [u8]> {
+        boxes(data).into_iter().filter(|b| b.0 == name).map(|b| &data[b.1..b.2]).collect()
+    }
+
+    #[test]
+    fn a_recording_with_sound_has_a_second_track_with_its_packets() {
+        let path = temp("sound");
+        let sum = record_with_sound(&path).finish(6000).unwrap();
+        let data = std::fs::read(&path).unwrap();
+        assert_eq!((sum.pictures, sum.bytes), (5, data.len() as u64));
+        let moov = find(&data, &["moov"]);
+        let traks = all(moov, "trak");
+        assert_eq!(traks.len(), 2);
+        // the next track would be the third
+        let mvhd = find(moov, &["mvhd"]);
+        assert_eq!(be(mvhd, mvhd.len() - 4), 3);
+        let mdia = find(traks[1], &["mdia"]);
+        assert_eq!(&find(mdia, &["hdlr"])[8..12], b"soun");
+        // 48000 samples a second, ten packets of 960
+        let mdhd = find(mdia, &["mdhd"]);
+        assert_eq!((be(mdhd, 12), be(mdhd, 16)), (48000, 9600));
+        let stbl = find(mdia, &["minf", "stbl"]);
+        let stsd = find(stbl, &["stsd"]);
+        assert_eq!(&stsd[12..16], b"Opus");
+        // two channels at 48000, then what a decoder is told
+        assert_eq!(&stsd[16 + 16..16 + 18], &[0, 2]);
+        assert_eq!(be(stsd, 16 + 24), 48000 << 16);
+        let dops = find(&stsd[16 + 28..], &["dOps"]);
+        assert_eq!(dops, &[0, 2, 1, 56, 0, 0, 0xbb, 0x80, 0, 0, 0]);
+        let stts = find(stbl, &["stts"]);
+        assert_eq!((be(stts, 4), be(stts, 8), be(stts, 12)), (1, 10, 960));
+        assert!(all(stbl, "stss").is_empty());
+        // two chunks, one for each fragment: six packets with the first three pictures, four
+        // with the last two
+        let stsc = find(stbl, &["stsc"]);
+        assert_eq!((be(stsc, 4), be(stsc, 8), be(stsc, 12), be(stsc, 20), be(stsc, 24)), (2, 1, 6, 2, 4));
+        let stco = find(stbl, &["stco"]);
+        assert_eq!(be(stco, 4), 2);
+        let pictures = find(traks[0], &["mdia", "minf", "stbl", "stco"]);
+        assert_eq!(be(pictures, 4), 2);
+        // each chunk of sound lies right after the pictures of its fragment
+        let (first, second) = (be(pictures, 8) as usize, be(pictures, 12) as usize);
+        assert_eq!(be(stco, 8) as usize, first + 100 + 101 + 102);
+        assert_eq!(&data[be(stco, 8) as usize..][..81], &[[0xa0u8; 40].as_slice(), &[0xb0; 41]].concat()[..]);
+        assert_eq!(second, be(stco, 8) as usize + 3 * 81);
+        assert_eq!(be(stco, 12) as usize, second + 103 + 104);
+        assert_eq!(data.len(), be(stco, 12) as usize + 2 * 81);
+        assert_eq!(&data[data.len() - 41..], &[0xb4u8; 41][..]);
+        tidy(&path);
+    }
+
+    #[test]
+    fn a_fragment_of_a_recording_with_sound_has_both() {
+        let path = temp("sound-fragments");
+        let w = record_with_sound(&path);
+        let data = std::fs::read(&path).unwrap();
+        drop(w);
+        let top = boxes(&data);
+        let names: Vec<&str> = top.iter().map(|b| b.0.as_str()).collect();
+        assert_eq!(names, ["ftyp", "moov", "moof", "mdat"]);
+        // both tracks are said to follow in fragments
+        assert_eq!(all(find(&data, &["moov", "mvex"]), "trex").len(), 2);
+        let moof_from = top[2].1 - 8;
+        let trafs = all(find(&data, &["moof"]), "traf");
+        assert_eq!(trafs.len(), 2);
+        let (seen, heard) = (find(trafs[0], &["trun"]), find(trafs[1], &["trun"]));
+        assert_eq!((be(find(trafs[0], &["tfhd"]), 4), be(find(trafs[1], &["tfhd"]), 4)), (1, 2));
+        // three pictures, and the six packets that came before the fourth
+        assert_eq!((be(seen, 4), be(heard, 4)), (3, 6));
+        let first = moof_from + be(seen, 8) as usize;
+        assert_eq!(&data[first..first + 100], &[1u8; 100][..]);
+        let sound = moof_from + be(heard, 8) as usize;
+        assert_eq!(sound, first + 100 + 101 + 102);
+        assert_eq!(&data[sound..sound + 40], &[0xa0u8; 40][..]);
+        assert_eq!((be(heard, 12), be(heard, 16), be(heard, 24)), (960, 40, 41));
+        assert_eq!(data.len(), sound + 3 * 81);
+        tidy(&path);
     }
 }

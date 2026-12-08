@@ -34,7 +34,7 @@ The name is the Russian diminutive of "screenshot".
 
 | A recording of the screen | What to record (Windows) | While the screen is recorded |
 |---|---|---|
-| ![A recording with an arrow, a rectangle and a numbered mark drawn over it, and their strips on the time line above the green strip of the recording](docs/recording-editor.png) | ![The list of the screens and the open windows to choose from](docs/recording-choose.png) | ![The time and the size of a recording that goes on, with the Stop button](docs/recording-going.png) |
+| ![A recording with an arrow, a rectangle and a numbered mark drawn over it, and their strips on the time line above the green strip of the recording](docs/recording-editor.png) | ![The screens to choose from, each as a small picture of what is on it, with a tab for the open windows beside](docs/recording-choose.png) | ![The time and the size of a recording that goes on, with the Stop button](docs/recording-going.png) |
 
 ## What it does
 
@@ -45,9 +45,9 @@ The name is the Russian diminutive of "screenshot".
   The window counts the seconds down and gets out of the picture by itself; Esc or Cancel
   calls the screenshot off.
 - **Screen recording** (Linux and Windows) — **Record the Screen…** in the same menu records a screen or
-  a window into an MP4 file (H.264, up to 30 pictures a second, without sound), which is
+  a window into an MP4 file (H.264, up to 30 pictures a second; on Windows with the sound of the computer and the microphone, unless they are turned off in Preferences), which is
   kept in the history as a screenshot is. On Linux the system asks what to share, on Windows
-  the program lists the screens and the open windows to choose from; the window then gets out of the way and, when
+  the program shows the screens, with a small picture of each, and the open windows, with their icons, to choose from; the window then gets out of the way and, when
   it is opened again, shows the time and a Stop button. Stopping the sharing in the system's
   panel (Linux), or closing the window that is recorded (Windows), ends the recording too. A recording cut short by a crash still plays up to its last
   two seconds. When it is stopped, the recording is opened in the program itself at once,
@@ -378,12 +378,16 @@ pictures (GNOME does; other desktops were not tried), Skrinchik draws the pointe
 where it is in every picture, which is what the light on the pointer and the larger picture
 around it are made from afterwards (see below); where it cannot, the system draws the
 pointer into the pictures, and nothing more can be made of it. A screen larger than
-3840×2160 is recorded at half its size. Sound is not recorded.
+3840×2160 is recorded at half its size. On Linux sound is not recorded yet.
 
 On Windows the pictures come through Windows.Graphics.Capture, which takes Windows 10
-version 1903 or later. **Record the Screen…** opens a list of the screens and of the open
-windows (minimised ones and the program's own are left out); a click on one starts the
-recording. Skrinchik's window is in none of the pictures, also when it is opened again for
+version 1903 or later. **Record the Screen…** asks what to record, much as the system's own
+dialog does on Linux, in two tabs: **Entire Screen**, which comes first, shows every screen
+as a small picture of what is on it, with its number and size, the main screen chosen; and
+**Application Window** lists the open windows with their icons and sizes (minimised ones and
+the program's own are left out). A click chooses one, and **Record** starts the recording
+(or a double click, or Enter). Under the lists the dialog says what sound goes into the
+recording, which is set in Preferences. Skrinchik's window is in none of the pictures, also when it is opened again for
 its Stop button while a whole screen is recorded. From Windows 10 version 2004 on the system
 leaves the mouse pointer out of the pictures, and Skrinchik draws it itself and knows where
 it is, as on GNOME; on an older Windows the system draws it. Windows 10 puts a yellow frame
@@ -394,7 +398,38 @@ with **Stop Recording** in its menu; the time and **Stop** are also in Skrinchik
 which is opened again from the task bar (the only way when the tray icon is hidden in
 Preferences).
 
-**The codec is not part of Skrinchik.** H.264 is covered by patents, and whoever hands out
+**Sound** (Windows). The sound is set in **Preferences**, under **Screen Recording**, with
+two switches that are both on unless turned off: **Sound of the Computer** and
+**Microphone**. What is on goes into every recording beside the pictures, both mixed into
+one sound. The sound of the computer is what plays through the device Windows plays sound
+through when the recording starts. When **Microphone** is on, the microphones of the
+computer are listed under it: **Default Microphone**, which is the one Windows listens with
+when the recording starts, and each microphone by its name; a click chooses one, and the
+choice is kept. A chosen microphone that is not there any more (unplugged, turned off) is
+replaced by the default one. Under the list a wave shows what the chosen microphone hears
+at that moment, to check it before recording: a bar for each thirtieth of a second, as tall
+as the sound was loud, the newest at the right; if the microphone cannot be opened, the
+reason is written there instead. Nothing of what it hears is kept, and it is listened to
+only while Preferences are open and the switch is on. A device that is changed while the
+screen is recorded is not followed.
+If one of them cannot be opened, the screen is recorded without it, and the window says so
+while the recording goes on and once more when it is saved. The sound is packed with Opus
+(96 kbit/s, 48 kHz, stereo), whose library is built into the program: Opus is free of
+patent fees, so nothing is downloaded for it. Web browsers and most players of today play
+such a file; an old player may show the pictures without the sound.
+
+In the editor a recording with sound has one more lane under its time line, with the wave
+of the sound: a bar every few points, as tall as the sound there is loud. The wave is purple
+where the sound is heard in what is saved, and grey where it is not: in what is cut out and
+in a part played at another pace. A click or a drag on the wave sends the recording there,
+as on the times above. On Windows the sound plays along with the pictures, through the
+device Windows plays sound through, and passes over what is cut out as the pictures do; a
+part at another pace plays silently, as it is saved. On Linux the wave is shown and the
+recording plays without its sound. **Save** and a **smaller copy** keep the sound of the
+parts that are left, each beside its pictures; a part that is played at another pace than
+it was recorded at is silent in the saved file. A GIF has no sound.
+
+**The video codec is not part of Skrinchik.** H.264 is covered by patents, and whoever hands out
 an encoder answers for them. So the program has no encoder of its own: on the first recording
 it asks to download the OpenH264 library from Cisco's server (about 0.6 MB, 0.5 MB on Windows), checks it
 against the checksum Cisco published and keeps it in `codecs` in its data folder
@@ -411,7 +446,7 @@ into the usual layout when it ends, so a file left by a crash or a power cut is 
 
 The program plays its own recordings, with the same library. It is not a player for other
 video: a file is opened only if it is laid out as the recordings are, with one H.264 video
-track, no sound and the pictures stored in the order they are shown. A recording is shown
+track, no sound or one Opus sound track, and the pictures stored in the order they are shown. A recording is shown
 no larger than it was recorded, and a large one no larger than the window has room for; on
 a computer too slow for it, it plays slower rather than in jumps.
 

@@ -1,8 +1,9 @@
 //! Recording the screen, as the user sees it: the question about the video codec before
-//! the first recording, with its download and Cisco's licence for it; on Windows, the list of
-//! screens and windows to choose what is recorded from (on Linux the system asks that
-//! itself); the notice that a recording is going on, with the button that ends it; and what
-//! became of the recording.
+//! the first recording, with its download and Cisco's licence for it; on Windows, the
+//! screens and windows to choose what is recorded from, as the system's own dialog shows
+//! them on Linux, where the system asks that itself; the notice that a recording is going
+//! on, with the button that ends it; and what became of the recording. The sound that goes
+//! into a recording is set in the preferences.
 
 use crate::codec;
 use crate::i18n::{tr, trf};
@@ -10,6 +11,7 @@ use crate::models::{DownloadError, Progress, human_size};
 use crate::preferences::{frame, header, shade};
 use crate::record::{self, Outcome, Phase};
 use crate::screen::What;
+use crate::sound;
 use crate::widgets::*;
 use egui::{Align2, Color32, CornerRadius, Id, Rect, RichText, Ui, pos2, vec2};
 use std::path::{Path, PathBuf};
@@ -32,8 +34,9 @@ pub struct State {
     pending: Option<PathBuf>,
     /// The window was asked to get out of the way of this recording.
     out_of_the_way: bool,
-    /// A recording that only shows itself, for a picture of the window.
-    shown: Option<(Phase, u64, u64)>,
+    /// A recording that only shows itself, for a picture of the window: what it is doing,
+    /// how long and how large it is, and what it has to say about its sound.
+    shown: Option<(Phase, u64, u64, Option<String>)>,
 }
 
 #[derive(Default)]
@@ -44,12 +47,88 @@ enum View {
     Ask,
     Downloading(Arc<Progress>, Receiver<Result<(), DownloadError>>),
     DownloadFailed(String),
-    /// What to record into this file: the screens and the windows there are to choose from.
+    /// What to record into a file: a screen or a window.
     #[cfg(windows)]
-    Choose(PathBuf, Vec<crate::wincap::Choice>, Vec<crate::wincap::Choice>),
+    Choose(Box<Choosing>),
     /// Cisco's licence; `true` when it was opened from the question, to go back to it.
     License(bool),
     Failed(String),
+}
+
+/// The question what to record (Windows): the screens and the windows there are to choose
+/// from, in two lists of which one is shown at a time, as the system's own dialog has them on
+/// Linux.
+#[cfg(windows)]
+struct Choosing {
+    /// The file to record into.
+    path: PathBuf,
+    screens: Vec<crate::wincap::Choice>,
+    windows: Vec<crate::wincap::Choice>,
+    /// The screens are shown, not the windows.
+    on_screens: bool,
+    chosen: Option<What>,
+    /// The small pictures of the screens and the icons of the windows, as a thread of their
+    /// own makes them; and those that came, ready to be drawn.
+    looks: Option<Receiver<(What, egui::ColorImage)>>,
+    seen: Vec<(What, egui::TextureHandle)>,
+    /// What the recording will hear, as the preferences say.
+    sound: sound::Choice,
+}
+
+#[cfg(windows)]
+impl Choosing {
+    fn new(path: PathBuf, screens: Vec<crate::wincap::Choice>, windows: Vec<crate::wincap::Choice>) -> Choosing {
+        // the main screen is chosen to begin with: Record records it
+        let chosen = screens.first().map(|s| s.what);
+        Choosing { path, screens, windows, on_screens: true, chosen, looks: None, seen: Vec::new(), sound: sound::Choice::load() }
+    }
+
+    /// Starts making the looks of what there is to choose from: the icons first, which take
+    /// no time, then the pictures of the screens.
+    fn look_for(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = mpsc::channel();
+        let wanted: Vec<What> = self.windows.iter().chain(&self.screens).map(|c| c.what).collect();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            for what in wanted {
+                let look = match what {
+                    What::Window(_) => crate::wincap::icon(what),
+                    _ => crate::wincap::screen_picture(what, 480),
+                };
+                let Some(look) = look else { continue };
+                let image = egui::ColorImage::from_rgba_unmultiplied([look.width() as usize, look.height() as usize], look.as_raw());
+                // the question was closed
+                if tx.send((what, image)).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+        });
+        self.looks = Some(rx);
+    }
+
+    /// Takes in the looks that came.
+    fn take_looks(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.looks else { return };
+        for (what, image) in rx.try_iter() {
+            let texture = ctx.load_texture(format!("record-look-{what:?}"), image, egui::TextureOptions::LINEAR);
+            self.seen.push((what, texture));
+        }
+    }
+
+    fn look(&self, what: What) -> Option<&egui::TextureHandle> {
+        self.seen.iter().find(|(w, _)| *w == what).map(|(_, t)| t)
+    }
+
+    /// Shows the screens (`on`) or the windows: what was chosen in the list that is shown
+    /// stays chosen, else the first of it is.
+    fn show(&mut self, on: bool) {
+        self.on_screens = on;
+        let list = if on { &self.screens } else { &self.windows };
+        if !list.iter().any(|c| Some(c.what) == self.chosen) {
+            self.chosen = list.first().map(|c| c.what);
+        }
+    }
 }
 
 /// What the recording asks of the program.
@@ -181,23 +260,28 @@ impl State {
     /// The codec is there: on Linux the recording starts, and the system asks what to
     /// share; on Windows the user is asked here what to record.
     fn begin(&mut self, ctx: &egui::Context, path: PathBuf) {
+        // the sound of a screen shared on Linux is not recorded yet
         #[cfg(not(windows))]
-        self.launch(ctx, path, What::Asked);
+        self.launch(ctx, path, What::Asked, sound::Choice::NONE);
         #[cfg(windows)]
         {
             let screens = crate::wincap::screens();
             // a check without a desktop records stripes: there is nothing to choose
             match (std::env::var_os("SKRINCHIK_FAKE_CAPTURE").is_some(), screens.first()) {
-                (true, screen) => self.launch(ctx, path, screen.map_or(What::Screen(0), |s| s.what)),
+                (true, screen) => self.launch(ctx, path, screen.map_or(What::Screen(0), |s| s.what), sound::Choice::load()),
                 (_, None) => self.view = View::Failed(tr("There is no screen to record").into()),
                 _ if !crate::wincap::supported() => self.view = View::Failed(tr("This version of Windows cannot record the screen: it takes Windows 10 of May 2019 or later").into()),
-                _ => self.view = View::Choose(path, screens, crate::wincap::windows()),
+                _ => {
+                    let mut choosing = Choosing::new(path, screens, crate::wincap::windows());
+                    choosing.look_for(ctx);
+                    self.view = View::Choose(Box::new(choosing));
+                }
             }
         }
     }
 
-    /// Starts recording `what` into `path`.
-    fn launch(&mut self, ctx: &egui::Context, path: PathBuf, what: What) {
+    /// Starts recording `what` into `path`, with the sound of `sound`.
+    fn launch(&mut self, ctx: &egui::Context, path: PathBuf, what: What, sound: sound::Choice) {
         self.view = View::Nothing;
         self.out_of_the_way = false;
         // the folder of a new project is made for its recording; if it cannot be, the
@@ -206,7 +290,7 @@ impl State {
             let _ = std::fs::create_dir_all(dir);
         }
         let ctx = ctx.clone();
-        self.recording = Some(record::start(path, what, move || ctx.request_repaint()));
+        self.recording = Some(record::start(path, what, sound, move || ctx.request_repaint()));
     }
 
     /// Opens the question about the codec with nothing to record after it (from the preferences).
@@ -303,15 +387,29 @@ impl State {
             "ask-prefs" => self.view = View::Ask,
             "download-failed" => self.view = View::DownloadFailed(DownloadError::Network(String::new()).message()),
             "license" => self.view = View::License(false),
+            // the screens, two of them with pictures of what they show; or the windows
             #[cfg(windows)]
-            "choose" => {
+            "choose" | "choose-windows" => {
                 let window = |n: isize, title: &str, size| crate::wincap::Choice { what: What::Window(n), title: title.into(), size, main: false };
                 let screen = |n: isize, size, main| crate::wincap::Choice { what: What::Screen(n), title: String::new(), size, main };
-                self.view = View::Choose(sample(), vec![screen(1, [2560, 1440], true), screen(2, [1920, 1080], false)], vec![window(1, "Quarterly report.xlsx - Excel", [1600, 900]), window(2, "Inbox - Mail", [1280, 800]), window(3, "Documents", [1100, 700])]);
+                let mut choosing = Choosing::new(sample(), vec![screen(1, [2560, 1440], true), screen(2, [1920, 1080], false)], vec![window(1, "Quarterly report.xlsx - Excel", [1600, 900]), window(2, "Inbox - Mail", [1280, 800]), window(3, "Documents", [1100, 700])]);
+                choosing.sound = sound::Choice { system: true, microphone: true, device: None };
+                let (tx, rx) = mpsc::channel();
+                for (n, picture) in [(1, crate::sample::sample_image()), (2, crate::sample::bg_preset(3))] {
+                    let small = image::imageops::thumbnail(&picture, 480, 270);
+                    let _ = tx.send((What::Screen(n), egui::ColorImage::from_rgba_unmultiplied([small.width() as usize, small.height() as usize], small.as_raw())));
+                }
+                choosing.looks = Some(rx);
+                if what == "choose-windows" {
+                    choosing.show(false);
+                    choosing.chosen = Some(What::Window(2));
+                }
+                self.view = View::Choose(Box::new(choosing));
             }
-            "starting" => self.shown = Some((Phase::Starting, 0, 0)),
-            "going" => self.shown = Some((Phase::Recording, 83_000, 4_600_000)),
-            "saving" => self.shown = Some((Phase::Saving, 83_000, 4_600_000)),
+            "starting" => self.shown = Some((Phase::Starting, 0, 0, None)),
+            "going" => self.shown = Some((Phase::Recording, 83_000, 4_600_000, None)),
+            "going-unheard" => self.shown = Some((Phase::Recording, 83_000, 4_600_000, Some(trf("The microphone is not recorded: {}", &[&"the device did not answer"])))),
+            "saving" => self.shown = Some((Phase::Saving, 83_000, 4_600_000, None)),
             "failed" => self.view = View::Failed(trf("The system didn't share the screen: {}", &[&"org.freedesktop.portal.Desktop: no such interface"])),
             _ => {}
         }
@@ -320,9 +418,9 @@ impl State {
     /// Draws what there is to show. A recording that is going on covers the window.
     pub fn ui(&mut self, ui: &mut Ui, full: Rect) -> Option<Event> {
         let ctx = ui.ctx().clone();
-        let going = self.recording.as_ref().map(|r| (r.status.phase(), r.status.millis.load(Ordering::Relaxed), r.status.bytes.load(Ordering::Relaxed))).or(self.shown);
-        if let Some((phase, millis, bytes)) = going {
-            if self.going_ui(&ctx, full, phase, millis, bytes) {
+        let going = self.recording.as_ref().map(|r| (r.status.phase(), r.status.millis.load(Ordering::Relaxed), r.status.bytes.load(Ordering::Relaxed), r.status.note())).or_else(|| self.shown.clone());
+        if let Some((phase, millis, bytes, note)) = going {
+            if self.going_ui(&ctx, full, phase, millis, bytes, note.as_deref()) {
                 if let Some(r) = &self.recording {
                     r.stop();
                 }
@@ -336,12 +434,22 @@ impl State {
         }
         shade(&ctx, "record-shade", full);
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        let w = (full.width() - 40.0).min(520.0);
+        #[cfg(windows)]
+        let choosing = matches!(self.view, View::Choose(_));
+        #[cfg(not(windows))]
+        let choosing = false;
+        let w = (full.width() - 40.0).min(if choosing { 600.0 } else { 520.0 });
         let mut next: Option<View> = None;
         let mut download = false;
+        // what was clicked on to be recorded, the list to show, and whether to record now:
         // set only where what is recorded is chosen here
         #[cfg_attr(not(windows), allow(unused_mut))]
-        let mut chosen: Option<What> = None;
+        let (mut picked, mut tab, mut go): (Option<What>, Option<bool>, bool) = (None, None, false);
+        #[cfg(windows)]
+        if let View::Choose(c) = &mut self.view {
+            c.take_looks(&ctx);
+            go = c.chosen.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        }
         egui::Area::new(Id::new("record")).order(egui::Order::Foreground).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(&ctx, |ui| {
             frame().show(ui, |ui| {
                 ui.set_width(w);
@@ -400,34 +508,79 @@ impl State {
                         ctx.request_repaint_after(std::time::Duration::from_millis(100));
                     }
                     #[cfg(windows)]
-                    View::Choose(_, screens, windows) => {
+                    View::Choose(c) => {
                         let mut close = header(ui, tr("Choose what to record")) || esc;
                         say(ui, tr("When the recording starts, this window gets out of the way."), 13.0, DIM);
-                        ui.add_space(6.0);
-                        egui::ScrollArea::vertical().max_height((full.height() - 230.0).clamp(140.0, 420.0)).show(ui, |ui| {
+                        ui.add_space(8.0);
+                        tab = tabs(ui, c.on_screens).filter(|on| *on != c.on_screens);
+                        ui.add_space(10.0);
+                        // the lists keep one height, as the system's dialog does
+                        let body = (full.height() - 290.0).clamp(150.0, 330.0);
+                        egui::ScrollArea::vertical().id_salt(("record-what", c.on_screens)).max_height(body).min_scrolled_height(body).auto_shrink([false, false]).show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            say(ui, tr("Screens"), 12.5, DIM);
-                            for (n, screen) in screens.iter().enumerate() {
-                                let name = trf("Screen {}", &[&(n + 1)]);
-                                let about = if screen.main && screens.len() > 1 { Some(tr("Main screen")) } else { None };
-                                if choice_row(ui, ("record-screen", n), egui_phosphor::regular::MONITOR, &name, about, screen.size) {
-                                    chosen = Some(screen.what);
+                            // room for the frame around a chosen screen
+                            ui.add_space(4.0);
+                            if c.on_screens {
+                                let (n, gap) = (c.screens.len(), 14.0);
+                                let columns = if n <= 1 { 1 } else if n <= 4 { 2 } else { 3 };
+                                let wide = ((ui.available_width() - gap * (columns - 1) as f32) / columns as f32).min(260.0);
+                                for (row, line) in c.screens.chunks(columns).enumerate() {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = gap;
+                                        // a row with fewer screens stands in the middle
+                                        ui.add_space(((ui.available_width() - line.len() as f32 * (wide + gap) + gap) / 2.0).max(0.0));
+                                        for (k, screen) in line.iter().enumerate() {
+                                            let n = row * columns + k;
+                                            let name = trf("Screen {}", &[&(n + 1)]);
+                                            let size = format!("{} × {}", screen.size[0], screen.size[1]);
+                                            let about = if screen.main && c.screens.len() > 1 { format!("{} · {size}", tr("Main screen")) } else { size };
+                                            let resp = screen_tile(ui, ("record-screen", n), wide, &name, &about, c.look(screen.what), c.chosen == Some(screen.what));
+                                            if resp.clicked() {
+                                                picked = Some(screen.what);
+                                            }
+                                            go |= resp.double_clicked();
+                                        }
+                                    });
+                                    ui.add_space(gap);
                                 }
-                            }
-                            ui.add_space(8.0);
-                            say(ui, tr("Windows"), 12.5, DIM);
-                            if windows.is_empty() {
-                                say(ui, tr("No other windows are open"), 13.5, DIM);
-                            }
-                            for (n, window) in windows.iter().enumerate() {
-                                if choice_row(ui, ("record-window", n), egui_phosphor::regular::APP_WINDOW, &window.title, None, window.size) {
-                                    chosen = Some(window.what);
+                            } else {
+                                if c.windows.is_empty() {
+                                    ui.add_space(20.0);
+                                    say(ui, tr("No other windows are open"), 13.5, DIM);
+                                }
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                for (n, window) in c.windows.iter().enumerate() {
+                                    let resp = window_row(ui, ("record-window", n), &window.title, window.size, c.look(window.what), c.chosen == Some(window.what));
+                                    if resp.clicked() {
+                                        picked = Some(window.what);
+                                    }
+                                    go |= resp.double_clicked();
                                 }
                             }
                         });
+                        ui.add_space(8.0);
+                        // what is heard is set in the preferences, and said here
+                        let heard = match (c.sound.system, c.sound.microphone) {
+                            (true, true) => tr("With the sound of the computer and the microphone"),
+                            (true, false) => tr("With the sound of the computer"),
+                            (false, true) => tr("With the microphone"),
+                            (false, false) => tr("Without sound"),
+                        };
+                        let glyph = if c.sound.any() { egui_phosphor::regular::SPEAKER_HIGH } else { egui_phosphor::regular::SPEAKER_SLASH };
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(&format!("{glyph}  "), 0.0, egui::TextFormat { font_id: icon_font(14.0), color: DIM, valign: egui::Align::Center, ..Default::default() });
+                        job.append(&format!("{heard} · {}", tr("set in Preferences")), 0.0, egui::TextFormat { font_id: regular(12.5), color: DIM, valign: egui::Align::Center, ..Default::default() });
+                        job.halign = egui::Align::Center;
+                        ui.vertical_centered(|ui| ui.add(egui::Label::new(job).wrap()));
                         ui.add_space(10.0);
-                        close |= button(ui, tr("Cancel"), false);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add_enabled_ui(c.chosen.is_some(), |ui| {
+                                    go |= button(ui, tr("Record"), true);
+                                });
+                                close |= button(ui, tr("Cancel"), false);
+                            });
+                        });
                         if close {
                             next = Some(View::Nothing);
                         }
@@ -456,13 +609,26 @@ impl State {
                 }
             });
         });
-        if let Some(what) = chosen {
-            #[cfg(windows)]
-            if let View::Choose(path, ..) = std::mem::take(&mut self.view) {
-                self.launch(&ctx, path, what);
+        #[cfg(windows)]
+        if let View::Choose(c) = &mut self.view {
+            if let Some(on) = tab {
+                c.show(on);
             }
-            #[cfg(not(windows))]
-            let _ = what;
+            if let Some(what) = picked {
+                c.chosen = Some(what);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (picked, tab);
+        if go {
+            #[cfg(windows)]
+            if let View::Choose(c) = std::mem::take(&mut self.view) {
+                match c.chosen {
+                    // the sound is as the preferences say at this moment
+                    Some(what) => self.launch(&ctx, c.path, what, sound::Choice::load()),
+                    None => self.view = View::Choose(c),
+                }
+            }
         } else if download {
             self.download(&ctx);
         } else if let Some(v) = next {
@@ -476,10 +642,14 @@ impl State {
         None
     }
 
-    /// The notice over the whole window while a recording goes on; true when Stop is pressed.
-    fn going_ui(&self, ctx: &egui::Context, full: Rect, phase: Phase, millis: u64, bytes: u64) -> bool {
+    /// The notice over the whole window while a recording goes on, with `note` when there
+    /// is something to say about its sound; true when Stop is pressed.
+    fn going_ui(&self, ctx: &egui::Context, full: Rect, phase: Phase, millis: u64, bytes: u64, note: Option<&str>) -> bool {
         shade(ctx, "record-shade", full);
-        let size = vec2((full.width() - 40.0).min(480.0), 250.0);
+        // a sound that is not recorded is said under the rest, while the screen is recorded
+        let note = note.filter(|_| matches!(phase, Phase::Settling | Phase::Recording));
+        let more = if note.is_some() { 44.0 } else { 0.0 };
+        let size = vec2((full.width() - 40.0).min(480.0), 250.0 + more);
         let rect = Rect::from_center_size(full.center(), size);
         let mut stop = false;
         egui::Area::new(Id::new("record-going")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ctx, |ui| {
@@ -518,7 +688,10 @@ impl State {
                     lines(&trf("The screen is being recorded  ·  {}", &[&human_size(bytes)]), r.top() + 114.0, bold(15.0), TEXT);
                     let how = if cfg!(windows) { tr("To finish, open this window again and press Stop.") } else { tr("To finish, press Stop here or stop sharing the screen in the system's panel.") };
                     lines(how, r.top() + 150.0, regular(13.0), DIM);
-                    let b = Rect::from_center_size(pos2(cx, r.top() + 208.0), vec2(150.0, 38.0));
+                    if let Some(note) = note {
+                        lines(note, r.top() + 190.0, regular(13.0), WARN);
+                    }
+                    let b = Rect::from_center_size(pos2(cx, r.top() + 208.0 + more), vec2(150.0, 38.0));
                     stop = pill_button(ui, b, Id::new("record-stop"), tr("Stop"), Some(egui_phosphor::regular::STOP), RED, Color32::from_rgb(0xf0, 0x5d, 0x62), 19.0).clicked();
                 }
                 Phase::Saving => {
@@ -531,31 +704,95 @@ impl State {
     }
 }
 
-/// One row of the list of what can be recorded: its sign, its name with a word about it
-/// after it, and its size at the right. True when it is clicked.
+/// The two lists to choose what to record from, as tabs: the windows and the screens.
+/// Gives the one that is clicked on: true for the screens.
 #[cfg(windows)]
-fn choice_row(ui: &mut Ui, id: impl std::hash::Hash, glyph: &str, name: &str, about: Option<&str>, size: [u32; 2]) -> bool {
-    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), egui::Sense::click());
+fn tabs(ui: &mut Ui, on_screens: bool) -> Option<bool> {
+    use egui_phosphor::regular as ic;
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), egui::Sense::hover());
+    let (wide, gap) = (200.0, 8.0);
+    let mut clicked = None;
+    for (n, (glyph, name, screens)) in [(ic::APP_WINDOW, tr("Application Window"), false), (ic::MONITOR, tr("Entire Screen"), true)].into_iter().enumerate() {
+        let r = Rect::from_min_size(pos2(row.center().x - wide - gap / 2.0 + n as f32 * (wide + gap), row.top()), vec2(wide, row.height()));
+        let resp = ui.interact(r, Id::new(("record-tab", n)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let on = screens == on_screens;
+        let p = ui.painter();
+        if on {
+            p.rect_filled(r, CornerRadius::same(8), BTN);
+            p.rect_stroke(r, CornerRadius::same(8), egui::Stroke::new(1.5, ACCENT), egui::StrokeKind::Inside);
+        } else if resp.hovered() {
+            p.rect_filled(r, CornerRadius::same(8), Color32::from_white_alpha(10));
+        }
+        let words = p.layout_no_wrap(name.to_string(), bold(14.0), TEXT);
+        let left = r.center().x - (words.size().x + 24.0) / 2.0;
+        p.text(pos2(left + 8.0, r.center().y), Align2::CENTER_CENTER, glyph, icon_font(16.0), TEXT);
+        p.galley(pos2(left + 24.0, r.center().y - words.size().y / 2.0), words, TEXT);
+        if resp.clicked() {
+            clicked = Some(screens);
+        }
+    }
+    clicked
+}
+
+/// A screen to choose: a small picture of what it shows (a sign of a screen until the
+/// picture is made), its name under it and a word about it. A chosen one is framed.
+#[cfg(windows)]
+fn screen_tile(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, wide: f32, name: &str, about: &str, look: Option<&egui::TextureHandle>, chosen: bool) -> egui::Response {
+    let high = wide * 9.0 / 16.0;
+    let (r, _) = ui.allocate_exact_size(vec2(wide, high + 48.0), egui::Sense::hover());
+    let resp = ui.interact(r, Id::new(id), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = ui.painter();
+    let frame = Rect::from_min_size(r.min, vec2(wide, high));
+    p.rect_filled(frame, CornerRadius::same(8), Color32::from_rgb(0x1a, 0x1a, 0x1d));
+    match look {
+        Some(t) => {
+            // as large as it fits, and as wide for its height as the screen is
+            let [w, h] = t.resolution().map(|v| v.max(1) as f32);
+            let by = ((frame.width() - 8.0) / w).min((frame.height() - 8.0) / h);
+            let shown = Rect::from_center_size(frame.center(), vec2(w * by, h * by));
+            p.image(t.id(), shown, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        None => icon(ui, frame.center(), egui_phosphor::regular::MONITOR, 34.0, DIM),
+    }
+    if chosen {
+        p.rect_stroke(frame.expand(2.0), CornerRadius::same(10), egui::Stroke::new(2.5, ACCENT), egui::StrokeKind::Inside);
+    } else if resp.hovered() {
+        p.rect_stroke(frame.expand(1.0), CornerRadius::same(9), egui::Stroke::new(1.0, BTN_SEL), egui::StrokeKind::Inside);
+    }
+    p.text(pos2(r.center().x, frame.bottom() + 15.0), Align2::CENTER_CENTER, name, bold(13.5), TEXT);
+    p.text(pos2(r.center().x, frame.bottom() + 34.0), Align2::CENTER_CENTER, about, regular(12.0), DIM);
+    resp
+}
+
+/// A window to choose, as a row: its icon (a sign of a window when it has none), its title
+/// and its size at the right. A chosen one stands out.
+#[cfg(windows)]
+fn window_row(ui: &mut Ui, id: impl std::hash::Hash, title: &str, size: [u32; 2], look: Option<&egui::TextureHandle>, chosen: bool) -> egui::Response {
+    let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), egui::Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let _ = id;
     let p = ui.painter().with_clip_rect(row);
-    if resp.hovered() {
+    if chosen {
+        p.rect_filled(row, CornerRadius::same(10), Color32::from_rgb(0x24, 0x3d, 0x5e));
+        p.rect_stroke(row, CornerRadius::same(10), egui::Stroke::new(1.5, ACCENT), egui::StrokeKind::Inside);
+    } else if resp.hovered() {
         p.rect_filled(row, CornerRadius::same(10), BTN);
     }
-    icon(ui, pos2(row.left() + 20.0, row.center().y), glyph, 18.0, TEXT);
-    let size = p.layout_no_wrap(format!("{} × {}", size[0], size[1]), regular(12.5), DIM);
-    let size_at = pos2(row.right() - 12.0 - size.size().x, row.center().y - size.size().y / 2.0);
-    // a long title is cut off before the size
-    let room = (size_at.x - 12.0 - (row.left() + 40.0)).max(0.0);
-    let mut job = egui::text::LayoutJob::simple_singleline(name.to_string(), regular(14.0), TEXT);
-    if let Some(about) = about {
-        job.append(&format!("  ·  {about}"), 0.0, egui::TextFormat { font_id: regular(12.5), color: DIM, ..Default::default() });
+    let sign = pos2(row.left() + 24.0, row.center().y);
+    match look {
+        Some(t) => {
+            p.image(t.id(), Rect::from_center_size(sign, vec2(24.0, 24.0)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        None => icon(ui, sign, egui_phosphor::regular::APP_WINDOW, 20.0, TEXT),
     }
-    job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 1, break_anywhere: true, ..Default::default() };
+    let size = p.layout_no_wrap(format!("{} × {}", size[0], size[1]), regular(12.5), DIM);
+    let size_at = pos2(row.right() - 14.0 - size.size().x, row.center().y - size.size().y / 2.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(title.to_string(), regular(14.0), TEXT);
+    job.wrap = egui::text::TextWrapping { max_width: (size_at.x - row.left() - 48.0 - 16.0).max(0.0), max_rows: 1, break_anywhere: true, ..Default::default() };
     let title = p.layout_job(job);
-    p.galley(pos2(row.left() + 40.0, row.center().y - title.size().y / 2.0), title, TEXT);
+    p.galley(pos2(row.left() + 48.0, row.center().y - title.size().y / 2.0), title, TEXT);
     p.galley(size_at, size, DIM);
-    let _ = id;
-    resp.clicked()
+    resp
 }
 
 #[cfg(test)]

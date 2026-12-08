@@ -1,6 +1,16 @@
 # Changelog
 
-<!-- last-commit: c2bfd6372e1714c8090142595083eeea881424dd -->
+<!-- last-commit: d6649e292390b3efcdf1eb7d5756afae8390b57f -->
+
+## 0.12.0 — 2026-12-08
+
+### New
+- Windows: **Sound in recordings**. A recording of the screen has the sound of the computer and of the microphone in it, mixed into one sound and packed with Opus, which is built into Skrinchik, so nothing more is downloaded. If one of them cannot be opened, the screen is recorded without it and the window says so.
+- Windows: the sound is set in **Preferences** under **Screen Recording**: **Sound of the Computer** and **Microphone**, both on unless turned off. With the microphone on, the microphones are listed to choose one (**Default Microphone** or one by its name), and a wave under the list shows what the chosen one hears, to check it before recording.
+- Windows: **Record the Screen…** asks what to record as the system's own dialog does on Linux, in two tabs: **Entire Screen** shows every screen as a small picture of what is on it, and **Application Window** lists the open windows with their icons. A click chooses one and **Record** starts the recording, as do a double click and `Enter`. The dialog says what sound goes into the recording.
+- A recording with sound shows the wave of its sound under its time line: purple where the sound is kept in what is saved, grey in what is cut out and in a part played at another pace.
+- Windows: a recording with sound plays its sound in Skrinchik, in step with the pictures and past what is cut out; a part played at another pace is silent, as it is in the saved file.
+- **Save** and a smaller copy keep the sound of the parts that are left, each beside its pictures. A GIF has no sound.
 
 ## 0.11.0 — 2026-12-08
 
