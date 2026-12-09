@@ -85,6 +85,15 @@ The name is the Russian diminutive of "screenshot".
   ratios (1:1, 16:9, 4:3, 3:2, 21:9 and more).
 - **Annotations** — pen, highlighter, text, line, arrow, rectangle, oval, censor and numbered
   markers, with undo and redo.
+- **Bent arrows** — a selected arrow can be bent into a smooth curve. A faint round handle
+  sits in the middle of a straight arrow; dragging it bends the arrow and leaves a bright
+  handle where it was let go, with new faint handles halfway to each end. The bright handles
+  pull the curve, as the points off the outline of a letter do: the curve does not run
+  through them but towards them, and stays smooth however many there are. Dragging a faint
+  handle adds one more bright handle there; a double-click on a bright handle takes it away.
+  The head always points the way the curve runs into it. Each drag is one step that Undo
+  takes back. A bent arrow moves, turns and is copied with its curve, and is kept bent in the
+  history. Lines stay straight.
 - **Censor strength** — with the censor tool the size slider sets how large the squares are;
   the squares show while the block is being drawn, as they come out.
   It acts on the blocks drawn next and on the block just drawn, so the strength can be set

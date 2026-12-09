@@ -100,6 +100,9 @@ enum Drag {
     Draw(Shape),
     Move { idx: usize, last: P, pushed: bool },
     Handle { idx: usize, which: u8, pushed: bool },
+    /// A point that bends the arrow `idx` is held: the one at `at` among its points, or, with
+    /// `insert`, a new one that is put there once the hand moves.
+    Bend { idx: usize, at: usize, insert: bool, pushed: bool },
     /// The round handle is held: the shape as it was when the handle was caught, and the
     /// angle shown next to the handle.
     Turn { idx: usize, orig: Shape, shown: f32, pushed: bool },
@@ -832,7 +835,7 @@ impl App {
                 }
                 "shapes" => {
                     let red = PALETTE[0];
-                    self.shapes.push(Shape::Arrow { a: [300.0, 470.0], b: [560.0, 300.0], color: red, width: 8.0 });
+                    self.shapes.push(Shape::Arrow { a: [300.0, 470.0], b: [560.0, 300.0], color: red, width: 8.0, bend: vec![] });
                     self.shapes.push(Shape::Rect { a: [600.0, 60.0], b: [920.0, 400.0], color: red, width: 6.0, fill: Color32::TRANSPARENT, angle: 0.0 });
                     self.shapes.push(Shape::Number { pos: [580.0, 60.0], radius: 22.0, color: Color32::BLACK, fill: SOFT_PALETTE[0], border: Color32::TRANSPARENT });
                     self.shapes.push(Shape::Pen { pts: vec![[120.0, 160.0], [160.0, 190.0], [200.0, 240.0], [230.0, 260.0]], color: Color32::BLACK, width: 14.0 });
@@ -2553,6 +2556,26 @@ impl App {
         (0..2u8).rev().find(|k| (ends[*k as usize] - p).length() < 10.0)
     }
 
+    /// The point that bends the arrow `i` under `p` in the window, as its place among the
+    /// points, and whether it is a faint one that makes a new point there. The points that
+    /// are already there come first.
+    fn bend_handle_at(&self, i: usize, p: Pos2) -> Option<(usize, bool)> {
+        let (solid, faint) = self.bend_handles(i)?;
+        let near = |q: &Pos2| (*q - p).length() < 9.0;
+        solid.iter().position(near).map(|k| (k, false)).or_else(|| faint.iter().position(near).map(|k| (k, true)))
+    }
+
+    /// Where the handles that bend the arrow `i` show in the window: its points, and the faint
+    /// ones in the middle of each side of the line through its ends and its points, one in
+    /// the middle of a straight arrow. A faint handle `k` makes a new point at the place `k`.
+    fn bend_handles(&self, i: usize) -> Option<(Vec<Pos2>, Vec<Pos2>)> {
+        let Some(Shape::Arrow { a, b, bend, .. }) = self.shapes.get(i) else { return None };
+        let all: Vec<P> = [&[*a][..], bend, &[*b]].concat();
+        let solid = bend.iter().map(|q| self.to_screen(*q)).collect();
+        let faint = all.windows(2).map(|w| self.to_screen([(w[0][0] + w[1][0]) / 2.0, (w[0][1] + w[1][1]) / 2.0])).collect();
+        Some((solid, faint))
+    }
+
     /// The frame of a shape in the window as it stands before it is turned, and its angle. A
     /// picture and a text are framed at their edge, where their handles are caught; the frame
     /// of other shapes stands a little off them.
@@ -2608,6 +2631,21 @@ impl App {
         }
         if s.turns() {
             painter.circle(turn, knob * 0.65, Color32::WHITE, Stroke::new(line, ACCENT));
+        }
+        // an arrow is bent by round handles: its points, joined by a faint line to show how
+        // they pull it, and fainter ones between them that make new points
+        if let (Some((solid, faint)), Some(ends), None) = (self.bend_handles(i), self.ends_on_screen(s), turning) {
+            let dim = ACCENT.gamma_multiply(0.4);
+            if !solid.is_empty() {
+                let through: Vec<Pos2> = [&ends[..1], &solid, &ends[1..]].concat();
+                painter.add(egui::Shape::line(through, Stroke::new(1.0, dim)));
+            }
+            for h in faint {
+                painter.circle(h, knob * 0.5, ACCENT.gamma_multiply(0.55), Stroke::new(1.0, Color32::WHITE.gamma_multiply(0.7)));
+            }
+            for h in solid {
+                painter.circle(h, knob * 0.6, ACCENT, Stroke::new(line, Color32::WHITE));
+            }
         }
         // while it is turned, the angle is written next to the handle
         if turning.is_some() {
@@ -4786,11 +4824,12 @@ impl App {
                 let (of, held) = match &self.drag {
                     Some(Drag::Handle { idx, which, .. }) => (Some(*idx), Some(*which)),
                     Some(Drag::Turn { idx, .. }) => (Some(*idx), Some(TURN)),
+                    Some(Drag::Bend { idx, .. }) => (Some(*idx), Some(BEND)),
                     _ => (framed, None),
                 };
-                let over = held.or_else(|| framed.zip(ptr).and_then(|(i, p)| self.frame_handle_at(i, p)));
+                let over = held.or_else(|| framed.zip(ptr).and_then(|(i, p)| self.frame_handle_at(i, p).or_else(|| self.bend_handle_at(i, p).map(|_| BEND))));
                 if let (Some(k), Some(s)) = (over, of.and_then(|i| self.shapes.get(i))) {
-                    if k == TURN {
+                    if k == TURN || k == BEND {
                         c = if held.is_some() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab };
                     } else if matches!(s, Shape::Image { .. } | Shape::Text { .. }) {
                         // the handles of a turned frame pull along its own sides
@@ -4840,13 +4879,27 @@ impl App {
                             return;
                         }
                         self.finish_text();
+                        // a double click on a point that bends the selected arrow takes it away
+                        let bend = self.selected.zip(Some(p)).and_then(|(i, p)| Some((i, self.bend_handle_at(i, p).filter(|k| !k.1)?.0)));
+                        if let (true, Some((i, k))) = (resp.double_clicked(), bend) {
+                            self.push_undo();
+                            if let Some(Shape::Arrow { bend, .. }) = self.shapes.get_mut(i) {
+                                bend.remove(k);
+                            }
+                            self.drag = None;
+                            self.dirty = true;
+                            return;
+                        }
                         let mut hit_handle = None;
                         // a double click opens what is under it, also at the very edge
                         if let Some(i) = self.selected.filter(|_| !resp.double_clicked()) {
                             hit_handle = self.frame_handle_at(i, p);
                         }
+                        let bend_handle = self.selected.filter(|_| hit_handle.is_none() && !resp.double_clicked()).and_then(|i| Some((i, self.bend_handle_at(i, p)?)));
                         if let (Some(i), Some(k)) = (self.selected, hit_handle) {
                             self.drag = self.grab(i, k, false);
+                        } else if let Some((idx, (at, insert))) = bend_handle {
+                            self.drag = Some(Drag::Bend { idx, at, insert, pushed: false });
                         } else {
                             let before = self.selected;
                             let hit = self.hit_test(bp, 6.0 * px);
@@ -4867,7 +4920,7 @@ impl App {
                     Tool::Pen => self.drag = Some(Drag::Draw(Shape::Pen { pts: vec![bp], color, width: stroke_width(size, px) })),
                     Tool::Highlighter => self.drag = Some(Drag::Draw(Shape::Highlight { pts: vec![bp], color: hl_color(color), width: highlight_width(size, px) })),
                     Tool::Line => self.drag = Some(Drag::Draw(Shape::Line { a: bp, b: bp, color, width: stroke_width(size, px) })),
-                    Tool::Arrow => self.drag = Some(Drag::Draw(Shape::Arrow { a: bp, b: bp, color, width: stroke_width(size, px) })),
+                    Tool::Arrow => self.drag = Some(Drag::Draw(Shape::Arrow { a: bp, b: bp, color, width: stroke_width(size, px), bend: Vec::new() })),
                     Tool::Rect => self.drag = Some(Drag::Draw(Shape::Rect { a: bp, b: bp, color, width: outline_width(size, px), fill: self.shape_fill, angle: 0.0 })),
                     Tool::Oval => self.drag = Some(Drag::Draw(Shape::Oval { a: bp, b: bp, color, width: outline_width(size, px), fill: self.shape_fill, angle: 0.0 })),
                     Tool::Censor => self.drag = Some(Drag::Draw(Shape::Censor { a: bp, b: bp, block: censor_block(size, px), angle: 0.0 })),
@@ -4999,6 +5052,27 @@ impl App {
                             resize_picture(s, w, bp, !shift, 8.0 * px);
                         } else {
                             resize_ends(s, w != 0, bp);
+                        }
+                    }
+                    self.dirty = true;
+                }
+                Some(Drag::Bend { idx, at, insert, pushed }) => {
+                    // a point is put in only now: put in where the faint handle is, it would
+                    // already change the curve, and a plain click must change nothing
+                    if !*pushed {
+                        *pushed = true;
+                        if let Some(s) = self.base.map(|base| Snapshot { base, shapes: self.shapes.clone(), crop: self.crop, sheet: self.sheet }) {
+                            self.undo.push(s);
+                            self.redo.clear();
+                        }
+                    }
+                    if let Some(Shape::Arrow { bend, .. }) = self.shapes.get_mut(*idx) {
+                        if *insert {
+                            *insert = false;
+                            bend.insert((*at).min(bend.len()), bp);
+                        }
+                        if let Some(q) = bend.get_mut(*at) {
+                            *q = bp;
                         }
                     }
                     self.dirty = true;
@@ -5166,7 +5240,8 @@ impl App {
                 Shape::Line { a, b, color, width } => {
                     painter.line_segment([self.to_screen(*a), self.to_screen(*b)], Stroke::new(width * sc, *color));
                 }
-                Shape::Arrow { a, b, color, width } => {
+                // an arrow being drawn is always straight
+                Shape::Arrow { a, b, color, width, .. } => {
                     let (sa, sb) = (self.to_screen(*a), self.to_screen(*b));
                     let st = Stroke::new(width * sc, *color);
                     painter.line_segment([sa, sb], st);
@@ -6967,6 +7042,8 @@ fn menu_item_enabled(ui: &mut Ui, label: &str, key: &str, enabled: bool) -> bool
 
 /// The number of the round handle that turns a text, after the eight that change its box.
 const TURN: u8 = 8;
+/// What a point that bends an arrow is called among the handles, for the pointer it shows.
+const BEND: u8 = 9;
 /// How far above the top edge of the frame that handle stands, in points of the window.
 const TURN_REACH: f32 = 26.0;
 
@@ -7458,7 +7535,7 @@ mod tests {
         let pen = Shape::Pen { pts: vec![[0.0, 0.0], [5.0, 5.0]], color: red, width: 6.0 };
         let marked = Shape::Highlight { pts: vec![[0.0, 0.0], [5.0, 5.0]], color: hl_color(red), width: 20.0 };
         let line = Shape::Line { a: [0.0, 0.0], b: [9.0, 9.0], color: red, width: 6.0 };
-        let arrow = Shape::Arrow { a: [0.0, 0.0], b: [9.0, 9.0], color: red, width: 9.0 };
+        let arrow = Shape::Arrow { a: [0.0, 0.0], b: [9.0, 9.0], color: red, width: 9.0, bend: vec![] };
         let text = Shape::Text { pos: [0.0, 0.0], text: "a".into(), color: red, size: 32.0, fill: Color32::TRANSPARENT, outline: Color32::TRANSPARENT, font: FontChoice::Sans, area: [0.0, 0.0], angle: 0.0 };
         for (shape, tool) in [(&pen, Tool::Pen), (&marked, Tool::Highlighter), (&line, Tool::Line), (&arrow, Tool::Arrow), (&text, Tool::Text)] {
             assert_eq!(options_tool(shape), Some(tool));
@@ -7492,7 +7569,7 @@ mod tests {
 
     #[test]
     fn a_copied_object_lands_beside_the_first_or_in_the_middle_of_what_is_shown() {
-        let arrow = Shape::Arrow { a: [100.0, 100.0], b: [200.0, 160.0], color: Color32::RED, width: 4.0 };
+        let arrow = Shape::Arrow { a: [100.0, 100.0], b: [200.0, 160.0], color: Color32::RED, width: 4.0, bend: vec![] };
         let sheet = [0, 0, 800, 600];
         // each paste a step further from where the object was copied
         let Shape::Arrow { a, b, .. } = place_copy(arrow.clone(), 1, 20.0, sheet) else { panic!() };

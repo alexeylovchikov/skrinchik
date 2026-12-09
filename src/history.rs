@@ -418,7 +418,11 @@ pub(crate) fn shape_text(s: &Shape, names: &[Named]) -> String {
         Shape::Pen { pts: p, color, width } => format!(r#"{{"t":"pen","pts":{},"color":{},"width":{}}}"#, pts(p), col(*color), num(*width)),
         Shape::Highlight { pts: p, color, width } => format!(r#"{{"t":"highlight","pts":{},"color":{},"width":{}}}"#, pts(p), col(*color), num(*width)),
         Shape::Line { a, b, color, width } => format!(r#"{{"t":"line","a":{},"b":{},"color":{},"width":{}}}"#, pt(*a), pt(*b), col(*color), num(*width)),
-        Shape::Arrow { a, b, color, width } => format!(r#"{{"t":"arrow","a":{},"b":{},"color":{},"width":{}}}"#, pt(*a), pt(*b), col(*color), num(*width)),
+        Shape::Arrow { a, b, color, width, bend } => {
+            // a straight arrow is written as it was before arrows could bend
+            let bend = if bend.is_empty() { String::new() } else { format!(r#","bend":{}"#, pts(bend)) };
+            format!(r#"{{"t":"arrow","a":{},"b":{},"color":{},"width":{}{}}}"#, pt(*a), pt(*b), col(*color), num(*width), bend)
+        }
         Shape::Rect { a, b, color, width, fill, angle } => {
             format!(r#"{{"t":"rect","a":{},"b":{},"color":{},"width":{},"fill":{},"angle":{}}}"#, pt(*a), pt(*b), col(*color), num(*width), col(*fill), num(*angle))
         }
@@ -551,7 +555,7 @@ pub(crate) fn shape_of(j: &Json, pics: &HashMap<String, Arc<Picture>>) -> Option
         "pen" => Shape::Pen { pts: points_of(g("pts"))?, color: color_of(g("color"))?, width: f32_of(g("width"))? },
         "highlight" => Shape::Highlight { pts: points_of(g("pts"))?, color: color_of(g("color"))?, width: f32_of(g("width"))? },
         "line" => Shape::Line { a: point_of(g("a"))?, b: point_of(g("b"))?, color: color_of(g("color"))?, width: f32_of(g("width"))? },
-        "arrow" => Shape::Arrow { a: point_of(g("a"))?, b: point_of(g("b"))?, color: color_of(g("color"))?, width: f32_of(g("width"))? },
+        "arrow" => Shape::Arrow { a: point_of(g("a"))?, b: point_of(g("b"))?, color: color_of(g("color"))?, width: f32_of(g("width"))?, bend: points_of(g("bend")).unwrap_or_default() },
         "rect" => Shape::Rect { a: point_of(g("a"))?, b: point_of(g("b"))?, color: color_of(g("color"))?, width: f32_of(g("width"))?, fill: color_of(g("fill"))?, angle: f32_of(g("angle"))? },
         "oval" => Shape::Oval { a: point_of(g("a"))?, b: point_of(g("b"))?, color: color_of(g("color"))?, width: f32_of(g("width"))?, fill: color_of(g("fill"))?, angle: f32_of(g("angle"))? },
         "censor" => Shape::Censor { a: point_of(g("a"))?, b: point_of(g("b"))?, block: f32_of(g("block"))?, angle: f32_of(g("angle"))? },
@@ -839,7 +843,7 @@ mod tests {
             Shape::Pen { pts: vec![[1.5, 2.25], [3.0, 4.0], [10.125, 7.0]], color: red, width: 8.0 },
             Shape::Highlight { pts: vec![[5.0, 30.0], [40.0, 30.0]], color: clear, width: 24.0 },
             Shape::Line { a: [1.0, 2.0], b: [30.0, 4.0], color: red, width: 5.0 },
-            Shape::Arrow { a: [45.0, 5.0], b: [60.0, 30.0], color: red, width: 5.0 },
+            Shape::Arrow { a: [45.0, 5.0], b: [60.0, 30.0], color: red, width: 5.0, bend: vec![] },
             Shape::Rect { a: [3.0, 8.0], b: [50.0, 20.0], color: red, width: 4.0, fill: Color32::TRANSPARENT, angle: 45.0 },
             Shape::Oval { a: [5.0, 4.0], b: [20.0, 30.0], color: red, width: 4.0, fill: clear, angle: -20.5 },
             Shape::Censor { a: [6.0, 1.0], b: [20.0, 15.0], block: 12.0, angle: 30.0 },
@@ -848,6 +852,7 @@ mod tests {
             Shape::Number { pos: [9.0, 5.0], radius: 18.0, color: Color32::BLACK, fill: red, border: Color32::TRANSPARENT },
             Shape::Image { a: [30.0, 10.0], b: [46.0, 26.0], pic: over.clone(), src: [2.0, 2.0, 14.0, 12.0], angle: 25.0 },
             Shape::Image { a: [40.0, 10.0], b: [56.0, 26.0], pic: over.clone(), src: [0.0, 0.0, 16.0, 16.0], angle: 0.0 },
+            Shape::Arrow { a: [5.0, 35.0], b: [60.0, 2.0], color: red, width: 4.0, bend: vec![[20.5, 10.0], [40.0, 38.25]] },
         ];
         let mut settings = Settings::default();
         settings.mode = BgMode::Gradient;
@@ -885,6 +890,8 @@ mod tests {
         };
         assert!(Arc::ptr_eq(&pic(&got.doc.shapes[11]), &pic(&got.doc.shapes[12])));
         assert_eq!(pic(&got.doc.shapes[0]).stored().0, pic(&doc.shapes[0]).stored().0);
+        // a bent arrow keeps the points it is bent by
+        assert_eq!(got.doc.shapes.last(), doc.shapes.last());
         // and it looks the same
         let frame = doc.crop.unwrap();
         assert_eq!(render::render(&got.doc.shapes, frame, got.doc.sheet, &got.doc.settings).0, render::render(&doc.shapes, frame, doc.sheet, &doc.settings).0);
@@ -893,6 +900,15 @@ mod tests {
         assert!(small.width() <= THUMB && small.height() <= THUMB && small.width() > 8);
         assert_eq!(got.next, 2);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_arrow_written_before_arrows_could_bend_is_read_as_a_straight_arrow() {
+        let old = r#"{"t":"arrow","a":[45,5],"b":[60,30],"color":[224,27,36,255],"width":5}"#;
+        let got = shape_of(&json::parse(old).unwrap(), &HashMap::new()).unwrap();
+        assert_eq!(got, Shape::Arrow { a: [45.0, 5.0], b: [60.0, 30.0], color: Color32::from_rgb(224, 27, 36), width: 5.0, bend: vec![] });
+        // and a straight arrow is still written without them
+        assert_eq!(shape_text(&got, &[]), old);
     }
 
     #[test]

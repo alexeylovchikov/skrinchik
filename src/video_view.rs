@@ -1169,7 +1169,7 @@ impl State {
             let red = Color32::from_rgb(0xe0, 0x1b, 0x24);
             let (w, h) = (sample.width() as f32, sample.height() as f32);
             let frame = Shape::Rect { a: [w * 0.58, h * 0.12], b: [w * 0.93, h * 0.62], color: red, width: 6.0, fill: Color32::TRANSPARENT, angle: 0.0 };
-            let arrow = Shape::Arrow { a: [w * 0.34, h * 0.72], b: [w * 0.56, h * 0.5], color: red, width: 8.0 };
+            let arrow = Shape::Arrow { a: [w * 0.34, h * 0.72], b: [w * 0.56, h * 0.5], color: red, width: 8.0, bend: vec![] };
             let mark = Shape::Number { pos: [w * 0.31, h * 0.75], radius: 22.0, color: Color32::BLACK, fill: Color32::from_rgb(0xf6, 0x61, 0x51), border: Color32::TRANSPARENT };
             let text = Shape::Text { pos: [w * 0.08, h * 0.08], text: tr("Image").to_string(), color: Color32::WHITE, size: 34.0, fill: red, outline: Color32::TRANSPARENT, font: FontChoice::Sans, area: [0.0, 0.0], angle: 0.0 };
             // three that are seen together, each in a row of its own, and one later

@@ -128,7 +128,9 @@ pub enum Shape {
     Pen { pts: Vec<P>, color: Color32, width: f32 },
     Highlight { pts: Vec<P>, color: Color32, width: f32 },
     Line { a: P, b: P, color: Color32, width: f32 },
-    Arrow { a: P, b: P, color: Color32, width: f32 },
+    /// An arrow from `a` to `b`. `bend` holds the points that pull it into a curve, in order
+    /// from the tail to the head; with none it is straight. See `arrow_pieces`.
+    Arrow { a: P, b: P, color: Color32, width: f32, bend: Vec<P> },
     /// A rectangle, an oval, a censor block and a picture lie between `a` and `b` and are
     /// turned by `angle` degrees, clockwise, about the middle between the two.
     Rect { a: P, b: P, color: Color32, width: f32, fill: Color32, angle: f32 },
@@ -655,7 +657,10 @@ impl Shape {
         }
         let r = match self {
             Shape::Pen { pts, width, .. } | Shape::Highlight { pts, width, .. } | Shape::Heal { pts, width } => pts_bounds(pts, width / 2.0),
-            Shape::Line { a, b, width, .. } | Shape::Arrow { a, b, width, .. } => pts_bounds(&[*a, *b], width * 2.0),
+            Shape::Line { a, b, width, .. } => pts_bounds(&[*a, *b], width * 2.0),
+            // the curve never leaves the points that pull it, and so the handles on them stay
+            // inside the frame too
+            Shape::Arrow { a, b, width, bend, .. } => pts_bounds(&[&[*a][..], bend, &[*b]].concat(), width * 2.0),
             Shape::Rect { a, b, width, .. } | Shape::Oval { a, b, width, .. } => pts_bounds(&[*a, *b], width / 2.0),
             Shape::Censor { a, b, .. } | Shape::Image { a, b, .. } => pts_bounds(&[*a, *b], 0.0),
             Shape::Text { pos, text, size, font, area, .. } => {
@@ -697,6 +702,15 @@ impl Shape {
     /// Whether the point `p` is on the shape or within `tol` of it. A turned shape is caught
     /// by its turned frame, not by the upright room around it.
     pub fn hit(&self, p: P, tol: f32) -> bool {
+        // an arrow is caught along its line and its head, not anywhere in its frame, which a
+        // slanted or a bent arrow leaves mostly empty
+        if let Shape::Arrow { a, b, width, bend, .. } = self {
+            let reach = tol + width / 2.0;
+            let line = arrow_line(*a, bend, *b);
+            let (l, r) = arrow_head(*a, bend, *b, *width);
+            let near = |s: &[P]| s.windows(2).any(|w| to_segment(p, w[0], w[1]) <= reach);
+            return near(&line) || near(&[l, *b, r]);
+        }
         let (b, angle) = self.frame();
         let p = turned(p, middle(b), -angle);
         p[0] >= b[0] - tol && p[0] <= b[2] + tol && p[1] >= b[1] - tol && p[1] <= b[3] + tol
@@ -709,8 +723,12 @@ impl Shape {
         };
         match self {
             Shape::Pen { pts, .. } | Shape::Highlight { pts, .. } | Shape::Heal { pts, .. } => pts.iter_mut().for_each(mv),
+            Shape::Arrow { a, b, bend, .. } => {
+                mv(a);
+                mv(b);
+                bend.iter_mut().for_each(mv);
+            }
             Shape::Line { a, b, .. }
-            | Shape::Arrow { a, b, .. }
             | Shape::Rect { a, b, .. }
             | Shape::Oval { a, b, .. }
             | Shape::Censor { a, b, .. }
@@ -746,8 +764,12 @@ impl Shape {
         let ap = |p: &mut P| *p = f(*p);
         match self {
             Shape::Pen { pts, .. } | Shape::Highlight { pts, .. } | Shape::Heal { pts, .. } => pts.iter_mut().for_each(ap),
+            Shape::Arrow { a, b, bend, .. } => {
+                ap(a);
+                ap(b);
+                bend.iter_mut().for_each(ap);
+            }
             Shape::Line { a, b, .. }
-            | Shape::Arrow { a, b, .. }
             | Shape::Rect { a, b, .. }
             | Shape::Oval { a, b, .. }
             | Shape::Censor { a, b, .. } => {
@@ -1259,9 +1281,14 @@ pub fn turn_shape(orig: &Shape, p: P, steps: bool) -> Option<(Shape, f32)> {
     let mut shape = orig.clone();
     match &mut shape {
         Shape::Pen { pts, .. } | Shape::Highlight { pts, .. } | Shape::Heal { pts, .. } => pts.iter_mut().for_each(|q| *q = turned(*q, c, a)),
-        Shape::Line { a: from, b: to, .. } | Shape::Arrow { a: from, b: to, .. } => {
+        Shape::Line { a: from, b: to, .. } => {
             *from = turned(*from, c, a);
             *to = turned(*to, c, a);
+        }
+        Shape::Arrow { a: from, b: to, bend, .. } => {
+            *from = turned(*from, c, a);
+            *to = turned(*to, c, a);
+            bend.iter_mut().for_each(|q| *q = turned(*q, c, a));
         }
         other => {
             if let Some(angle) = other.angle_mut() {
@@ -1582,6 +1609,70 @@ pub fn number_text_color(fill: Color32, color: Color32) -> Color32 {
     color
 }
 
+/// The curves an arrow bent by `bend` is made of, each from its start through the point that
+/// pulls it to its end. The points pull the curve as the points off the outline of a TrueType
+/// letter do: the curve starts at `a` and ends at `b`, and between two neighbouring points it
+/// passes through the middle of them, so it never breaks into a corner. A straight arrow has
+/// none.
+pub fn arrow_pieces(a: P, bend: &[P], b: P) -> Vec<[P; 3]> {
+    let mid = |p: P, q: P| [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0];
+    let mut out = Vec::with_capacity(bend.len());
+    let mut from = a;
+    for (i, c) in bend.iter().enumerate() {
+        let to = bend.get(i + 1).map(|n| mid(*c, *n)).unwrap_or(b);
+        out.push([from, *c, to]);
+        from = to;
+    }
+    out
+}
+
+/// The line of an arrow from its tail to its head as short straight steps: the two ends of
+/// a straight arrow, many points along a bent one.
+pub fn arrow_line(a: P, bend: &[P], b: P) -> Vec<P> {
+    const STEPS: usize = 24;
+    let mut out = vec![a];
+    if bend.is_empty() {
+        out.push(b);
+    }
+    for [s, c, e] in arrow_pieces(a, bend, b) {
+        for k in 1..=STEPS {
+            let t = k as f32 / STEPS as f32;
+            let u = 1.0 - t;
+            out.push([u * u * s[0] + 2.0 * u * t * c[0] + t * t * e[0], u * u * s[1] + 2.0 * u * t * c[1] + t * t * e[1]]);
+        }
+    }
+    out
+}
+
+/// The free ends of the two strokes of an arrow's head. The head points the way the line
+/// runs into `b`, and is no longer than nearly half of the last piece of the line, so that a
+/// short arrow is still more line than head.
+pub fn arrow_head(a: P, bend: &[P], b: P, width: f32) -> (P, P) {
+    let len = |p: P, q: P| (q[0] - p[0]).hypot(q[1] - p[1]);
+    // the line comes into the head from the last point that pulls it, or from the tail; a
+    // point lying on the head itself shows no way, and the one before it is taken
+    let from = bend.iter().rev().copied().find(|p| len(*p, b) > 0.001).unwrap_or(a);
+    let last = match arrow_pieces(a, bend, b).last() {
+        Some(piece) => arrow_line(piece[0], &[piece[1]], piece[2]).windows(2).map(|w| len(w[0], w[1])).sum(),
+        None => len(a, b),
+    };
+    let head = (width * 4.5).min(last.max(0.001) * 0.45);
+    let ang = (b[1] - from[1]).atan2(b[0] - from[0]);
+    let end = |s: f32| {
+        let ha = ang + std::f32::consts::PI - s * 0.52;
+        [b[0] + head * ha.cos(), b[1] + head * ha.sin()]
+    };
+    (end(-1.0), end(1.0))
+}
+
+/// How far the point `p` is from the straight piece between `a` and `b`.
+fn to_segment(p: P, a: P, b: P) -> f32 {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let l2 = dx * dx + dy * dy;
+    let t = if l2 > 0.0 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+    (p[0] - a[0] - t * dx).hypot(p[1] - a[1] - t * dy)
+}
+
 pub fn draw_shape(pm: &mut sk::Pixmap, shape: &Shape, number: usize) {
     let t = sk::Transform::identity();
     match shape {
@@ -1608,19 +1699,18 @@ pub fn draw_shape(pm: &mut sk::Pixmap, shape: &Shape, number: usize) {
                 pm.stroke_path(&path, &paint_of(*color), &st, t, None);
             }
         }
-        Shape::Arrow { a, b, color, width } => {
-            let dx = b[0] - a[0];
-            let dy = b[1] - a[1];
-            let len = (dx * dx + dy * dy).sqrt().max(0.001);
-            let head = (width * 4.5).min(len * 0.45);
-            let ang = dy.atan2(dx);
+        Shape::Arrow { a, b, color, width, bend } => {
             let mut pb = sk::PathBuilder::new();
             pb.move_to(a[0], a[1]);
-            pb.line_to(b[0], b[1]);
-            for s in [-1.0f32, 1.0] {
-                let ha = ang + std::f32::consts::PI - s * 0.52;
+            if bend.is_empty() {
+                pb.line_to(b[0], b[1]);
+            }
+            for [_, c, e] in arrow_pieces(*a, bend, *b) {
+                pb.quad_to(c[0], c[1], e[0], e[1]);
+            }
+            for h in <[P; 2]>::from(arrow_head(*a, bend, *b, *width)) {
                 pb.move_to(b[0], b[1]);
-                pb.line_to(b[0] + head * ha.cos(), b[1] + head * ha.sin());
+                pb.line_to(h[0], h[1]);
             }
             if let Some(path) = pb.finish() {
                 let st = sk::Stroke { width: *width, line_cap: sk::LineCap::Round, line_join: sk::LineJoin::Round, ..Default::default() };
@@ -2542,7 +2632,7 @@ mod tests {
         let shapes = vec![
             Shape::Rect { a: [0.0, 0.0], b: [200.0, 200.0], color: red, width: 4.0, fill: red, angle: 0.0 },
             marker(40.0),
-            Shape::Arrow { a: [100.0, 300.0], b: [220.0, 340.0], color: red, width: 6.0 },
+            Shape::Arrow { a: [100.0, 300.0], b: [220.0, 340.0], color: red, width: 6.0, bend: vec![] },
             marker(120.0),
             Shape::Censor { a: [20.0, 20.0], b: [80.0, 80.0], block: 8.0, angle: 0.0 },
         ];
@@ -2565,7 +2655,7 @@ mod tests {
 
     #[test]
     fn a_picture_back_from_the_clipboard_is_known_by_its_solid_parts() {
-        let shapes = vec![Shape::Arrow { a: [10.0, 10.0], b: [120.0, 60.0], color: Color32::from_rgb(0xe0, 0x1b, 0x24), width: 6.0 }];
+        let shapes = vec![Shape::Arrow { a: [10.0, 10.0], b: [120.0, 60.0], color: Color32::from_rgb(0xe0, 0x1b, 0x24), width: 6.0, bend: vec![] }];
         let ours = object_picture(&shapes, 0, Color32::WHITE).unwrap();
         let (w, h) = (ours.width() as usize, ours.height() as usize);
         assert!(same_picture(&ours, w, h, ours.as_raw()));
@@ -3822,6 +3912,98 @@ mod tests {
         assert_ne!(on(1.0, 5.0), on(1.0, -5.0));
     }
 
+    fn bent(bend: Vec<P>) -> Shape {
+        Shape::Arrow { a: [100.0, 300.0], b: [400.0, 100.0], color: Color32::BLACK, width: 4.0, bend }
+    }
+
+    #[test]
+    fn a_bent_arrow_runs_from_its_tail_through_the_middles_of_its_points_to_its_head() {
+        let (a, b) = ([100.0, 300.0], [400.0, 100.0]);
+        let bend = [[150.0, 100.0], [250.0, 300.0], [350.0, 250.0]];
+        let pieces = arrow_pieces(a, &bend, b);
+        assert_eq!(pieces.len(), 3);
+        assert!(close(pieces[0][0], a) && close(pieces[2][2], b));
+        // each piece ends where the next starts, half way between two points
+        assert!(close(pieces[0][2], [200.0, 200.0]) && close(pieces[1][0], [200.0, 200.0]));
+        assert!(close(pieces[1][2], [300.0, 275.0]) && close(pieces[2][0], [300.0, 275.0]));
+        let line = arrow_line(a, &bend, b);
+        assert!(close(line[0], a) && close(*line.last().unwrap(), b));
+        assert!(line.iter().any(|p| close(*p, [200.0, 200.0])) && line.iter().any(|p| close(*p, [300.0, 275.0])));
+        // with one point the curve goes half way to it: through the middle of the middles
+        let one = arrow_line(a, &[[250.0, 0.0]], b);
+        assert!(one.iter().any(|p| close(*p, [250.0, 100.0])), "{one:?}");
+        // the head points along the curve as it comes in, from the last point to the head
+        let (l, r) = arrow_head(a, &bend, b, 4.0);
+        let tip = [(l[0] + r[0]) / 2.0 - b[0], (l[1] + r[1]) / 2.0 - b[1]];
+        let back = [350.0 - b[0], 250.0 - b[1]];
+        assert!((tip[0] * back[1] - tip[1] * back[0]).abs() < 0.01 && tip[0] * back[0] + tip[1] * back[1] > 0.0);
+        // a point lying on the head itself shows no way: the one before it does
+        assert_eq!(arrow_head(a, &[[350.0, 250.0], b], b, 4.0), arrow_head(a, &[[350.0, 250.0]], b, 4.0));
+    }
+
+    #[test]
+    fn a_straight_arrow_is_drawn_as_it_was_before_arrows_could_bend() {
+        let (a, b, width) = ([10.0, 10.0], [120.0, 60.0], 6.0);
+        let mut drawn = sk::Pixmap::new(140, 80).unwrap();
+        draw_shape(&mut drawn, &Shape::Arrow { a, b, color: Color32::RED, width, bend: vec![] }, 0);
+        // the arrow as it was drawn before
+        let mut was = sk::Pixmap::new(140, 80).unwrap();
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let head = (width * 4.5).min((dx * dx + dy * dy).sqrt().max(0.001) * 0.45);
+        let ang = dy.atan2(dx);
+        let mut pb = sk::PathBuilder::new();
+        pb.move_to(a[0], a[1]);
+        pb.line_to(b[0], b[1]);
+        for s in [-1.0f32, 1.0] {
+            let ha = ang + std::f32::consts::PI - s * 0.52;
+            pb.move_to(b[0], b[1]);
+            pb.line_to(b[0] + head * ha.cos(), b[1] + head * ha.sin());
+        }
+        let st = sk::Stroke { width, line_cap: sk::LineCap::Round, line_join: sk::LineJoin::Round, ..Default::default() };
+        was.stroke_path(&pb.finish().unwrap(), &paint_of(Color32::RED), &st, sk::Transform::identity(), None);
+        assert!(drawn.data() == was.data());
+    }
+
+    #[test]
+    fn an_arrow_is_caught_on_its_curve_and_not_in_the_empty_room_around_it() {
+        let arrow = bent(vec![[250.0, 0.0]]);
+        // on the curve, half way along it
+        assert!(arrow.hit([250.0, 100.0], 3.0));
+        // on the head
+        assert!(arrow.hit([395.0, 103.0], 3.0));
+        // inside the frame, but nowhere near the line
+        assert!(!arrow.hit([150.0, 120.0], 3.0) && !arrow.hit([380.0, 280.0], 3.0));
+        // a straight one too: along its line, not in the corners of its frame
+        let straight = bent(vec![]);
+        assert!(straight.hit([250.0, 200.0], 3.0) && !straight.hit([120.0, 120.0], 3.0));
+    }
+
+    #[test]
+    fn moving_and_turning_a_bent_arrow_moves_its_points_too() {
+        let mut arrow = bent(vec![[250.0, 0.0], [300.0, 250.0]]);
+        arrow.translate([10.0, -5.0]);
+        let Shape::Arrow { bend, .. } = &arrow else { unreachable!() };
+        assert_eq!(bend, &vec![[260.0, -5.0], [310.0, 245.0]]);
+        // the frame holds the points that pull it, so the handles stay inside it
+        assert_eq!(arrow.frame().0, [110.0 - 8.0, -5.0 - 8.0, 410.0 + 8.0, 295.0 + 8.0]);
+        // turned by half a turn about its middle, every point goes round it
+        let c = middle(arrow.frame().0);
+        let (t, _) = turn_shape(&arrow, [c[0], c[1] + 100.0], false).unwrap();
+        let Shape::Arrow { a, b, bend, .. } = &t else { unreachable!() };
+        let back = |p: P| [2.0 * c[0] - p[0], 2.0 * c[1] - p[1]];
+        assert!(close(*a, back([110.0, 295.0])) && close(*b, back([410.0, 95.0])));
+        assert!(close(bend[0], back([260.0, -5.0])) && close(bend[1], back([310.0, 245.0])));
+        // a quarter turn of the whole sheet takes them along
+        let mut shapes = vec![bent(vec![[250.0, 0.0]])];
+        turn_shapes(&mut shapes, true, 500.0, 400.0);
+        let Shape::Arrow { a, bend, .. } = &shapes[0] else { unreachable!() };
+        assert!(close(*a, [100.0, 100.0]) && close(bend[0], [400.0, 250.0]));
+        // pulling an end moves only that end
+        let mut arrow = bent(vec![[250.0, 0.0]]);
+        resize_ends(&mut arrow, true, [450.0, 150.0]);
+        assert_eq!(arrow, Shape::Arrow { a: [100.0, 300.0], b: [450.0, 150.0], color: Color32::BLACK, width: 4.0, bend: vec![[250.0, 0.0]] });
+    }
+
     #[test]
     fn strokes_and_lines_are_turned_by_moving_their_points() {
         // a line from left to right, turned a quarter about its middle, runs from top to bottom
@@ -3830,7 +4012,7 @@ mod tests {
         let Shape::Line { a, b, .. } = down else { unreachable!() };
         assert!(shown == 90.0 && close(a, [200.0, 100.0]) && close(b, [200.0, 300.0]), "{a:?} {b:?}");
         // an arrow keeps its length and its middle at any angle
-        let arrow = Shape::Arrow { a: [100.0, 200.0], b: [300.0, 240.0], color: Color32::BLACK, width: 4.0 };
+        let arrow = Shape::Arrow { a: [100.0, 200.0], b: [300.0, 240.0], color: Color32::BLACK, width: 4.0, bend: vec![] };
         for to in [[250.0, 100.0], [100.0, 300.0], [50.0, 220.0]] {
             let (t, _) = turn_shape(&arrow, to, false).unwrap();
             let Shape::Arrow { a, b, .. } = t else { unreachable!() };
