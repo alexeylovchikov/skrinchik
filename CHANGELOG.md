@@ -1,6 +1,14 @@
 # Changelog
 
-<!-- last-commit: e6e935008a944897d3f40ab93bd5c506f99529cc -->
+<!-- last-commit: 368162608ab6a2270f31295b4d0c39949fedeaf6 -->
+
+## 0.15.0 — 2026-12-09
+
+### New
+- A part of a recording played faster or slower now keeps its sound, at its pace and in its own tone: a voice at 2× speaks twice as fast but not higher. This holds both while it plays in Skrinchik and in the saved file; before, such a part was silent.
+- **The sound of a recording has a lane of its own** on the time line, under the parts. With a piece of the sound chosen, the scissors (`S`) cut the sound in two apart from the pictures; `M` or the bin mutes a piece and the pictures stay. The cuts between pieces are dragged along the lane, and the sound fades out and in around a muted piece, so no click is heard.
+- The speaker button in the row under the time line opens a list: **Mute This Piece**, **Cut the Sound in Two Here** and **No Sound in the Whole Recording**, which saves the recording without any sound.
+- **Voice-over**: **Record a New Voice Over This Piece** in the speaker list, or `V`, records a new voice from the microphone in place of the sound of a piece. After a count of three the piece plays without its sound while you speak; `Space` stops early and `Esc` gives it up. The new voice is heard in the window and in the saved file, stays with its pictures when they are cut or played at another pace, and **Remove the New Voice** or `Ctrl+Z` brings the recorded sound back.
 
 ## 0.14.0 — 2026-12-09
 
