@@ -15,7 +15,7 @@
 //! is never changed.
 
 use crate::codec;
-use crate::cuts::{Follow, Followed, Part, Parts, RATES, Steps, ZOOMS};
+use crate::cuts::{Follow, Followed, Hush, Part, Parts, RATES, Steps, ZOOMS};
 use crate::follow::{LIGHT, Scene, Trail, light_radius};
 use crate::history;
 use crate::i18n::{tr, trf};
@@ -68,11 +68,13 @@ pub struct State {
 }
 
 /// What is done to a recording: the parts of it that are kept and how fast each is played,
-/// what is drawn over it, and the frame that is kept of its pictures.
+/// what is drawn over it, the frame that is kept of its pictures, and which of its sound is
+/// muted.
 #[derive(Clone)]
 struct Edit {
     parts: Parts,
     notes: Notes,
+    hush: Hush,
     /// The left and top edge of the frame, how wide and how high it is; None is all of the
     /// picture.
     crop: Option<[u32; 4]>,
@@ -82,7 +84,7 @@ impl Edit {
     /// The same parts at the same pace, the same notes at the same times in the same rows,
     /// the same frame.
     fn same(&self, other: &Edit) -> bool {
-        self.parts == other.parts && self.notes == other.notes && self.crop == other.crop
+        self.parts == other.parts && self.notes == other.notes && self.crop == other.crop && self.hush == other.hush
     }
 
     /// What is done to a recording with pictures `size` large that is `length` long, as its
@@ -103,7 +105,11 @@ impl Edit {
         let crop = self.crop.map_or("null".to_string(), |c| format!("[{},{},{},{}]", c[0], c[1], c[2], c[3]));
         // for each part, whether a light is shone on the pointer and how large it is shown
         let follow: Vec<String> = (0..self.parts.list().len()).map(|i| self.parts.follow(i)).map(|f| format!("[{},{}]", f.light as u8, f.zoom)).collect();
-        format!("{{\"size\":[{},{}],\"length\":{length},\"parts\":[{}],\"follow\":[{}],\"crop\":{crop},\n\"notes\":[\n{}\n]}}", size[0], size[1], parts.join(","), follow.join(","), notes.join(",\n"))
+        // where the sound is cut in pieces, which of them are muted, and whether all of it is
+        let cuts: Vec<String> = self.hush.cuts().iter().map(|c| c.to_string()).collect();
+        let muted: Vec<&str> = self.hush.pieces().iter().map(|p| if p.1 { "1" } else { "0" }).collect();
+        let sound = format!("{{\"cuts\":[{}],\"muted\":[{}],\"off\":{}}}", cuts.join(","), muted.join(","), self.hush.off() as u8);
+        format!("{{\"size\":[{},{}],\"length\":{length},\"parts\":[{}],\"follow\":[{}],\"crop\":{crop},\"sound\":{sound},\n\"notes\":[\n{}\n]}}", size[0], size[1], parts.join(","), follow.join(","), notes.join(",\n"))
     }
 
     /// What a project says was done to its recording, if that is a recording with pictures
@@ -149,7 +155,21 @@ impl Edit {
                 parts.set_follow(i, Follow { light: f[0] == 1, zoom: f[1] as u32 });
             }
         }
-        Some(Edit { parts, notes: Notes::kept(length, least, notes.collect::<Option<_>>()?)?, crop })
+        // a project written before the sound had a lane of its own says nothing of it
+        let hush = match j.get("sound") {
+            None => Hush::whole(length, least),
+            Some(sound) => {
+                let cuts = sound.get("cuts")?.items().iter().map(|c| whole(Some(c))).collect::<Option<Vec<u64>>>()?;
+                let flag = |v: Option<&Json>| match whole(v)? {
+                    0 => Some(false),
+                    1 => Some(true),
+                    _ => None,
+                };
+                let muted = sound.get("muted")?.items().iter().map(|m| flag(Some(m))).collect::<Option<Vec<bool>>>()?;
+                Hush::kept(length, least, &cuts, &muted, flag(sound.get("off"))?)?
+            }
+        };
+        Some(Edit { parts, notes: Notes::kept(length, least, notes.collect::<Option<_>>()?)?, crop, hush })
     }
 }
 
@@ -179,13 +199,24 @@ enum Ask {
     Crop,
     Speed,
     Pointer,
+    Sound,
 }
 
-/// What is chosen on the time line: a note by its number, or a part by its place.
+/// What is chosen on the time line: a note by its number, a part or a piece of the sound
+/// by its place.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Pick {
     Note(u64),
     Part(usize),
+    Sound(usize),
+}
+
+/// A lane of the time line: a row of notes, the parts that are kept, or the sound.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Lane {
+    Row(usize),
+    Parts,
+    Sound,
 }
 
 struct Showing {
@@ -452,6 +483,8 @@ const NOTE: Color32 = Color32::from_rgb(0x3a, 0x86, 0xe0);
 const NOTE_PICKED: Color32 = Color32::from_rgb(0x5a, 0xa2, 0xf2);
 /// The wave of the sound where it is heard in what is saved.
 const SOUND: Color32 = Color32::from_rgb(0xa0, 0x84, 0xf0);
+/// The ground of a piece of the sound that is muted.
+const MUTED: Color32 = Color32::from_rgb(0x2c, 0x24, 0x2a);
 
 /// `0:03.2`, or `1:02:03.2` from an hour on: a time to the tenth of a second.
 /// A pace in words: `2×`, `0.5×`.
@@ -527,6 +560,9 @@ pub enum Event {
     /// The list of what can be made of the mouse pointer in a part is asked for: its bottom
     /// left corner belongs here.
     PointerMenu(Pos2),
+    /// The list of what can be done to the sound is asked for: its bottom left corner
+    /// belongs here.
+    SoundMenu(Pos2),
     /// The frame of the pictures is to be set, or, while it is being set, left as it was.
     Crop,
     /// What is left of the recording is to be written to a file, as a recording or as the
@@ -542,7 +578,7 @@ impl Showing {
         let length = player.as_ref().map_or(pretend.1, |p| p.whole());
         // no part and no note is shorter than a tenth of a second, or than one picture
         let least = (scale / 10).max(grid);
-        let edit = Edit { parts: Parts::whole(length, least), notes: Notes::new(length, least), crop: None };
+        let edit = Edit { parts: Parts::whole(length, least), notes: Notes::new(length, least), crop: None, hush: Hush::whole(length, least) };
         let trail = player.as_ref().and_then(|p| p.trail());
         let wave = player.as_ref().and_then(|p| p.wave());
         let weight = player.as_ref().and_then(|_| std::fs::metadata(&path).ok()).map_or(0, |m| m.len());
@@ -614,7 +650,7 @@ impl Showing {
     /// out of its pictures.
     #[cfg(test)]
     fn changed(&self) -> bool {
-        self.edit.parts.cuts() || !self.edit.parts.pace().is_empty() || !self.edit.notes.is_empty() || self.edit.crop.is_some() || !self.followed().is_empty()
+        self.edit.parts.cuts() || !self.edit.parts.pace().is_empty() || !self.edit.notes.is_empty() || self.edit.crop.is_some() || !self.followed().is_empty() || self.edit.hush.hushes()
     }
 
     /// The parts in which something is made of the mouse pointer; none in a recording that
@@ -632,6 +668,28 @@ impl Showing {
         }
     }
 
+    /// The piece of the sound that the button of the sound mutes: the one that is chosen, or
+    /// else the one the recording stands in. None in a recording without sound.
+    fn heard_piece(&self) -> Option<usize> {
+        self.wave.as_ref()?;
+        match self.picked {
+            Some(Pick::Sound(i)) => Some(i),
+            _ => self.edit.hush.at(self.seen()),
+        }
+    }
+
+    /// Does something to the sound, as one step that can be gone back on, if it changes it.
+    fn hush(&mut self, change: impl FnOnce(&mut Hush) -> bool) {
+        if self.saving.is_some() || self.wave.is_none() {
+            return;
+        }
+        let before = self.edit.clone();
+        if change(&mut self.edit.hush) {
+            self.steps.remember(before);
+            self.begun = None;
+        }
+    }
+
     /// `project.json` of the recording as it is now.
     fn manifest(&self) -> String {
         let name = self.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -641,7 +699,8 @@ impl Showing {
     /// How the pictures and their times are changed on the way to a file: the frame, the
     /// pace of the parts, and `size` if they are made smaller.
     fn change(&self, size: Option<[usize; 2]>) -> Change {
-        Change { crop: self.edit.crop.map(|c| c.map(|v| v as usize)), size, pace: self.edit.parts.pace(), follow: self.followed() }
+        let crop = self.edit.crop.map(|c| c.map(|v| v as usize));
+        Change { crop, size, pace: self.edit.parts.pace(), follow: self.followed(), quiet: self.edit.hush.quiet(), silent: self.edit.hush.off() }
     }
 }
 
@@ -878,6 +937,39 @@ impl State {
         if sh.edit.parts.set_follow(i, Follow { light, zoom }) {
             sh.steps.remember(before);
             sh.begun = None;
+        }
+    }
+
+    /// Whether the piece of the sound that is chosen, or else the one the recording stands
+    /// in, is muted, and whether the whole sound is off. None in a recording without sound.
+    pub fn sound(&self) -> Option<(bool, bool)> {
+        let sh = self.showing.as_ref()?;
+        sh.heard_piece().map(|i| (sh.edit.hush.muted(i), sh.edit.hush.off()))
+    }
+
+    /// Mutes that piece, or lets it be heard again.
+    pub fn set_muted(&mut self, muted: bool) {
+        let Some(sh) = self.showing.as_mut() else { return };
+        let Some(i) = sh.heard_piece() else { return };
+        sh.hush(|h| h.set_muted(i, muted));
+    }
+
+    /// Cuts the sound in two where the recording stands, apart from the parts of the
+    /// pictures: the half from there on is chosen.
+    pub fn split_sound(&mut self) {
+        let Some(sh) = self.showing.as_mut() else { return };
+        let at = sh.snap(sh.times().0);
+        sh.hush(|h| h.split(at));
+        if sh.edit.hush.cuts().contains(&at) {
+            let i = sh.edit.hush.at(at);
+            sh.pick(i.map(Pick::Sound));
+        }
+    }
+
+    /// Turns the sound of the whole recording off, or on again.
+    pub fn set_sound_off(&mut self, off: bool) {
+        if let Some(sh) = self.showing.as_mut() {
+            sh.hush(|h| h.set_off(off));
         }
     }
 
@@ -1120,6 +1212,7 @@ impl State {
             "crop" => Some(Ask::Crop),
             "speed" => Some(Ask::Speed),
             "pointer" => Some(Ask::Pointer),
+            "sound-menu" => Some(Ask::Sound),
             _ => None,
         };
         if what == "pointer" {
@@ -1147,14 +1240,21 @@ impl State {
             sh.edit.parts.set_rate(2, 50);
             sh.picked = Some(Pick::Part(1));
         }
-        if what == "sound" {
-            // a recording with sound, a part of it cut out and the end played faster
+        if matches!(what, "sound" | "sound-menu") {
+            // a recording with sound, a part of it cut out and the end played faster, and
+            // its sound cut in three pieces of its own, the middle one muted and chosen
             sh.wave = Some(Wave::pretend(83 * second, second));
             for at in [22 * second, 31 * second, 64 * second] {
                 sh.edit.parts.split(at);
             }
             sh.edit.parts.remove(1);
             sh.edit.parts.set_rate(2, 200);
+            for at in [40 * second, 49 * second] {
+                sh.edit.hush.split(at);
+            }
+            sh.edit.hush.set_muted(1, true);
+            sh.picked = Some(Pick::Sound(1));
+            sh.pretend.0 = 44 * second;
         }
         if matches!(what, "trim" | "saving") {
             for at in [9 * second + 8100, 22 * second, 31 * second, 58 * second] {
@@ -1395,7 +1495,7 @@ impl State {
         let (mut toggle, mut go): (bool, Option<u64>) = (false, None);
         let (mut step, mut escape, mut save) = (0i64, false, false);
         let (mut split, mut remove, mut undo, mut redo) = (false, false, false, false);
-        let (mut start_here, mut end_here) = (false, false);
+        let (mut start_here, mut end_here, mut mute) = (false, false, false);
         // while the frame of the pictures is being set, the keys are the editor's
         let framing = sh.framing;
         if !ctx.text_edit_focused() && !framing && !self.under {
@@ -1429,6 +1529,7 @@ impl State {
                 remove = i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace);
                 start_here = i.consume_key(plain, Key::I);
                 end_here = i.consume_key(plain, Key::O);
+                mute = i.consume_key(plain, Key::M);
             });
         }
         // Esc gives up what was begun last: the writing, the choice of a part, the watching.
@@ -1602,18 +1703,44 @@ impl State {
             }
             // the sound: a bar for every few points of the line, as tall as the sound there
             // is loud at its loudest, standing on the middle of its lane
+            // The sound is cut in pieces of its own: a muted one lies darker in its lane, with
+            // its wave low and grey, and the chosen one has a frame
             if let Some(wave) = &sh.wave {
                 painter.rect_filled(heard_lane, CornerRadius::same(8), Color32::from_rgb(0x1a, 0x1a, 0x1d));
+                let hush = &sh.edit.hush;
+                for (i, ((from, to), muted)) in hush.pieces().into_iter().enumerate() {
+                    let r = Rect::from_min_max(pos2(x_of(from), heard_lane.top()), pos2(x_of(to), heard_lane.bottom()));
+                    if muted || hush.off() {
+                        painter.rect_filled(r.shrink2(vec2(1.0, 1.0)), CornerRadius::same(7), MUTED);
+                    }
+                    if sh.picked == Some(Pick::Sound(i)) {
+                        painter.rect_stroke(r.shrink2(vec2(1.0, 1.0)), CornerRadius::same(7), Stroke::new(2.0, TEXT), StrokeKind::Inside);
+                    }
+                }
                 const COLUMN: f32 = 3.0;
                 let (a, b) = (x_of(0).max(line.left()), x_of(length).min(line.right()));
                 let columns = ((b - a) / COLUMN).floor().max(0.0) as usize;
                 let edges: Vec<u64> = (0..=columns).map(|i| time_of(a + i as f32 * COLUMN)).collect();
                 for (i, tall) in wave.heights(&edges).into_iter().enumerate() {
                     let middle = time_of(a + (i as f32 + 0.5) * COLUMN);
-                    // what is cut out is not heard in what is saved
+                    // what is cut out is not heard in what is saved, and what is muted is not
                     let kept = sh.edit.parts.at(middle).is_some();
-                    let size = vec2(2.0, (tall * (heard_lane.height() - 8.0)).max(1.0));
-                    painter.rect_filled(Rect::from_center_size(pos2(a + (i as f32 + 0.5) * COLUMN, heard_lane.center().y), size), CornerRadius::ZERO, if kept { SOUND } else { SWITCH_OFF });
+                    let muted = hush.off() || hush.at(middle).is_some_and(|i| hush.muted(i));
+                    let tall = (tall * (heard_lane.height() - 8.0)) * if muted { 0.25 } else { 1.0 };
+                    let colour = if muted { SWITCH_OFF.gamma_multiply(0.6) } else if kept { SOUND } else { SWITCH_OFF };
+                    painter.rect_filled(Rect::from_center_size(pos2(a + (i as f32 + 0.5) * COLUMN, heard_lane.center().y), vec2(2.0, tall.max(1.0))), CornerRadius::ZERO, colour);
+                }
+                // the cuts, which can be dragged, and a sign on a muted piece where it has room
+                for &cut in hush.cuts() {
+                    let x = x_of(cut).round();
+                    painter.vline(x, heard_lane.y_range(), Stroke::new(2.0, Color32::from_rgb(0x25, 0x25, 0x29)));
+                    painter.rect_filled(Rect::from_center_size(pos2(x, heard_lane.center().y), vec2(4.0, 12.0)), CornerRadius::same(2), DIM);
+                }
+                for ((from, to), muted) in hush.pieces() {
+                    let (l, r) = (x_of(from).max(line.left()), x_of(to).min(line.right()));
+                    if (muted || hush.off()) && r - l > 34.0 {
+                        painter.text(pos2(l + 16.0, heard_lane.center().y), Align2::CENTER_CENTER, ic::SPEAKER_SLASH, icon_font(14.0), DIM);
+                    }
                 }
             }
             // where the recording stands
@@ -1629,24 +1756,31 @@ impl State {
             // the row of notes the pointer is in (or would be, above them all), the lane
             // of the parts (`None`), or neither: the times above them
             let row_at = |p: Pos2| ((drawn.bottom() - p.y) / row_h).floor().max(0.0) as usize;
-            let lane_at = |p: Pos2| -> Option<Option<usize>> {
-                // the times and the wave of the sound only send the recording somewhere
-                if p.y < drawn.top() || (heard && p.y > lane.bottom() + 2.0) {
+            let lane_at = |p: Pos2| -> Option<Lane> {
+                // the times only send the recording somewhere
+                if p.y < drawn.top() {
                     None
                 } else if p.y < drawn.bottom() + 2.5 {
-                    Some(Some(row_at(p).min(rows - 1)))
+                    Some(Lane::Row(row_at(p).min(rows - 1)))
+                } else if !heard || p.y <= lane.bottom() + 2.0 {
+                    Some(Lane::Parts)
                 } else {
-                    Some(None)
+                    Some(Lane::Sound)
                 }
             };
             let edge_at = |p: Pos2, edit: &Edit| -> Option<(Pick, bool)> {
                 let spans: Vec<(Pick, Part)> = match lane_at(p)? {
-                    Some(row) => edit.notes.list().iter().filter(|n| n.row == row).map(|n| (Pick::Note(n.id), n.span)).collect(),
-                    None => edit.parts.list().iter().enumerate().map(|(i, part)| (Pick::Part(i), *part)).collect(),
+                    Lane::Row(row) => edit.notes.list().iter().filter(|n| n.row == row).map(|n| (Pick::Note(n.id), n.span)).collect(),
+                    Lane::Parts => edit.parts.list().iter().enumerate().map(|(i, part)| (Pick::Part(i), *part)).collect(),
+                    Lane::Sound => edit.hush.pieces().iter().enumerate().map(|(i, piece)| (Pick::Sound(i), piece.0)).collect(),
                 };
                 let mut best: Option<(f32, Pick, bool)> = None;
                 for (what, (from, to)) in spans {
                     for (end, x) in [(false, x_of(from)), (true, x_of(to))] {
+                        // the sound starts and ends with the recording: only its cuts move
+                        if matches!(what, Pick::Sound(_)) && (if end { to == length } else { from == 0 }) {
+                            continue;
+                        }
                         let d = (p.x - x).abs();
                         // where two touch, the pointer's side says whose end it is
                         let mine = if end { p.x <= x } else { p.x >= x };
@@ -1657,7 +1791,12 @@ impl State {
                 }
                 best.map(|(_, what, end)| (what, end))
             };
-            let note_at = |p: Pos2, edit: &Edit| -> Option<u64> { lane_at(p).flatten().and_then(|row| edit.notes.at(row, time_of(p.x))) };
+            let note_at = |p: Pos2, edit: &Edit| -> Option<u64> {
+                match lane_at(p) {
+                    Some(Lane::Row(row)) => edit.notes.at(row, time_of(p.x)),
+                    _ => None,
+                }
+            };
             if !saving && sh.hold.is_none() {
                 if let Some(p) = resp.hover_pos() {
                     if edge_at(p, &sh.edit).is_some() {
@@ -1702,6 +1841,10 @@ impl State {
                                     sh.edit.notes.move_edge(id, *end, snap(under));
                                     sh.edit.notes.get(id).map_or((at, at + 1), |n| n.span)
                                 }
+                                Pick::Sound(i) => {
+                                    sh.edit.hush.move_edge(i, *end, snap(under));
+                                    sh.edit.hush.pieces().get(i).map_or((at, at + 1), |p| p.0)
+                                }
                             };
                             // the first picture of it, or the last, is the one to look at
                             if *end { to - 1 } else { from }
@@ -1742,15 +1885,17 @@ impl State {
             // the times above them only moves the recording, and what is chosen stays so
             if let Some((p, lane)) = resp.interact_pointer_pos().filter(|_| resp.clicked() && !saving).and_then(|p| Some((p, lane_at(p)?))) {
                 let what = match lane {
-                    Some(row) => sh.edit.notes.at(row, time_of(p.x)).map(Pick::Note),
-                    None => sh.edit.parts.at(time_of(p.x)).map(Pick::Part),
+                    Lane::Row(row) => sh.edit.notes.at(row, time_of(p.x)).map(Pick::Note),
+                    Lane::Parts => sh.edit.parts.at(time_of(p.x)).map(Pick::Part),
+                    Lane::Sound => sh.edit.hush.at(time_of(p.x)).map(Pick::Sound),
                 };
                 sh.pick(what);
             }
             // the bar under a line that is longer than its place: as long as the part of
             // the line that is in sight is of the whole, and where that part is in it
             if barred {
-                let track = Rect::from_min_max(pos2(line.left(), lane.bottom() + 5.0), pos2(line.right(), lane.bottom() + 11.0));
+                // under the lowest lane: that of the sound, where there is sound
+                let track = Rect::from_min_max(pos2(line.left(), line.bottom() + 5.0), pos2(line.right(), line.bottom() + 11.0));
                 let long = (track.width() / span.zoom as f32).max(28.0).min(track.width());
                 let free = (track.width() - long).max(1.0);
                 let at_x = track.left() + if span.room() > 0.0 { (span.from / span.room()) as f32 * free } else { 0.0 };
@@ -1800,18 +1945,39 @@ impl State {
             Some(Pick::Note(id)) => Some(id),
             _ => None,
         };
+        let piece = match sh.picked {
+            Some(Pick::Sound(i)) => Some(i),
+            _ => None,
+        };
         let in_note = note.filter(|id| sh.edit.notes.get(*id).is_some_and(|n| n.span.0 <= cut_at && cut_at < n.span.1));
         // while something is written they have nothing to do, and Cancel takes their place
         let mut tools_right = area.left();
         if !saving {
-            let tools = group(ui, area.left() + 12.0, 5);
+            // the sound has a button of its own, where there is sound
+            let tools = group(ui, area.left() + 12.0, if heard { 6 } else { 5 });
             tools_right = tools.right();
-            let can_split = !framing && in_note.map_or_else(|| sh.edit.parts.clone().split(cut_at), |id| sh.edit.notes.splits(id, cut_at));
+            let can_split = !framing
+                && match (in_note, piece) {
+                    (Some(id), _) => sh.edit.notes.splits(id, cut_at),
+                    (None, Some(_)) => sh.edit.hush.clone().split(cut_at),
+                    (None, None) => sh.edit.parts.clone().split(cut_at),
+                };
             if button(ui, pos2(tools.left() + 24.0, row_y), "video-split", ic::SCISSORS, can_split, tr("Cut in Two Here (S)")) {
                 split = true;
             }
-            let can_remove = !framing && sh.picked.is_some_and(|what| matches!(what, Pick::Note(_)) || sh.edit.parts.list().len() > 1);
-            let hint = if note.is_some() { tr("Remove the Note (Delete)") } else { tr("Take the Part Out (Delete)") };
+            let can_remove = !framing
+                && sh.picked.is_some_and(|what| match what {
+                    Pick::Note(_) => true,
+                    Pick::Part(_) => sh.edit.parts.list().len() > 1,
+                    Pick::Sound(i) => !sh.edit.hush.muted(i),
+                });
+            let hint = if note.is_some() {
+                tr("Remove the Note (Delete)")
+            } else if piece.is_some() {
+                tr("Mute the Piece of Sound (Delete)")
+            } else {
+                tr("Take the Part Out (Delete)")
+            };
             if button(ui, pos2(tools.left() + 58.0, row_y), "video-remove", ic::TRASH, can_remove, hint) {
                 remove = true;
             }
@@ -1841,6 +2007,16 @@ impl State {
             let on = follow.is_some_and(|f| f != Follow::default());
             if round_icon_button(ui, pointer, Id::new("video-pointer"), ic::CURSOR_CLICK, 18.0, on, None, follow.is_some() && !framing).on_hover_text(hint).clicked() || (sh.ask == Some(Ask::Pointer) && follow.is_some()) {
                 event = Some(Event::PointerMenu(pos2(tools.left(), tools.top() - 6.0)));
+            }
+            // which of the sound is heard: the piece that is chosen, or the one the recording
+            // stands in, muted or not, and the whole sound on or off
+            if heard {
+                let hushed = sh.edit.hush.off() || sh.heard_piece().is_some_and(|i| sh.edit.hush.muted(i));
+                let glyph = if hushed { ic::SPEAKER_SLASH } else { ic::SPEAKER_HIGH };
+                let at = Rect::from_center_size(pos2(tools.left() + 194.0, row_y), vec2(32.0, 32.0));
+                if round_icon_button(ui, at, Id::new("video-sound"), glyph, 18.0, sh.edit.hush.hushes(), None, !framing).on_hover_text(tr("Sound: Mute and Cut (M)")).clicked() || sh.ask == Some(Ask::Sound) {
+                    event = Some(Event::SoundMenu(pos2(tools.left(), tools.top() - 6.0)));
+                }
             }
             sh.ask = None;
         }
@@ -1903,17 +2079,35 @@ impl State {
 
         // what was asked for is done to the parts and the notes, then to the recording
         if !saving {
-            if split || remove || start_here || end_here {
+            let mute = mute && sh.wave.is_some();
+            if split || remove || start_here || end_here || mute {
                 let before = sh.edit.clone();
                 let mut done = false;
                 // a note that is cut in two stays chosen: it is the half from here on
                 let mut keep = false;
+                // and so does a piece of the sound
+                let sound = matches!(sh.picked, Some(Pick::Sound(_)));
                 if split {
                     match in_note {
                         Some(id) => keep = sh.edit.notes.split(id, cut_at),
+                        None if sound => {
+                            keep = sh.edit.hush.split(cut_at);
+                            if keep {
+                                sh.picked = sh.edit.hush.at(cut_at).map(Pick::Sound);
+                            }
+                        }
                         None => done |= sh.edit.parts.split(cut_at),
                     }
                     done |= keep;
+                }
+                // a piece of the sound is muted, or heard again: the one that is chosen, or
+                // else the one the recording stands in
+                if mute {
+                    if let Some(i) = sh.heard_piece() {
+                        let muted = sh.edit.hush.muted(i);
+                        done |= sh.edit.hush.set_muted(i, !muted);
+                        keep = true;
+                    }
                 }
                 if remove {
                     match sh.picked {
@@ -1924,6 +2118,11 @@ impl State {
                             }
                         }
                         Some(Pick::Part(i)) => done |= sh.edit.parts.remove(i),
+                        // the sound of a piece is taken out, and the pictures stay
+                        Some(Pick::Sound(i)) => {
+                            done |= sh.edit.hush.set_muted(i, true);
+                            keep = true;
+                        }
                         None => {}
                     }
                 }
@@ -1967,6 +2166,7 @@ impl State {
         }
         if let Some(player) = &sh.player {
             player.keep(&sh.edit.parts.merged(), &sh.edit.parts.pace());
+            player.hush(&sh.edit.hush.quiet());
             if (sh.hold.is_some() || sh.saving.is_some()) && playing {
                 player.pause();
             }
@@ -2286,6 +2486,8 @@ mod tests {
         assert!(sh.edit.parts.remove(1) && sh.edit.parts.set_rate(1, 200));
         assert!(sh.edit.parts.set_follow(0, Follow { light: true, zoom: 100 }) && sh.edit.parts.set_follow(2, Follow { light: false, zoom: 300 }));
         sh.edit.crop = framed(Some([10, 20, 301, 201]), sh.size);
+        // and the sound cut in three pieces, the middle one muted
+        assert!(sh.edit.hush.split(10 * PRETEND_SCALE) && sh.edit.hush.split(15 * PRETEND_SCALE) && sh.edit.hush.set_muted(1, true));
         let before = sh.edit.clone();
         // nothing while the pointer holds something on the time line
         sh.hold = Some(Hold::Place { playing: false });
@@ -2299,7 +2501,7 @@ mod tests {
         let (mut again, mut sheet) = window(0);
         assert!(again.restore(&kept));
         let sh = showing(&mut again);
-        assert!(sh.edit.parts == before.parts && sh.edit.crop == before.crop && !sh.steps.can_undo() && sh.changed());
+        assert!(sh.edit.parts == before.parts && sh.edit.crop == before.crop && sh.edit.hush == before.hush && !sh.steps.can_undo() && sh.changed());
         let of = |e: &Edit| e.notes.list().iter().map(|n| (n.span, n.row, n.shape.clone())).collect::<Vec<_>>();
         assert_eq!(of(&sh.edit), of(&before));
         // the halves of the first mark are one mark still: the second is the second
@@ -2318,7 +2520,13 @@ mod tests {
         assert!(older.restore(&old));
         let sh = showing(&mut older);
         assert!(sh.edit.parts.list() == before.parts.list() && sh.edit.parts.followed().is_empty() && sh.edit.parts.rate(1) == 200);
-        for damaged in [kept.replace("\"follow\":[[1,100],", "\"follow\":["), kept.replace("\"follow\":[[1,100]", "\"follow\":[[2,100]"), kept.replace("[0,300]", "[0,250]"), kept.replace("\"length\":", "\"length\":1"), kept.replace("\"size\":[", "\"size\":[1"), kept.replace("\"parts\":[[0,", "\"parts\":[[7,7,100],[0,"), kept.replace("\"t\":\"text\"", "\"t\":\"none\""), kept[..kept.len() / 2].to_string(), String::new()] {
+        // and one written before the sound had a lane of its own has all of it heard
+        let (mut older, _) = window(0);
+        let from = kept.find("\"sound\":").unwrap();
+        let old = format!("{}{}", &kept[..from], &kept[kept[from..].find("\n\"notes\"").unwrap() + from..]);
+        assert!(older.restore(&old));
+        assert!(!showing(&mut older).edit.hush.hushes());
+        for damaged in [kept.replace("\"follow\":[[1,100],", "\"follow\":["), kept.replace("\"follow\":[[1,100]", "\"follow\":[[2,100]"), kept.replace("[0,300]", "[0,250]"), kept.replace("\"length\":", "\"length\":1"), kept.replace("\"size\":[", "\"size\":[1"), kept.replace("\"parts\":[[0,", "\"parts\":[[7,7,100],[0,"), kept.replace("\"t\":\"text\"", "\"t\":\"none\""), kept.replace("\"muted\":[0,1,0]", "\"muted\":[0,1]"), kept.replace("\"off\":0", "\"off\":2"), kept[..kept.len() / 2].to_string(), String::new()] {
             assert!(!other.restore(&damaged), "{damaged}");
             assert!(!showing(&mut other).changed());
         }

@@ -72,6 +72,8 @@ struct State {
     parts: Vec<Part>,
     /// The stretches that are played at another pace than they were recorded at.
     pace: Vec<Paced>,
+    /// The stretches whose sound is muted, in units of the track.
+    quiet: Vec<Part>,
 }
 
 /// The part that playing is in at a time, or comes to next: none after the last one.
@@ -289,6 +291,16 @@ impl Player {
         self.shared.changed.notify_all();
     }
 
+    /// Mutes the sound of these stretches of the recording, in units of the track, from what
+    /// is heard next on; the pictures go on as they did.
+    pub fn hush(&self, quiet: &[Part]) {
+        let mut s = self.shared.lock();
+        if s.quiet != quiet {
+            s.quiet = quiet.to_vec();
+            self.shared.changed.notify_all();
+        }
+    }
+
     /// The step the times of the pictures are counted in: every picture comes at a whole
     /// number of these, in units of the track. A recording cut at such times has no picture
     /// left that is shown for a sliver of its time only.
@@ -481,6 +493,22 @@ pub(crate) struct Sound<'a> {
     at: i64,
     data: Vec<u8>,
     piece: Vec<f32>,
+    /// The stretches that are muted, in samples of the recording as `go` counts them.
+    quiet: Vec<(u64, u64)>,
+}
+
+/// How long the sound takes to fall silent before a muted stretch, and to come back after
+/// it, in samples: long enough not to be heard as a click.
+pub(crate) const FADE: u64 = sound::RATE * 6 / 1000;
+
+/// How loud the sound is kept at sample `at`, by the muted stretches `quiet`: nothing inside
+/// one, all of it further than `FADE` from them, and between the two near their edges.
+fn kept_at(quiet: &[(u64, u64)], at: i64) -> f32 {
+    quiet.iter().fold(1.0f32, |kept, &(a, b)| {
+        let (a, b) = (a as i64, b as i64);
+        let away = if at < a { a - at } else if at >= b { at - b + 1 } else { 0 };
+        kept.min((away as f32 / FADE as f32).min(1.0))
+    })
 }
 
 /// How many packets are unpacked before the place the sound is to start from: the decoder
@@ -489,7 +517,13 @@ const PRE_ROLL: usize = 8;
 
 impl<'a> Sound<'a> {
     pub(crate) fn new(movie: &'a Movie, file: File) -> Sound<'a> {
-        Sound { movie, file, decoder: None, next: 0, pcm: Default::default(), at: 0, data: Vec::new(), piece: Vec::new() }
+        Sound { movie, file, decoder: None, next: 0, pcm: Default::default(), at: 0, data: Vec::new(), piece: Vec::new(), quiet: Vec::new() }
+    }
+
+    /// Mutes these stretches, in samples of the recording as `go` counts them: what is taken
+    /// of them from now on is silent, and the sound fades out before each and in after it.
+    pub(crate) fn hush(&mut self, quiet: Vec<(u64, u64)>) {
+        self.quiet = quiet;
     }
 
     fn pre_skip(&self) -> i64 {
@@ -536,6 +570,15 @@ impl<'a> Sound<'a> {
         out.resize(count * sound::CHANNELS, 0.0);
         let heard = (end.min(i64::MAX as u64) as i64 - self.at).clamp(0, count as i64) as usize;
         out[heard * sound::CHANNELS..].fill(0.0);
+        // only the muted stretches near what is taken make it quieter
+        let (from, to) = (self.at - FADE as i64, self.at + (count + FADE as usize) as i64);
+        let near: Vec<(u64, u64)> = self.quiet.iter().copied().filter(|&(a, b)| (a as i64) < to && (b as i64) > from).collect();
+        if !near.is_empty() {
+            for (n, both) in out.chunks_exact_mut(sound::CHANNELS).enumerate() {
+                let kept = kept_at(&near, self.at + n as i64);
+                both.iter_mut().for_each(|s| *s *= kept);
+            }
+        }
         self.at += count as i64;
         out
     }
@@ -567,11 +610,17 @@ fn speak(movie: &Movie, file: File, shared: &Shared) {
     let mut fed: Option<(u64, u64, u32)> = None;
     // the sound at a pace other than the recording's
     let mut stretch: Option<Stretch> = None;
+    // the muted stretches the sound was last given
+    let mut quiet: Vec<Part> = Vec::new();
     loop {
         let heard = {
             let s = shared.lock();
             if s.quit {
                 return;
+            }
+            if s.quiet != quiet {
+                quiet = s.quiet.clone();
+                sound.hush(quiet.iter().map(|&(a, b)| (samples(movie, a), samples(movie, b))).collect());
             }
             let heard = hearing(&s, movie);
             if heard.is_none() && fed.is_none() {

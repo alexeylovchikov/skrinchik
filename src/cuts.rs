@@ -246,6 +246,125 @@ impl Parts {
     }
 }
 
+/// The sound of a recording as a lane of its own: cut in pieces apart from the parts of the
+/// pictures, each piece heard or muted, and the whole of it heard or not. The pieces lie one
+/// after the other from the start to the end, none shorter than `least`; a muted piece is
+/// silent wherever it is played, also in a part at another pace, and the pictures stay.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hush {
+    length: u64,
+    least: u64,
+    /// Where each piece after the first starts, in the order of their times.
+    cuts: Vec<u64>,
+    /// Whether each piece is muted: one more of these than of the cuts.
+    muted: Vec<bool>,
+    /// Nothing of the sound is heard, and the saved recording has none.
+    off: bool,
+}
+
+impl Hush {
+    /// The whole sound as one piece that is heard.
+    pub fn whole(length: u64, least: u64) -> Hush {
+        Hush { length, least: least.clamp(1, length.max(1)), cuts: Vec::new(), muted: vec![false], off: false }
+    }
+
+    /// The pieces as they were written down: None if they are not pieces the sound of a
+    /// recording this long can have.
+    pub fn kept(length: u64, least: u64, cuts: &[u64], muted: &[bool], off: bool) -> Option<Hush> {
+        let whole = Hush::whole(length, least);
+        let mut from = 0u64;
+        for &cut in cuts.iter().chain([&length]) {
+            if cut < from.saturating_add(whole.least) {
+                return None;
+            }
+            from = cut;
+        }
+        (muted.len() == cuts.len() + 1).then(|| Hush { cuts: cuts.to_vec(), muted: muted.to_vec(), off, ..whole })
+    }
+
+    /// Each piece from its start up to (not including) its end, and whether it is muted.
+    pub fn pieces(&self) -> Vec<(Part, bool)> {
+        let starts = std::iter::once(0).chain(self.cuts.iter().copied());
+        let ends = self.cuts.iter().copied().chain(std::iter::once(self.length));
+        starts.zip(ends).zip(self.muted.iter().copied()).collect()
+    }
+
+    /// Where each piece after the first starts.
+    pub fn cuts(&self) -> &[u64] {
+        &self.cuts
+    }
+
+    /// The piece that is heard at a time.
+    pub fn at(&self, time: u64) -> Option<usize> {
+        (time < self.length).then(|| self.cuts.partition_point(|c| *c <= time))
+    }
+
+    pub fn muted(&self, i: usize) -> bool {
+        self.muted.get(i).copied().unwrap_or(false)
+    }
+
+    /// Whether nothing of the sound is heard.
+    pub fn off(&self) -> bool {
+        self.off
+    }
+
+    /// Something of the sound is not heard.
+    pub fn hushes(&self) -> bool {
+        self.off || self.muted.contains(&true)
+    }
+
+    /// Cuts the piece heard at `time` in two there, if both halves are long enough: both are
+    /// muted if it was.
+    pub fn split(&mut self, time: u64) -> bool {
+        let Some(i) = self.at(time) else { return false };
+        let (from, to) = self.pieces()[i].0;
+        if time < from + self.least || time + self.least > to {
+            return false;
+        }
+        self.cuts.insert(i, time);
+        self.muted.insert(i, self.muted[i]);
+        true
+    }
+
+    /// Mutes piece `i`, or lets it be heard again (`muted`), and says whether that is a change.
+    pub fn set_muted(&mut self, i: usize, muted: bool) -> bool {
+        match self.muted.get_mut(i) {
+            Some(now) if *now != muted => {
+                *now = muted;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Turns the sound of the whole recording off, or on again, and says whether that is a change.
+    pub fn set_off(&mut self, off: bool) -> bool {
+        std::mem::replace(&mut self.off, off) != off
+    }
+
+    /// Moves the start of piece `i` (or its end) to `time`, as far as the pieces on both sides
+    /// of that cut let it go. The start of the sound and its end stay where they are.
+    pub fn move_edge(&mut self, i: usize, end: bool, time: u64) {
+        let Some(k) = (if end { Some(i) } else { i.checked_sub(1) }) else { return };
+        if k >= self.cuts.len() {
+            return;
+        }
+        let low = if k > 0 { self.cuts[k - 1] } else { 0 } + self.least;
+        let high = self.cuts.get(k + 1).copied().unwrap_or(self.length).saturating_sub(self.least);
+        self.cuts[k] = time.clamp(low, high.max(low));
+    }
+
+    /// The stretches of the recording in which the sound is muted, in the fewest of them:
+    /// the whole recording when its sound is off.
+    pub fn quiet(&self) -> Vec<Part> {
+        if self.off {
+            return vec![(0, self.length)];
+        }
+        let muted: Vec<Part> = self.pieces().into_iter().filter(|p| p.1).map(|p| p.0).collect();
+        merged(&muted, self.length)
+    }
+}
+
 /// The way back from each change, and forward again: what was there before every change that
 /// was made, and what was gone back from.
 pub struct Steps<T> {
@@ -516,5 +635,61 @@ mod tests {
         assert!(p.end_here(601));
         assert_eq!(p.list(), [(300, 600), (600, 610)]);
         assert!(!p.start_here(1000));
+    }
+
+    #[test]
+    fn the_sound_is_cut_in_pieces_of_its_own_and_some_of_them_muted() {
+        let mut h = Hush::whole(1000, 10);
+        assert!(!h.hushes() && h.quiet().is_empty());
+        assert!(h.split(300) && h.split(700));
+        assert_eq!(h.pieces(), [((0, 300), false), ((300, 700), false), ((700, 1000), false)]);
+        // too near a cut, on one, and past the end
+        assert!(!h.split(305) && !h.split(300) && !h.split(1000));
+        assert_eq!((h.at(0), h.at(299), h.at(300), h.at(999), h.at(1000)), (Some(0), Some(0), Some(1), Some(2), None));
+        // the middle piece is muted, then the last: the two are one stretch of silence
+        assert!(h.set_muted(1, true) && !h.set_muted(1, true));
+        assert_eq!(h.quiet(), [(300, 700)]);
+        assert!(h.set_muted(2, true));
+        assert_eq!(h.quiet(), [(300, 1000)]);
+        // a muted piece cut in two gives two muted halves
+        assert!(h.split(500));
+        assert_eq!(h.pieces()[1..3], [((300, 500), true), ((500, 700), true)]);
+        // the whole sound off is all of it quiet, whatever the pieces
+        assert!(h.set_off(true) && !h.set_off(true));
+        assert_eq!(h.quiet(), [(0, 1000)]);
+        assert!(h.set_off(false));
+        assert_eq!(h.quiet(), [(300, 1000)]);
+    }
+
+    #[test]
+    fn a_cut_in_the_sound_moves_no_further_than_the_pieces_beside_it() {
+        let mut h = Hush::whole(1000, 10);
+        h.split(300);
+        h.split(700);
+        // the end of the first piece is the start of the second
+        h.move_edge(0, true, 350);
+        assert_eq!(h.cuts(), [350, 700]);
+        h.move_edge(1, false, 900);
+        assert_eq!(h.cuts(), [690, 700]);
+        h.move_edge(2, false, 0);
+        assert_eq!(h.cuts(), [690, 700]);
+        h.move_edge(2, false, 800);
+        assert_eq!(h.cuts(), [690, 800]);
+        // the start of the sound and its end stay
+        h.move_edge(0, false, 100);
+        h.move_edge(2, true, 900);
+        assert_eq!(h.cuts(), [690, 800]);
+    }
+
+    #[test]
+    fn pieces_of_the_sound_that_were_written_down_are_taken_back_only_if_they_can_be() {
+        let h = Hush::kept(1000, 10, &[300, 700], &[false, true, false], true).unwrap();
+        assert_eq!((h.pieces()[1], h.off()), (((300, 700), true), true));
+        assert!(Hush::kept(1000, 10, &[], &[true], false).is_some());
+        // out of order, too short, past the end, and a flag too few
+        assert!(Hush::kept(1000, 10, &[700, 300], &[false; 3], false).is_none());
+        assert!(Hush::kept(1000, 10, &[300, 305], &[false; 3], false).is_none());
+        assert!(Hush::kept(1000, 10, &[995], &[false; 2], false).is_none());
+        assert!(Hush::kept(1000, 10, &[300], &[false], false).is_none());
     }
 }

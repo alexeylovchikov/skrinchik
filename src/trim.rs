@@ -111,6 +111,11 @@ pub struct Change {
     /// light shone on it, the picture shown larger around it. A recording that does not say
     /// where its pointer is stays as it is.
     pub follow: Vec<Followed>,
+    /// The stretches of the old recording whose sound is muted: it fades out before each and
+    /// in after it, and the pictures stay.
+    pub quiet: Vec<Part>,
+    /// The new recording has no sound at all.
+    pub silent: bool,
 }
 
 impl Change {
@@ -261,6 +266,10 @@ struct Remade<'a> {
     stop: u64,
     /// Up to where in the new recording the sound after a stretch is made anew, in samples.
     until: u64,
+    /// It is made anew to its end, also at the pace it was recorded at: a muted stretch.
+    whole: bool,
+    /// A new part began: the sound goes on from another place in the old recording.
+    moved: bool,
 }
 
 /// The sound of the old recording on its way into the new one.
@@ -285,16 +294,28 @@ struct Heard<'a> {
     /// Up to where in the new recording the sound of this part was made anew, in samples:
     /// no packet is copied in there.
     made: u64,
+    /// The stretches whose sound is muted, in the times of the old recording, each with
+    /// a little more on both sides: their sound is made anew, to fade out and in.
+    muted: Vec<Part>,
+    /// The same stretches as they are, as the sound that is made anew counts its samples.
+    hush: Vec<(u64, u64)>,
 }
 
 impl<'a> Heard<'a> {
     /// The sound of `movie`, if it has any; `file` is the recording, to read the packets from.
-    fn of(movie: &'a Movie, file: &std::fs::File) -> Result<Option<Heard<'a>>, Failed> {
+    /// `quiet` are the stretches whose sound is muted.
+    fn of(movie: &'a Movie, file: &std::fs::File, quiet: &[Part]) -> Result<Option<Heard<'a>>, Failed> {
         if movie.track.sound.is_none() {
             return Ok(None);
         }
         let scale = movie.track.timescale.max(1) as u64;
-        Ok(Some(Heard { movie, packets: &movie.sound, file: file.try_clone()?, next: 0, at: 0, scale, quiet: Vec::new(), data: Vec::new(), end: 0, remade: None, made: 0 }))
+        // the fade, and a packet more: a copied packet ends before the fade begins
+        let margin = ((crate::player::FADE + crate::sound::FRAME as u64) * scale).div_ceil(SOUND_RATE as u64);
+        let muted = merged(&quiet.iter().map(|&(a, b)| (a.saturating_sub(margin), b.saturating_add(margin))).collect::<Vec<_>>(), movie.length());
+        // the times of the packets count from the first sample the encoder put out
+        let pre_skip = movie.track.sound.map_or(0, |s| s.pre_skip as u64);
+        let hush = quiet.iter().map(|&(a, b)| ((a * SOUND_RATE as u64 / scale).saturating_sub(pre_skip), (b * SOUND_RATE as u64 / scale).saturating_sub(pre_skip))).collect();
+        Ok(Some(Heard { movie, packets: &movie.sound, file: file.try_clone()?, next: 0, at: 0, scale, quiet: Vec::new(), data: Vec::new(), end: 0, remade: None, made: 0, muted, hush }))
     }
 
     /// A time of the pictures' track in samples of the sound.
@@ -307,22 +328,36 @@ impl<'a> Heard<'a> {
         let from = self.samples(start);
         // a packet belongs where its middle is
         self.next = self.packets.partition_point(|p| p.time + p.duration as u64 / 2 < from);
-        (self.at, self.end, self.remade, self.made) = (start, end, None, 0);
+        (self.at, self.end, self.made) = (start, end, 0);
+        // sound made anew goes on into the next part with the same encoder, as at a change of
+        // pace: a decoder that heard one stream cannot simply be given another, and least of
+        // all right after a silence
+        if let Some(r) = &mut self.remade {
+            (r.at, r.moved) = (start, true);
+        }
     }
 
     /// Makes the sound that goes on from `self.at` at `rate` anew, up to the time `end` of the
     /// new recording, in samples; `stop` is where the part ends, and `here`
     /// where `self.at` is in the new recording, in samples. At the pace it was recorded at,
     /// only the few packets after a stretch made anew are.
-    fn remake(&mut self, w: &mut Writer, rate: u32, stop: u64, here: u64, end: u64) -> Result<(), Failed> {
+    /// `whole` makes it anew up to `end` also at the pace it was recorded at: a muted stretch.
+    fn remake(&mut self, w: &mut Writer, rate: u32, whole: bool, stop: u64, here: u64, end: u64) -> Result<(), Failed> {
         use crate::sound::{CHANNELS, FRAME};
         // the times of the packets count from the first sample the encoder put out
         let pre_skip = self.movie.track.sound.map_or(0, |s| s.pre_skip as u64);
         let (from, stop) = (self.samples(self.at).saturating_sub(pre_skip), self.samples(stop).saturating_sub(pre_skip));
         let goes_on = self.remade.take().filter(|r| r.at == self.at);
         let mut r = match goes_on {
-            Some(r) if r.rate == rate => r,
-            // another pace right after: the same encoder goes on with it
+            Some(mut r) if r.rate == rate && !r.moved => {
+                // after a muted stretch the copied packets come back once enough is made anew
+                if r.whole && !whole {
+                    r.until = w.sound_samples() + (PRIME * FRAME) as u64;
+                }
+                r.whole = whole;
+                r
+            }
+            // another pace right after, or another part: the same encoder goes on with it
             Some(mut r) => {
                 // what the encoder is given next is put out a little later: it is the sound
                 // for that place in the new recording, which may be a little before or after
@@ -332,16 +367,18 @@ impl<'a> Heard<'a> {
                 (r.rate, r.stop) = (rate, stop);
                 r.stretch = (rate != 100).then(|| crate::stretch::Stretch::new(rate));
                 r.until = w.sound_samples() + (PRIME * FRAME) as u64;
+                (r.whole, r.moved) = (whole, false);
                 r
             }
-            None if rate == 100 => return Ok(()),
+            None if rate == 100 && !whole => return Ok(()),
             None => {
                 // the copied packets end where they end, a little before or after `here`:
                 // the sound made anew goes on from what was heard there
                 let from = (from as i64 + w.sound_samples() as i64 - here as i64).max(0) as u64;
-                let sound = crate::player::Sound::new(self.movie, self.file.try_clone()?);
-                let stretch = Some(crate::stretch::Stretch::new(rate));
-                let mut r = Remade { at: self.at, rate, sound, stretch, encoder: crate::sound::Encoder::new()?, stop, until: 0 };
+                let mut sound = crate::player::Sound::new(self.movie, self.file.try_clone()?);
+                sound.hush(self.hush.clone());
+                let stretch = (rate != 100).then(|| crate::stretch::Stretch::new(rate));
+                let mut r = Remade { at: self.at, rate, sound, stretch, encoder: crate::sound::Encoder::new()?, stop, until: 0, whole, moved: false };
                 // the encoder puts out what it is given a little late: what it puts out
                 // after the sound before the stretch is on time
                 let lead = (PRIME * FRAME).saturating_sub(r.encoder.pre_skip() as usize);
@@ -349,8 +386,9 @@ impl<'a> Heard<'a> {
                 r.sound.go(from - back);
                 let mut first = vec![0.0; (lead - back as usize) * CHANNELS];
                 first.extend(r.sound.take(back as usize, from));
-                if let Remade { sound, stretch: Some(stretch), .. } = &mut r {
-                    first.extend(stretch.take(PRIME * FRAME - lead, |n| sound.take(n, stop)));
+                match &mut r {
+                    Remade { sound, stretch: Some(stretch), .. } => first.extend(stretch.take(PRIME * FRAME - lead, |n| sound.take(n, stop))),
+                    Remade { sound, .. } => first.extend(sound.take(PRIME * FRAME - lead, stop)),
                 }
                 for packet in first.chunks_exact(FRAME * CHANNELS) {
                     r.encoder.encode(packet)?;
@@ -358,7 +396,7 @@ impl<'a> Heard<'a> {
                 r
             }
         };
-        let limit = if r.stretch.is_some() { end } else { end.min(r.until) };
+        let limit = if r.stretch.is_some() || r.whole { end } else { end.min(r.until) };
         let Remade { sound, stretch, encoder, stop, .. } = &mut r;
         while w.sound_samples() + FRAME as u64 <= limit {
             let pcm = match stretch {
@@ -369,7 +407,7 @@ impl<'a> Heard<'a> {
         }
         self.made = w.sound_samples();
         // after a stretch, the copied packets come back once enough is made anew
-        if r.stretch.is_some() || w.sound_samples() + (FRAME as u64) <= r.until {
+        if r.stretch.is_some() || r.whole || w.sound_samples() + (FRAME as u64) <= r.until {
             self.remade = Some(r);
         }
         Ok(())
@@ -383,18 +421,21 @@ impl<'a> Heard<'a> {
         while self.at < until {
             let rate = rate_at(pace, self.at);
             // as far as the pace stays the same
-            let turn = pace.iter().flat_map(|&((a, b), _)| [a, b]).filter(|t| *t > self.at).min().map_or(self.end, |t| t.min(self.end));
+            // and as far as the sound stays muted, or heard
+            let edges = self.muted.iter().flat_map(|&(a, b)| [a, b]);
+            let turn = pace.iter().flat_map(|&((a, b), _)| [a, b]).chain(edges).filter(|t| *t > self.at).min().map_or(self.end, |t| t.min(self.end));
+            let muted = self.muted.iter().any(|&(a, b)| a <= self.at && self.at < b);
             let to = turn.min(until);
             let (from_sample, to_sample) = (self.samples(self.at), self.samples(to));
             // where this stretch begins and ends in the new recording
             let here = self.samples(written + paced(pace, start, self.at));
             let end = self.samples(written + paced(pace, start, to));
-            if rate != 100 || self.remade.is_some() {
-                self.remake(w, rate, self.end, here, end)?;
+            if rate != 100 || muted || self.remade.is_some() {
+                self.remake(w, rate, muted, self.end, here, end)?;
             }
             while let Some(p) = self.packets.get(self.next).filter(|p| p.time + p.duration as u64 / 2 < to_sample) {
                 let middle = p.time + p.duration as u64 / 2;
-                let copied = rate == 100 && self.remade.is_none() && middle >= from_sample && here + (middle - from_sample) >= self.made;
+                let copied = rate == 100 && !muted && self.remade.is_none() && middle >= from_sample && here + (middle - from_sample) >= self.made;
                 if copied && w.sound_samples() < end {
                     self.data.resize(p.size as usize, 0);
                     self.file.seek(SeekFrom::Start(p.at))?;
@@ -444,7 +485,9 @@ fn cut(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Jo
     let shown = |i: usize, start: u64, end: u64| makes(pictures[i].time.max(start), pictures.get(i + 1).map_or(movie.length(), |p| p.time).min(end), notes, scene.as_ref(), &change.pace, scale);
     job.total.store(kept.iter().map(|&(start, end, first, last)| (first..=last).map(|i| shown(i, start, end).len() as u64).sum::<u64>()).sum(), Ordering::Relaxed);
     let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let mut heard = Heard::of(&movie, &file)?;
+    // a recording made without sound has no track for it
+    let track = Track { sound: if change.silent { None } else { movie.track.sound }, ..movie.track.clone() };
+    let mut heard = if change.silent { None } else { Heard::of(&movie, &file, &change.quiet)? };
     let mut data = Vec::new();
     let mut read = |i: usize, data: &mut Vec<u8>| -> Result<(), Failed> {
         if job.cancel.load(Ordering::Relaxed) {
@@ -483,7 +526,7 @@ fn cut(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Jo
             if !encoding {
                 let w = match &mut writer {
                     Some(w) => w,
-                    None => writer.insert(Writer::create(to, Track { created, ..movie.track.clone() })?),
+                    None => writer.insert(Writer::create(to, Track { created, ..track.clone() })?),
                 };
                 read(i, &mut data)?;
                 // the sound up to this picture goes before it
@@ -562,7 +605,7 @@ fn cut(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Jo
                 }
                 let w = match &mut writer {
                     Some(w) => w,
-                    None => writer.insert(Writer::create(to, Track { sps: sps.to_vec(), pps: pps.to_vec(), created, width: made.width as u32, height: made.height as u32, ..movie.track.clone() })?),
+                    None => writer.insert(Writer::create(to, Track { sps: sps.to_vec(), pps: pps.to_vec(), created, width: made.width as u32, height: made.height as u32, ..track.clone() })?),
                 };
                 if let Some(h) = &mut heard {
                     h.carry(w, &change.pace, written, start, at)?;
@@ -1363,15 +1406,12 @@ mod tests {
         tidy(&from);
     }
 
-    #[test]
-    fn a_stretch_at_another_pace_is_heard_as_long_as_it_takes_in_its_own_tone() {
+    /// Three seconds: a picture every tenth of a second, a key picture every second, and a
+    /// tone of 440 waves a second all along.
+    fn record_tone(path: &Path) {
         use crate::sound::{CHANNELS, FRAME, RATE};
-        let from = temp("tone");
-        let to = from.with_file_name("paced.mp4");
-        // three seconds: a picture every tenth of a second, a key picture every second, and a
-        // tone of 440 waves a second all along
         let mut encoder = crate::sound::Encoder::new().unwrap();
-        let mut w = Writer::create(&from, Track { sound: Some(crate::mp4::Sound { channels: 2, pre_skip: encoder.pre_skip() }), ..track() }).unwrap();
+        let mut w = Writer::create(path, Track { sound: Some(crate::mp4::Sound { channels: 2, pre_skip: encoder.pre_skip() }), ..track() }).unwrap();
         let mut packets = 0u64;
         for i in 0..=30u64 {
             while packets * 600 < i * 3000 {
@@ -1384,6 +1424,107 @@ mod tests {
             }
         }
         w.finish(90_000).unwrap();
+    }
+
+    /// The sound of a recording, unpacked: left and right in turn.
+    fn unpacked(path: &Path) -> Vec<f32> {
+        let (movie, file) = Movie::open(path).unwrap();
+        let length = movie.sound.iter().map(|p| p.duration as u64).sum::<u64>();
+        let mut sound = crate::player::Sound::new(&movie, file);
+        sound.go(0);
+        sound.take(length as usize, u64::MAX)
+    }
+
+    /// How loud the softest fiftieth of a second of a stretch is, and the loudest one, from
+    /// `a` to `b` seconds.
+    fn loudness(pcm: &[f32], a: f32, b: f32) -> (f32, f32) {
+        use crate::sound::{CHANNELS, RATE};
+        let second = |s: f32| ((s * RATE as f32) as usize * CHANNELS).min(pcm.len());
+        let each = pcm[second(a)..second(b)].chunks(RATE as usize / 50 * CHANNELS).map(|c| c.iter().fold(0.0f32, |m, s| m.max(s.abs())));
+        each.fold((1.0f32, 0.0f32), |(low, high), l| (low.min(l), high.max(l)))
+    }
+
+    #[test]
+    fn a_muted_stretch_is_silent_and_the_sound_around_it_is_heard_as_it_was() {
+        let from = temp("muted");
+        let to = from.with_file_name("muted-cut.mp4");
+        record_tone(&from);
+        // from 1.2 s to 1.8 s muted, the pictures all kept
+        let change = Change { quiet: vec![(36_000, 54_000)], ..Default::default() };
+        trim_to(&from, &to, &[(0, 90_000)], &[], &change, &Job::default()).unwrap();
+        let times = |path: &Path| Movie::open(path).unwrap().0.pictures.iter().map(|p| p.time).collect::<Vec<_>>();
+        assert_eq!(times(&to), times(&from));
+        let pcm = unpacked(&to);
+        assert!(pcm.len().abs_diff(unpacked(&from).len()) <= 2 * crate::sound::FRAME * crate::sound::CHANNELS);
+        assert!(loudness(&pcm, 0.05, 1.15).0 > 0.35, "{:?}", loudness(&pcm, 0.05, 1.15));
+        assert!(loudness(&pcm, 1.21, 1.79).1 < 0.01, "{:?}", loudness(&pcm, 1.21, 1.79));
+        assert!(loudness(&pcm, 1.85, 2.9).0 > 0.35, "{:?}", loudness(&pcm, 1.85, 2.9));
+        // the same stretch muted in a part played twice as fast, from 1 s to 2 s, which is
+        // half a second long now: what was from 1.2 s to 1.8 s is from 1.1 s to 1.4 s
+        let change = Change { quiet: vec![(36_000, 54_000)], pace: vec![((30_000, 60_000), 200)], ..Default::default() };
+        trim_to(&from, &to, &[(0, 90_000)], &[], &change, &Job::default()).unwrap();
+        let pcm = unpacked(&to);
+        assert!(loudness(&pcm, 0.05, 1.05).0 > 0.3, "{:?}", loudness(&pcm, 0.05, 1.05));
+        assert!(loudness(&pcm, 1.13, 1.37).1 < 0.02, "{:?}", loudness(&pcm, 1.13, 1.37));
+        assert!(loudness(&pcm, 1.45, 2.4).0 > 0.3, "{:?}", loudness(&pcm, 1.45, 2.4));
+        // and in a part that was cut short in the middle of it: from 0 s to 1.5 s, then from 2 s
+        let change = Change { quiet: vec![(36_000, 54_000)], ..Default::default() };
+        trim_to(&from, &to, &[(0, 45_000), (60_000, 90_000)], &[], &change, &Job::default()).unwrap();
+        let pcm = unpacked(&to);
+        assert!(loudness(&pcm, 0.05, 1.15).0 > 0.35, "{:?}", loudness(&pcm, 0.05, 1.15));
+        assert!(loudness(&pcm, 1.21, 1.49).1 < 0.01, "{:?}", loudness(&pcm, 1.21, 1.49));
+        assert!(loudness(&pcm, 1.55, 2.4).0 > 0.35, "{:?}", loudness(&pcm, 1.55, 2.4));
+        // nothing muted, but a part that ends at another pace and is followed by one at its
+        // own: from 0 s to 1 s, then 1 s to 1.5 s twice as fast (a quarter of a second), then
+        // from 2 s on; the sound goes on into the second part without a dip
+        let change = Change { pace: vec![((30_000, 45_000), 200)], ..Default::default() };
+        trim_to(&from, &to, &[(0, 45_000), (60_000, 90_000)], &[], &change, &Job::default()).unwrap();
+        let pcm = unpacked(&to);
+        assert!((pcm.len() / crate::sound::CHANNELS).abs_diff(crate::sound::RATE as usize * 9 / 4) <= crate::sound::FRAME, "{}", pcm.len());
+        assert!(loudness(&pcm, 0.05, 2.2).0 > 0.3, "{:?}", loudness(&pcm, 0.05, 2.2));
+        tidy(&from);
+    }
+
+    #[test]
+    fn the_sound_that_is_played_is_silent_where_it_is_muted_and_fades_at_its_edges() {
+        use crate::sound::{CHANNELS, RATE};
+        let from = temp("hushed");
+        record_tone(&from);
+        let (movie, file) = Movie::open(&from).unwrap();
+        let mut sound = crate::player::Sound::new(&movie, file);
+        // from the first second to the second
+        sound.hush(vec![(RATE, 2 * RATE)]);
+        sound.go(0);
+        let pcm = sound.take(3 * RATE as usize, u64::MAX);
+        assert!(loudness(&pcm, 0.05, 0.98).0 > 0.35);
+        assert!(loudness(&pcm, 1.0, 2.0).1 == 0.0);
+        assert!(loudness(&pcm, 2.02, 2.95).0 > 0.35);
+        // half way into the fade it is about half as loud as it was
+        let fade = crate::player::FADE as usize;
+        let around = |at: usize| pcm[(at - 30) * CHANNELS..(at + 30) * CHANNELS].iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        let half = around(RATE as usize - fade / 2);
+        assert!(half > 0.15 && half < 0.35, "{half}");
+        tidy(&from);
+    }
+
+    #[test]
+    fn a_recording_saved_with_its_sound_off_has_no_sound() {
+        let from = temp("silent");
+        let to = from.with_file_name("silent-cut.mp4");
+        record_tone(&from);
+        trim_to(&from, &to, &[(0, 60_000)], &[], &Change { silent: true, ..Default::default() }, &Job::default()).unwrap();
+        let (movie, _) = Movie::open(&to).unwrap();
+        assert!(movie.track.sound.is_none() && movie.sound.is_empty());
+        assert_eq!(movie.pictures.len(), 20);
+        tidy(&from);
+    }
+
+    #[test]
+    fn a_stretch_at_another_pace_is_heard_as_long_as_it_takes_in_its_own_tone() {
+        use crate::sound::{CHANNELS, FRAME, RATE};
+        let from = temp("tone");
+        let to = from.with_file_name("paced.mp4");
+        record_tone(&from);
         // most of the second second twice as fast, most of the half after it half as fast,
         // and the rest as it was, the paces changing between two packets of sound
         let change = Change { pace: vec![((30_500, 61_300), 200), ((61_300, 74_100), 50)], ..Default::default() };

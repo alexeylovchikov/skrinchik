@@ -33,6 +33,7 @@ pub enum Event {
     ExportMenu,
     SpeedMenu(egui::Pos2),
     PointerMenu(egui::Pos2),
+    SoundMenu(egui::Pos2),
     Crop,
     SaveAs { name: String, dir: Option<std::path::PathBuf>, export: Option<Export> },
     Picture { image: image::RgbaImage, name: String, from: String },
@@ -138,6 +139,16 @@ impl State {
     }
 
     pub fn set_pointer(&mut self, _light: bool, _zoom: u32) {}
+
+    pub fn sound(&self) -> Option<(bool, bool)> {
+        None
+    }
+
+    pub fn set_muted(&mut self, _muted: bool) {}
+
+    pub fn split_sound(&mut self) {}
+
+    pub fn set_sound_off(&mut self, _off: bool) {}
 
     pub fn open_outside(&self, _folder: bool) -> Option<Event> {
         None

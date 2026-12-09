@@ -434,10 +434,27 @@ such a file; an old player may show the pictures without the sound.
 
 In the editor a recording with sound has one more lane under its time line, with the wave
 of the sound: a bar every few points, as tall as the sound there is loud. The wave is purple
-where the sound is heard in what is saved, and grey where it is not: in what is cut out. A
-click or a drag on the wave sends the recording there, as on the times above. The sound
-plays along with the pictures, through the device the system plays sound through, and
-passes over what is cut out as the pictures do. **Save** and a **smaller copy** keep the
+where the sound is heard in what is saved, and grey where it is not: in what is cut out, and
+in what is muted. A click on the wave sends the recording there, as on the times above, and
+chooses the piece of the sound there.
+
+The sound has pieces of its own, apart from the parts of the pictures: with a piece of the
+sound chosen, the scissors (**S**) cut the sound in two where the recording stands, and
+leave the pictures whole. A piece is muted with **M** (which also lets it be heard again)
+or with the bin (**Delete**); **M** with no piece of the sound chosen mutes the one the
+recording stands in. A muted piece lies darker in its lane, with its wave low and grey and a crossed-out
+speaker on it. A cut between two pieces is dragged along the lane; the start and the end of
+the sound stay with the recording. The button with the speaker in the row under the time
+line (shown only for a recording with sound) opens a list: **Mute This Piece**, **Cut the
+Sound in Two Here**, and **No Sound in the Whole Recording**, which saves the recording with
+no sound track at all. Muting is tied to the times of the recording, not to its parts: when
+the pictures are cut or played at another pace afterwards, the silence stays with the sound
+it covered, also in a part at another pace. The sound fades out over a few thousandths of a
+second before a muted piece and comes back the same way after it, so that no click is heard.
+All of it is a step that **Undo** goes back on, and is kept with the recording in the history.
+
+The sound plays along with the pictures, through the device the system plays sound through, and
+passes over what is cut out as the pictures do, and is silent where it is muted. **Save** and a **smaller copy** keep the
 sound of the parts that are left, each beside its pictures. The sound of a part played at
 another pace is played at that pace too, in the window as in the saved file, and keeps its
 tone: a voice at 2× speaks twice as fast but not higher, at 0.5× twice as slowly but not

@@ -137,6 +137,8 @@ enum Pop {
     Speed,
     /// What is made of the mouse pointer in a part of the recording in the window.
     Pointer,
+    /// Which of the sound of the recording in the window is heard.
+    Sound,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
@@ -2370,6 +2372,7 @@ impl App {
             Some(Event::ExportMenu) => self.toggle_pop(Pop::Export, self.export_at),
             Some(Event::SpeedMenu(at)) => self.toggle_pop(Pop::Speed, at),
             Some(Event::PointerMenu(at)) => self.toggle_pop(Pop::Pointer, at),
+            Some(Event::SoundMenu(at)) => self.toggle_pop(Pop::Sound, at),
             // the frame that is kept of the pictures is set with the frame of the sheet
             Some(Event::Crop) => self.toggle_crop(),
             // a picture of the recording takes its place, as a screenshot would
@@ -5802,7 +5805,7 @@ impl App {
         // the list of a button in the bottom row opens above it
         let area = match pop {
             Pop::Export => area.pivot(Align2::RIGHT_BOTTOM),
-            Pop::Speed | Pop::Pointer => area.pivot(Align2::LEFT_BOTTOM),
+            Pop::Speed | Pop::Pointer | Pop::Sound => area.pivot(Align2::LEFT_BOTTOM),
             _ => area,
         };
         let resp = area.show(&ctx, |ui| {
@@ -6110,6 +6113,27 @@ impl App {
                                 if menu_item_icon(ui, if zoom == *z { ic::CHECK } else { "" }, label, "") {
                                     self.video.set_pointer(light, *z);
                                 }
+                            }
+                        } else {
+                            close = true;
+                        }
+                    }
+                    Pop::Sound => {
+                        // the piece of the sound that is chosen, or the one the recording
+                        // stands in, muted or not, cut in two, and the whole sound off: the
+                        // list stays open, for more than one can be done
+                        if let Some((muted, off)) = self.video.sound() {
+                            let rows = [(tr("Mute This Piece"), "M"), (tr("Cut the Sound in Two Here"), ""), (tr("No Sound in the Whole Recording"), "")];
+                            ui.set_width(menu_width(ui, rows.iter().copied(), 26.0, 200.0));
+                            if menu_item_icon(ui, if muted { ic::CHECK } else { "" }, rows[0].0, rows[0].1) {
+                                self.video.set_muted(!muted);
+                            }
+                            if menu_item_icon(ui, "", rows[1].0, rows[1].1) {
+                                self.video.split_sound();
+                            }
+                            ui.separator();
+                            if menu_item_icon(ui, if off { ic::CHECK } else { "" }, rows[2].0, rows[2].1) {
+                                self.video.set_sound_off(!off);
                             }
                         } else {
                             close = true;

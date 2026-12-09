@@ -80,9 +80,12 @@ Still to do:
   Still to do: when a part is made faster, its sound should first be made shorter by cutting
   out the pauses in it, so that the voice keeps its own pace; only when the pauses are not
   enough is the rest of it played faster, and only as much faster as is still needed.
-- **Work on the sound apart from the pictures**: a lane of the sound on the time line that
-  can be split, with a part of the sound taken out (or muted) while the pictures stay, and
-  a way to mute the whole recording before saving.
+- **Work on the sound apart from the pictures**: done (not released yet): the lane of the
+  sound is cut in pieces of its own, any of them muted while the pictures stay, and the whole
+  sound can be turned off before saving (`cuts.rs` `Hush`; muted stretches are made anew in
+  `trim.rs`, faded in `player::Sound`). To try by hand with speech: the fade at the edges,
+  and a muted piece in a part at another pace. Still to do: a louder or softer piece, not
+  only a muted one.
 - **Record a new sound in the editor**: speak over the recording again, from the
   microphone, while it plays, in place of the sound of a part or of the whole of it, when
   the voice has to be said anew or was recorded badly.
