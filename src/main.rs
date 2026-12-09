@@ -55,6 +55,8 @@ mod screen;
 mod sound;
 mod snippet;
 #[cfg(any(target_os = "linux", windows))]
+mod stretch;
+#[cfg(any(target_os = "linux", windows))]
 mod trim;
 mod update;
 mod update_view;

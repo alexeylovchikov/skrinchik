@@ -75,11 +75,11 @@ Still to do:
 - **Play the sound in the editor**, to try by hand on both systems: going somewhere while
   it plays, passing over what is cut out, a long recording, a device that is changed while
   it plays.
-- **Sound at another pace**: a part played at 0.5×–4× is silent in the saved file; its sound
-  would have to be made anew to last as long. When a part is made faster, its sound should
-  first be made shorter by cutting out the pauses in it, so that the voice keeps its own
-  pace; only when the pauses are not enough is the rest of it played faster, and only as
-  much faster as is still needed.
+- **Sound at another pace**: a part played at 0.5×–4× is heard at that pace in its own tone
+  (`stretch.rs`, in the window and in the saved file); to try by hand with speech and music.
+  Still to do: when a part is made faster, its sound should first be made shorter by cutting
+  out the pauses in it, so that the voice keeps its own pace; only when the pauses are not
+  enough is the rest of it played faster, and only as much faster as is still needed.
 - **Work on the sound apart from the pictures**: a lane of the sound on the time line that
   can be split, with a part of the sound taken out (or muted) while the pictures stay, and
   a way to mute the whole recording before saving.

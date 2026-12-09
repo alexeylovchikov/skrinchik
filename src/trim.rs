@@ -16,7 +16,8 @@
 //! The sound of a recording goes with its pictures: the packets of what is kept are copied
 //! as they are, a part after a part, so the sound stays beside the pictures it was recorded
 //! with to a fiftieth of a second. A stretch that is played at another pace than it was
-//! recorded at is silent: its sound would have to be made anew to last as long.
+//! recorded at has its sound made anew to last as long, without its tone going up or down
+//! (see [`crate::stretch`]), and packed again.
 
 use crate::codec::{Decoder, Encoder, Yuv};
 use crate::cuts::{Followed, Paced, Part, merged, paced, rate_at};
@@ -238,8 +239,33 @@ pub(crate) fn makes(from: u64, to: u64, notes: &[(Part, Layer)], scene: Option<&
     out
 }
 
+/// How many packets the encoder of sound made anew is given before it, and how many packets
+/// after it are made anew as well. The decoder goes by what it was given before, so a stream
+/// of packets is not simply followed by another: the encoder starts with the sound just
+/// before what it makes, and the copied packets come back only once it has gone on with the
+/// sound as it was recorded for a while.
+const PRIME: usize = 4;
+
+/// The sound of a stretch at another pace, made anew while it is carried over, and a little
+/// of what follows it.
+struct Remade<'a> {
+    /// Up to where, in the times of the old recording, it has been carried over.
+    at: u64,
+    /// How fast the sound is made: 100 for the packets after a stretch.
+    rate: u32,
+    sound: crate::player::Sound<'a>,
+    /// None while the sound is made as it was recorded.
+    stretch: Option<crate::stretch::Stretch>,
+    encoder: crate::sound::Encoder,
+    /// Where the part ends, in samples of the sound: what is cut out after it is not heard in it.
+    stop: u64,
+    /// Up to where in the new recording the sound after a stretch is made anew, in samples.
+    until: u64,
+}
+
 /// The sound of the old recording on its way into the new one.
 struct Heard<'a> {
+    movie: &'a Movie,
     packets: &'a [Packet],
     file: std::fs::File,
     /// The packet that is looked at next.
@@ -252,6 +278,13 @@ struct Heard<'a> {
     /// A packet of silence, once one was needed.
     quiet: Vec<u8>,
     data: Vec<u8>,
+    /// Where the part being written ends, in the times of the old recording.
+    end: u64,
+    /// The sound that is being made anew.
+    remade: Option<Remade<'a>>,
+    /// Up to where in the new recording the sound of this part was made anew, in samples:
+    /// no packet is copied in there.
+    made: u64,
 }
 
 impl<'a> Heard<'a> {
@@ -260,7 +293,8 @@ impl<'a> Heard<'a> {
         if movie.track.sound.is_none() {
             return Ok(None);
         }
-        Ok(Some(Heard { packets: &movie.sound, file: file.try_clone()?, next: 0, at: 0, scale: movie.track.timescale.max(1) as u64, quiet: Vec::new(), data: Vec::new() }))
+        let scale = movie.track.timescale.max(1) as u64;
+        Ok(Some(Heard { movie, packets: &movie.sound, file: file.try_clone()?, next: 0, at: 0, scale, quiet: Vec::new(), data: Vec::new(), end: 0, remade: None, made: 0 }))
     }
 
     /// A time of the pictures' track in samples of the sound.
@@ -268,12 +302,77 @@ impl<'a> Heard<'a> {
         units * SOUND_RATE as u64 / self.scale
     }
 
-    /// A part that starts at `start` begins: its sound is carried over from there.
-    fn part(&mut self, start: u64) {
+    /// A part from `start` to `end` begins: its sound is carried over from there.
+    fn part(&mut self, start: u64, end: u64) {
         let from = self.samples(start);
         // a packet belongs where its middle is
         self.next = self.packets.partition_point(|p| p.time + p.duration as u64 / 2 < from);
-        self.at = start;
+        (self.at, self.end, self.remade, self.made) = (start, end, None, 0);
+    }
+
+    /// Makes the sound that goes on from `self.at` at `rate` anew, up to the time `end` of the
+    /// new recording, in samples; `stop` is where the part ends, and `here`
+    /// where `self.at` is in the new recording, in samples. At the pace it was recorded at,
+    /// only the few packets after a stretch made anew are.
+    fn remake(&mut self, w: &mut Writer, rate: u32, stop: u64, here: u64, end: u64) -> Result<(), Failed> {
+        use crate::sound::{CHANNELS, FRAME};
+        // the times of the packets count from the first sample the encoder put out
+        let pre_skip = self.movie.track.sound.map_or(0, |s| s.pre_skip as u64);
+        let (from, stop) = (self.samples(self.at).saturating_sub(pre_skip), self.samples(stop).saturating_sub(pre_skip));
+        let goes_on = self.remade.take().filter(|r| r.at == self.at);
+        let mut r = match goes_on {
+            Some(r) if r.rate == rate => r,
+            // another pace right after: the same encoder goes on with it
+            Some(mut r) => {
+                // what the encoder is given next is put out a little later: it is the sound
+                // for that place in the new recording, which may be a little before or after
+                // `here`
+                let next = (w.sound_samples() + r.encoder.pre_skip() as u64) as i64 - here as i64;
+                r.sound.go((from as i64 + next * rate as i64 / 100).max(0) as u64);
+                (r.rate, r.stop) = (rate, stop);
+                r.stretch = (rate != 100).then(|| crate::stretch::Stretch::new(rate));
+                r.until = w.sound_samples() + (PRIME * FRAME) as u64;
+                r
+            }
+            None if rate == 100 => return Ok(()),
+            None => {
+                // the copied packets end where they end, a little before or after `here`:
+                // the sound made anew goes on from what was heard there
+                let from = (from as i64 + w.sound_samples() as i64 - here as i64).max(0) as u64;
+                let sound = crate::player::Sound::new(self.movie, self.file.try_clone()?);
+                let stretch = Some(crate::stretch::Stretch::new(rate));
+                let mut r = Remade { at: self.at, rate, sound, stretch, encoder: crate::sound::Encoder::new()?, stop, until: 0 };
+                // the encoder puts out what it is given a little late: what it puts out
+                // after the sound before the stretch is on time
+                let lead = (PRIME * FRAME).saturating_sub(r.encoder.pre_skip() as usize);
+                let back = from.min(lead as u64);
+                r.sound.go(from - back);
+                let mut first = vec![0.0; (lead - back as usize) * CHANNELS];
+                first.extend(r.sound.take(back as usize, from));
+                if let Remade { sound, stretch: Some(stretch), .. } = &mut r {
+                    first.extend(stretch.take(PRIME * FRAME - lead, |n| sound.take(n, stop)));
+                }
+                for packet in first.chunks_exact(FRAME * CHANNELS) {
+                    r.encoder.encode(packet)?;
+                }
+                r
+            }
+        };
+        let limit = if r.stretch.is_some() { end } else { end.min(r.until) };
+        let Remade { sound, stretch, encoder, stop, .. } = &mut r;
+        while w.sound_samples() + FRAME as u64 <= limit {
+            let pcm = match stretch {
+                Some(stretch) => stretch.take(FRAME, |n| sound.take(n, *stop)),
+                None => sound.take(FRAME, *stop),
+            };
+            w.push_sound(encoder.encode(&pcm)?, FRAME as u32);
+        }
+        self.made = w.sound_samples();
+        // after a stretch, the copied packets come back once enough is made anew
+        if r.stretch.is_some() || w.sound_samples() + (FRAME as u64) <= r.until {
+            self.remade = Some(r);
+        }
+        Ok(())
     }
 
     /// Carries the sound of the part that starts at `start` over to `w`, up to the time
@@ -284,12 +383,19 @@ impl<'a> Heard<'a> {
         while self.at < until {
             let rate = rate_at(pace, self.at);
             // as far as the pace stays the same
-            let to = pace.iter().flat_map(|&((a, b), _)| [a, b]).filter(|t| *t > self.at).min().map_or(until, |t| t.min(until));
+            let turn = pace.iter().flat_map(|&((a, b), _)| [a, b]).filter(|t| *t > self.at).min().map_or(self.end, |t| t.min(self.end));
+            let to = turn.min(until);
             let (from_sample, to_sample) = (self.samples(self.at), self.samples(to));
-            // where this stretch ends in the new recording
+            // where this stretch begins and ends in the new recording
+            let here = self.samples(written + paced(pace, start, self.at));
             let end = self.samples(written + paced(pace, start, to));
+            if rate != 100 || self.remade.is_some() {
+                self.remake(w, rate, self.end, here, end)?;
+            }
             while let Some(p) = self.packets.get(self.next).filter(|p| p.time + p.duration as u64 / 2 < to_sample) {
-                if rate == 100 && p.time + p.duration as u64 / 2 >= from_sample && w.sound_samples() < end {
+                let middle = p.time + p.duration as u64 / 2;
+                let copied = rate == 100 && self.remade.is_none() && middle >= from_sample && here + (middle - from_sample) >= self.made;
+                if copied && w.sound_samples() < end {
                     self.data.resize(p.size as usize, 0);
                     self.file.seek(SeekFrom::Start(p.at))?;
                     self.file.read_exact(&mut self.data)?;
@@ -302,6 +408,9 @@ impl<'a> Heard<'a> {
                     self.quiet = crate::sound::Encoder::new()?.encode(&[0.0; crate::sound::FRAME * crate::sound::CHANNELS])?.to_vec();
                 }
                 w.push_sound(&self.quiet, crate::sound::FRAME as u32);
+            }
+            if let Some(r) = &mut self.remade {
+                r.at = to;
             }
             self.at = to;
         }
@@ -361,7 +470,7 @@ fn cut(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Jo
         // nothing of the copies
         let mut after_copy = true;
         if let Some(h) = &mut heard {
-            h.part(start);
+            h.part(start, end);
         }
         for i in first..=last {
             let makes = shown(i, start, end);
@@ -1245,11 +1354,55 @@ mod tests {
         // two parts: the sound of the first, and right after it the sound of the second
         trim(&from, &to, &[(0, 1500), (5000, 6500)], &[], &Job::default()).unwrap();
         assert_eq!(heard(&to), in_a_row(&[1, 2, 9, 10, 11]));
-        // a stretch played twice as fast is silent for the half of the time it takes now
+        // a stretch played twice as fast has its sound made anew, for the half of the time it
         let change = Change { pace: vec![((5000, 8000), 200)], ..Default::default() };
         trim_to(&from, &to, &[(0, 9500)], &[], &change, &Job::default()).unwrap();
         assert_eq!(listed(&to).iter().map(|p| p.1).collect::<Vec<_>>(), [0, 1000, 2000, 5000, 5500, 6000, 6500]);
-        assert_eq!(heard(&to), in_a_row(&[1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 14, 15, 16]));
+        // takes now, and so are a few packets after it
+        assert_eq!(heard(&to), in_a_row(&[1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0]));
+        tidy(&from);
+    }
+
+    #[test]
+    fn a_stretch_at_another_pace_is_heard_as_long_as_it_takes_in_its_own_tone() {
+        use crate::sound::{CHANNELS, FRAME, RATE};
+        let from = temp("tone");
+        let to = from.with_file_name("paced.mp4");
+        // three seconds: a picture every tenth of a second, a key picture every second, and a
+        // tone of 440 waves a second all along
+        let mut encoder = crate::sound::Encoder::new().unwrap();
+        let mut w = Writer::create(&from, Track { sound: Some(crate::mp4::Sound { channels: 2, pre_skip: encoder.pre_skip() }), ..track() }).unwrap();
+        let mut packets = 0u64;
+        for i in 0..=30u64 {
+            while packets * 600 < i * 3000 {
+                let pcm: Vec<f32> = (0..FRAME as u64).flat_map(|n| [0.5 * (std::f32::consts::TAU * 440.0 * (packets * FRAME as u64 + n) as f32 / RATE as f32).sin(); CHANNELS]).collect();
+                w.push_sound(encoder.encode(&pcm).unwrap(), FRAME as u32);
+                packets += 1;
+            }
+            if i < 30 {
+                w.push(&[i as u8 + 1; 50], i * 3000, i % 10 == 0).unwrap();
+            }
+        }
+        w.finish(90_000).unwrap();
+        // most of the second second twice as fast, most of the half after it half as fast,
+        // and the rest as it was, the paces changing between two packets of sound
+        let change = Change { pace: vec![((30_500, 61_300), 200), ((61_300, 74_100), 50)], ..Default::default() };
+        trim_to(&from, &to, &[(0, 90_000)], &[], &change, &Job::default()).unwrap();
+        let (movie, file) = Movie::open(&to).unwrap();
+        let length = movie.sound.iter().map(|p| p.duration as u64).sum::<u64>();
+        assert!(length.abs_diff(139_840) <= FRAME as u64, "{length}");
+        let mut sound = crate::player::Sound::new(&movie, file);
+        sound.go(0);
+        let pcm = sound.take(139_840, u64::MAX);
+        // as loud as it was all along, also where the stretches meet, and as high in each
+        let second = |s: f32| (s * RATE as f32) as usize * CHANNELS;
+        for (a, b) in [(0.05, 1.0), (1.0, 1.5), (1.5, 2.4), (2.4, 2.87)] {
+            let stretch = &pcm[second(a)..second(b)];
+            let loudest = stretch.chunks(RATE as usize / 50 * CHANNELS).map(|c| c.iter().fold(0.0f32, |m, s| m.max(s.abs()))).fold(1.0f32, f32::min);
+            assert!(loudest > 0.35, "from {a} s: {loudest}");
+            let rose = stretch.chunks_exact(CHANNELS).map(|s| s[0]).collect::<Vec<_>>().windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count() as f32 / (b - a);
+            assert!((rose - 440.0).abs() < 10.0, "from {a} s: {rose} a second");
+        }
         tidy(&from);
     }
 }

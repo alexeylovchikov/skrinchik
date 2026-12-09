@@ -8,16 +8,18 @@
 //! along the time line never queues up work.
 //!
 //! A recording with sound has two more threads: one unpacks all of its sound once to make
-//! the wave that the time line shows, and on Windows the other plays the sound along with
-//! the pictures. The sound goes by the same clock as the pictures, and when it is found
-//! further from where the pictures are than can be heard (playing went somewhere else, or
-//! past what is cut out), it is started anew from there. A stretch played at another pace
-//! is silent, as it is in a saved file.
+//! the wave that the time line shows, and the other plays the sound along with the
+//! pictures. The sound goes by the same clock as the pictures, and when it is found further
+//! from where the pictures are than can be heard (playing went somewhere else, or past what
+//! is cut out), it is started anew from there. A stretch played at another pace is heard at
+//! that pace in its own tone, made the way it is made in a saved file (see
+//! [`crate::stretch`]), and is started anew where the pace changes.
 
 use crate::codec::{self, Decoder, Planes};
 use crate::cuts::{Paced, Part, rate_at};
 use crate::movie::{Movie, Unreadable};
 use crate::sound;
+use crate::stretch::Stretch;
 use egui::Color32;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -113,25 +115,20 @@ fn place_of(s: &State, movie: &Movie) -> u64 {
     }
 }
 
-/// What of the sound is to be heard now, while playing goes on at the pace the recording
-/// was made at: where it stands and where the sound that goes on from there without a break
-/// ends (at the end of a part that is followed by one that is cut out, or played at another
-/// pace), in units of the track. None while nothing is to be heard.
-fn hearing(s: &State, movie: &Movie) -> Option<(u64, u64)> {
+/// What of the sound is to be heard now, while playing goes on: where it stands, where the
+/// sound that goes on from there without a break ends (at the end of a part that is
+/// followed by one that is cut out), in units of the track, and the pace it is heard at
+/// there. None while nothing is to be heard.
+fn hearing(s: &State, movie: &Movie) -> Option<(u64, u64, u32)> {
     let (_, from) = s.clock.filter(|_| s.playing)?;
     let length = movie.length();
-    let (mut stop, rate) = leg(&s.parts, &s.pace, from, length)?;
-    if rate != 100 {
-        return None;
-    }
+    let (_, rate) = leg(&s.parts, &s.pace, from, length)?;
+    let (_, mut stop) = part_from(&s.parts, from, length)?;
     // a part that begins right where the one before it ends goes on without a break
-    while let Some((start, _)) = part_from(&s.parts, stop, length).filter(|p| p.0 <= stop) {
-        match leg(&s.parts, &s.pace, start, length) {
-            Some((further, 100)) if further > stop => stop = further,
-            _ => break,
-        }
+    while let Some((_, further)) = part_from(&s.parts, stop, length).filter(|p| p.0 <= stop && p.1 > stop) {
+        stop = further;
     }
-    Some((place_of(s, movie), stop))
+    Some((place_of(s, movie), stop, rate))
 }
 
 /// How long one point of the wave of a recording's sound is, in samples: a hundredth of a
@@ -471,7 +468,7 @@ fn unpack(file: &mut File, decoder: &mut sound::Decoder, p: &crate::movie::Packe
 }
 
 /// The sound of a recording, unpacked in its order from a place on.
-struct Sound<'a> {
+pub(crate) struct Sound<'a> {
     movie: &'a Movie,
     file: File,
     decoder: Option<sound::Decoder>,
@@ -491,7 +488,7 @@ struct Sound<'a> {
 const PRE_ROLL: usize = 8;
 
 impl<'a> Sound<'a> {
-    fn new(movie: &'a Movie, file: File) -> Sound<'a> {
+    pub(crate) fn new(movie: &'a Movie, file: File) -> Sound<'a> {
         Sound { movie, file, decoder: None, next: 0, pcm: Default::default(), at: 0, data: Vec::new(), piece: Vec::new() }
     }
 
@@ -500,7 +497,7 @@ impl<'a> Sound<'a> {
     }
 
     /// Goes to `to`, in samples of the recording: what is taken next starts there.
-    fn go(&mut self, to: u64) {
+    pub(crate) fn go(&mut self, to: u64) {
         // the packets count from the first sample the encoder put out
         let packets = &self.movie.sound;
         let within = to as i64 + self.pre_skip();
@@ -532,7 +529,7 @@ impl<'a> Sound<'a> {
 
     /// The next `count` samples (of each channel), left and right in turn; those from `end`
     /// on, in samples of the recording, and those after the last packet are silent.
-    fn take(&mut self, count: usize, end: u64) -> Vec<f32> {
+    pub(crate) fn take(&mut self, count: usize, end: u64) -> Vec<f32> {
         while self.pcm.len() < count * sound::CHANNELS && self.more() {}
         let have = (self.pcm.len() / sound::CHANNELS).min(count);
         let mut out: Vec<f32> = self.pcm.drain(..have * sound::CHANNELS).collect();
@@ -565,9 +562,11 @@ fn speak(movie: &Movie, file: File, shared: &Shared) {
     let _com = Com::new();
     let (mut speaker, mut refused): (Option<Speaker>, bool) = (None, false);
     let mut sound = Sound::new(movie, file);
-    // where the sound handed over last ends, in samples of the recording; none while
-    // nothing is handed over
-    let mut fed: Option<u64> = None;
+    // what is handed over since the sound was last started: from where in the recording, how
+    // many samples of the device, at what pace; none while nothing is handed over
+    let mut fed: Option<(u64, u64, u32)> = None;
+    // the sound at a pace other than the recording's
+    let mut stretch: Option<Stretch> = None;
     loop {
         let heard = {
             let s = shared.lock();
@@ -590,7 +589,7 @@ fn speak(movie: &Movie, file: File, shared: &Shared) {
                 }
                 fed = None;
             }
-            Some((place, stop)) => {
+            Some((place, stop, rate)) => {
                 if speaker.is_none() && !refused {
                     speaker = Speaker::open().ok();
                     refused = speaker.is_none();
@@ -600,22 +599,30 @@ fn speak(movie: &Movie, file: File, shared: &Shared) {
                     continue;
                 };
                 let (want, end) = (samples(movie, place), samples(movie, stop));
-                let now = fed.map(|f| f.saturating_sub(sp.waiting() + sp.latency));
-                if now.is_none_or(|now| now.abs_diff(want) > ASTRAY) {
+                // samples of the device in samples of the recording, at this pace
+                let paced = |n: u64| n * rate as u64 / 100;
+                // where what is heard now is in the recording, by what was handed over
+                let now = fed.filter(|f| f.2 == rate).map(|(from, given, _)| (from + paced(given)).saturating_sub(paced(sp.waiting() + sp.latency)));
+                if now.is_none_or(|now| now.abs_diff(want) > paced(ASTRAY).max(ASTRAY)) {
                     sp.hush();
-                    let from = want + sp.latency;
+                    let from = want + paced(sp.latency);
                     sound.go(from);
-                    fed = Some(from);
+                    stretch = (rate != 100).then(|| Stretch::new(rate));
+                    fed = Some((from, 0, rate));
                 }
-                let f = fed.unwrap_or_default();
                 let count = (AHEAD + sp.latency).saturating_sub(sp.waiting()).min(sp.free());
-                let pcm = sound.take(count as usize, end);
+                let pcm = match &mut stretch {
+                    Some(stretch) => stretch.take(count as usize, |n| sound.take(n, end)),
+                    None => sound.take(count as usize, end),
+                };
                 if sp.play(&pcm).is_err() {
                     // the device is gone: another is looked for when playing begins anew
                     (speaker, refused, fed) = (None, true, None);
                     continue;
                 }
-                fed = Some(f + count);
+                if let Some(f) = &mut fed {
+                    f.1 += count;
+                }
             }
         }
         let s = shared.lock();
@@ -1042,18 +1049,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn sound_is_heard_while_playing_goes_at_the_pace_it_was_recorded_at() {
+    fn sound_is_heard_while_playing_at_the_pace_of_where_it_stands() {
         let movie = movie_of(&[(0, true), (100_000, false)]);
         let state = |at: u64, parts: &[Part], pace: &[Paced]| State { playing: true, clock: Some((Instant::now(), at)), at, parts: parts.to_vec(), pace: pace.to_vec(), ..State::default() };
-        let heard = |s: &State| hearing(s, &movie).map(|(place, stop)| (place / 1000, stop));
+        let heard = |s: &State| hearing(s, &movie).map(|(place, stop, rate)| (place / 1000, stop, rate));
         // the whole recording, to its end
-        assert_eq!(heard(&state(10_000, &[], &[])), Some((10, 101_000)));
+        assert_eq!(heard(&state(10_000, &[], &[])), Some((10, 101_000, 100)));
         // a part followed by what is cut out, and two parts that touch
-        assert_eq!(heard(&state(10_000, &[(0, 40_000), (50_000, 80_000)], &[])), Some((10, 40_000)));
-        assert_eq!(heard(&state(10_000, &[(0, 50_000), (50_000, 80_000), (90_000, 95_000)], &[])), Some((10, 80_000)));
-        // up to where another pace begins, and nothing in it
-        assert_eq!(heard(&state(10_000, &[], &[((30_000, 60_000), 200)])), Some((10, 30_000)));
-        assert_eq!(heard(&state(35_000, &[], &[((30_000, 60_000), 200)])), None);
+        assert_eq!(heard(&state(10_000, &[(0, 40_000), (50_000, 80_000)], &[])), Some((10, 40_000, 100)));
+        assert_eq!(heard(&state(10_000, &[(0, 50_000), (50_000, 80_000), (90_000, 95_000)], &[])), Some((10, 80_000, 100)));
+        // at the pace of the stretch it stands in, the sound going on past where the pace
+        // changes
+        assert_eq!(heard(&state(10_000, &[], &[((30_000, 60_000), 200)])), Some((10, 101_000, 100)));
+        assert_eq!(heard(&state(35_000, &[], &[((30_000, 60_000), 200)])), Some((35, 101_000, 200)));
+        assert_eq!(heard(&state(40_000, &[(30_000, 50_000)], &[((30_000, 60_000), 50)])), Some((40, 50_000, 50)));
         // nothing while it stands still
         assert_eq!(heard(&State { playing: false, ..state(10_000, &[], &[]) }), None);
     }

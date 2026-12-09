@@ -1610,8 +1610,8 @@ impl State {
                 let edges: Vec<u64> = (0..=columns).map(|i| time_of(a + i as f32 * COLUMN)).collect();
                 for (i, tall) in wave.heights(&edges).into_iter().enumerate() {
                     let middle = time_of(a + (i as f32 + 0.5) * COLUMN);
-                    // what is cut out, or played at another pace, is not heard in what is saved
-                    let kept = sh.edit.parts.at(middle).is_some_and(|k| sh.edit.parts.rate(k) == 100);
+                    // what is cut out is not heard in what is saved
+                    let kept = sh.edit.parts.at(middle).is_some();
                     let size = vec2(2.0, (tall * (heard_lane.height() - 8.0)).max(1.0));
                     painter.rect_filled(Rect::from_center_size(pos2(a + (i as f32 + 0.5) * COLUMN, heard_lane.center().y), size), CornerRadius::ZERO, if kept { SOUND } else { SWITCH_OFF });
                 }

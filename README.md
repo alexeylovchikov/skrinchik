@@ -434,13 +434,16 @@ such a file; an old player may show the pictures without the sound.
 
 In the editor a recording with sound has one more lane under its time line, with the wave
 of the sound: a bar every few points, as tall as the sound there is loud. The wave is purple
-where the sound is heard in what is saved, and grey where it is not: in what is cut out and
-in a part played at another pace. A click or a drag on the wave sends the recording there,
-as on the times above. The sound plays along with the pictures, through the device the
-system plays sound through, and passes over what is cut out as the pictures do; a part at
-another pace plays silently, as it is saved. **Save** and a **smaller copy** keep the sound of the
-parts that are left, each beside its pictures; a part that is played at another pace than
-it was recorded at is silent in the saved file. A GIF has no sound.
+where the sound is heard in what is saved, and grey where it is not: in what is cut out. A
+click or a drag on the wave sends the recording there, as on the times above. The sound
+plays along with the pictures, through the device the system plays sound through, and
+passes over what is cut out as the pictures do. **Save** and a **smaller copy** keep the
+sound of the parts that are left, each beside its pictures. The sound of a part played at
+another pace is played at that pace too, in the window as in the saved file, and keeps its
+tone: a voice at 2× speaks twice as fast but not higher, at 0.5× twice as slowly but not
+lower. It is made anew from short pieces of the sound laid closer together or further apart
+(the way known as WSOLA), so a voice keeps its tone but is not as clean as it was: at 4×
+it is hurried, at 0.5× a long note may sound a little rough. A GIF has no sound.
 
 **The video codec is not part of Skrinchik.** H.264 is covered by patents, and whoever hands out
 an encoder answers for them. So the program has no encoder of its own: on the first recording

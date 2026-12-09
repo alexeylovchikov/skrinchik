@@ -97,7 +97,8 @@ the `Wave` for the time line and one that plays it through `system_sound::Speake
 started anew from where the pictures are when it strays more than 80 ms). Editing: `video_view.rs` (time line
 with `Span` zoom, notes lanes, parts), `cuts.rs` (kept parts + undo), `notes.rs` (shapes with a
 time range, in rows), `follow.rs` (`Scene`: pointer highlight and zoom per time), `trim.rs`
-(lossless cut, re-encodes only up to the next key frame), `export.rs` (GIF, smaller copy,
+(lossless cut, re-encodes only up to the next key frame; the sound of a part at another pace is
+remade by `stretch.rs`, WSOLA that keeps the tone, also used by the player), `export.rs` (GIF, smaller copy,
 frame to editor), `overlay.rs` (notes and censor `veil.rs` squares laid on YUV pictures as
 they are encoded; order: light → notes → zoom).
 
