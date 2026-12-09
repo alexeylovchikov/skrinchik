@@ -35,7 +35,7 @@ The capture cannot be built or run from Linux: `wincap.rs` and the Windows parts
 
 ## 2. Sound in recordings
 
-Released in version 0.12.0 on Windows, and on Linux after it: the sound of the computer and the microphone, both on
+Released in version 0.12.0 on Windows and 0.13.0 on Linux: the sound of the computer and the microphone, both on
 unless turned off in Preferences (with a list of the microphones to choose one from and a
 wave of what the chosen one hears), are read through WASAPI (`winsound.rs`) on Windows and through the PulseAudio library from
 the desktop's sound server (PipeWire or PulseAudio; `linsound.rs`) on Linux,
