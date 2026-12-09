@@ -683,7 +683,8 @@ fn write(path: &Path, status: &Status, slot: &Slot, wake: &dyn Fn(), writer: &mu
                 let (sps, pps) = enc.parameter_sets().ok_or("the encoder gave no parameter sets")?;
                 let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                 let track = mp4::Track { width: yuv.width as u32, height: yuv.height as u32, timescale: TIMESCALE, sps: sps.to_vec(), pps: pps.to_vec(), created, sound: heard.as_ref().map(|h| mp4::Sound { channels: sound::CHANNELS as u8, pre_skip: h.mixer.pre_skip() }) };
-                let mut w = mp4::Writer::create(path, track).map_err(|e| trf("Couldn't write the recording: {}", &[&e]))?;
+                // the file is named, so that what refused it can be looked for
+                let mut w = mp4::Writer::create(path, track).map_err(|e| trf("Couldn't create the file of the recording {}: {}", &[&path.display(), &e]))?;
                 if slot.lock().apart {
                     w.tell_pointer();
                 }
