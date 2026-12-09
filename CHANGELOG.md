@@ -1,6 +1,13 @@
 # Changelog
 
-<!-- last-commit: d6649e292390b3efcdf1eb7d5756afae8390b57f -->
+<!-- last-commit: 691170b4553a959ae59f1d7193d4ba4510794760 -->
+
+## 0.13.0 — 2026-12-09
+
+### New
+- Linux: **Sound in recordings**, as on Windows. A recording of the screen has the sound of the computer and of the microphone in it, mixed into one sound. It is read from the sound server of the desktop (PipeWire or PulseAudio); without one the screen is recorded without sound and the window says so.
+- Linux: the sound is set in **Preferences** under **Screen Recording**: **Sound of the Computer** and **Microphone**, both on unless turned off, with the list of microphones to choose one and a wave of what the chosen one hears.
+- Linux: a recording with sound plays its sound in Skrinchik, in step with the pictures and past what is cut out.
 
 ## 0.12.0 — 2026-12-08
 
