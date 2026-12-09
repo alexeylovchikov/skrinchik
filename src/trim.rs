@@ -114,6 +114,9 @@ pub struct Change {
     /// The stretches of the old recording whose sound is muted: it fades out before each and
     /// in after it, and the pictures stay.
     pub quiet: Vec<Part>,
+    /// The voices said anew over stretches of the old recording, heard there in the place
+    /// of its own sound (those stretches are among `quiet`).
+    pub voices: Vec<crate::player::Dubbed>,
     /// The new recording has no sound at all.
     pub silent: bool,
 }
@@ -299,12 +302,14 @@ struct Heard<'a> {
     muted: Vec<Part>,
     /// The same stretches as they are, as the sound that is made anew counts its samples.
     hush: Vec<(u64, u64)>,
+    /// The voices said anew, as the sound that is made anew counts its samples.
+    voices: Vec<crate::player::Voice>,
 }
 
 impl<'a> Heard<'a> {
     /// The sound of `movie`, if it has any; `file` is the recording, to read the packets from.
     /// `quiet` are the stretches whose sound is muted.
-    fn of(movie: &'a Movie, file: &std::fs::File, quiet: &[Part]) -> Result<Option<Heard<'a>>, Failed> {
+    fn of(movie: &'a Movie, file: &std::fs::File, quiet: &[Part], voices: &[crate::player::Dubbed]) -> Result<Option<Heard<'a>>, Failed> {
         if movie.track.sound.is_none() {
             return Ok(None);
         }
@@ -314,8 +319,10 @@ impl<'a> Heard<'a> {
         let muted = merged(&quiet.iter().map(|&(a, b)| (a.saturating_sub(margin), b.saturating_add(margin))).collect::<Vec<_>>(), movie.length());
         // the times of the packets count from the first sample the encoder put out
         let pre_skip = movie.track.sound.map_or(0, |s| s.pre_skip as u64);
-        let hush = quiet.iter().map(|&(a, b)| ((a * SOUND_RATE as u64 / scale).saturating_sub(pre_skip), (b * SOUND_RATE as u64 / scale).saturating_sub(pre_skip))).collect();
-        Ok(Some(Heard { movie, packets: &movie.sound, file: file.try_clone()?, next: 0, at: 0, scale, quiet: Vec::new(), data: Vec::new(), end: 0, remade: None, made: 0, muted, hush }))
+        let sample = |units: u64| (units * SOUND_RATE as u64 / scale).saturating_sub(pre_skip);
+        let hush = quiet.iter().map(|&(a, b)| (sample(a), sample(b))).collect();
+        let voices = voices.iter().map(|d| (sample(d.span.0), sample(d.span.1), sample(d.at), d.pcm.clone())).collect();
+        Ok(Some(Heard { movie, packets: &movie.sound, file: file.try_clone()?, next: 0, at: 0, scale, quiet: Vec::new(), data: Vec::new(), end: 0, remade: None, made: 0, muted, hush, voices }))
     }
 
     /// A time of the pictures' track in samples of the sound.
@@ -377,6 +384,7 @@ impl<'a> Heard<'a> {
                 let from = (from as i64 + w.sound_samples() as i64 - here as i64).max(0) as u64;
                 let mut sound = crate::player::Sound::new(self.movie, self.file.try_clone()?);
                 sound.hush(self.hush.clone());
+                sound.dub(self.voices.clone());
                 let stretch = (rate != 100).then(|| crate::stretch::Stretch::new(rate));
                 let mut r = Remade { at: self.at, rate, sound, stretch, encoder: crate::sound::Encoder::new()?, stop, until: 0, whole, moved: false };
                 // the encoder puts out what it is given a little late: what it puts out
@@ -487,7 +495,7 @@ fn cut(from: &Path, to: &Path, parts: &[Part], notes: &[(Part, Layer)], job: &Jo
     let created = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     // a recording made without sound has no track for it
     let track = Track { sound: if change.silent { None } else { movie.track.sound }, ..movie.track.clone() };
-    let mut heard = if change.silent { None } else { Heard::of(&movie, &file, &change.quiet)? };
+    let mut heard = if change.silent { None } else { Heard::of(&movie, &file, &change.quiet, &change.voices)? };
     let mut data = Vec::new();
     let mut read = |i: usize, data: &mut Vec<u8>| -> Result<(), Failed> {
         if job.cancel.load(Ordering::Relaxed) {
@@ -1504,6 +1512,42 @@ mod tests {
         let around = |at: usize| pcm[(at - 30) * CHANNELS..(at + 30) * CHANNELS].iter().fold(0.0f32, |m, s| m.max(s.abs()));
         let half = around(RATE as usize - fade / 2);
         assert!(half > 0.15 && half < 0.35, "{half}");
+        tidy(&from);
+    }
+
+    /// How often a second the left channel goes through nought upwards, from `a` to `b`
+    /// seconds.
+    fn pitch(pcm: &[f32], a: f32, b: f32) -> f32 {
+        use crate::sound::{CHANNELS, RATE};
+        let second = |s: f32| ((s * RATE as f32) as usize * CHANNELS).min(pcm.len());
+        let left: Vec<f32> = pcm[second(a)..second(b)].chunks(CHANNELS).map(|c| c[0]).collect();
+        left.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count() as f32 / (b - a)
+    }
+
+    #[test]
+    fn a_voice_said_anew_is_heard_in_the_place_of_the_sound_of_its_piece_also_at_another_pace() {
+        use crate::sound::{CHANNELS, RATE};
+        let from = temp("voiced");
+        let to = from.with_file_name("voiced-cut.mp4");
+        record_tone(&from);
+        // a higher, softer tone said over 1.2 s to 1.8 s
+        let said: Vec<f32> = (0..RATE * 6 / 10).flat_map(|n| [0.3 * (std::f32::consts::TAU * 880.0 * n as f32 / RATE as f32).sin(); CHANNELS]).collect();
+        let voices = vec![crate::player::Dubbed { span: (36_000, 54_000), at: 36_000, pcm: std::sync::Arc::new(said) }];
+        let change = Change { quiet: vec![(36_000, 54_000)], voices: voices.clone(), ..Default::default() };
+        trim_to(&from, &to, &[(0, 90_000)], &[], &change, &Job::default()).unwrap();
+        let pcm = unpacked(&to);
+        assert!((pitch(&pcm, 0.1, 1.1) - 440.0).abs() < 10.0, "{}", pitch(&pcm, 0.1, 1.1));
+        assert!((pitch(&pcm, 1.25, 1.75) - 880.0).abs() < 10.0, "{}", pitch(&pcm, 1.25, 1.75));
+        let (low, high) = loudness(&pcm, 1.25, 1.75);
+        assert!(low > 0.25 && high < 0.35, "{low} {high}");
+        assert!((pitch(&pcm, 1.9, 2.9) - 440.0).abs() < 10.0, "{}", pitch(&pcm, 1.9, 2.9));
+        // in a part played twice as fast, from 1 s to 2 s: the voice is from 1.1 s to 1.4 s,
+        // in its own tone
+        let change = Change { pace: vec![((30_000, 60_000), 200)], ..change };
+        trim_to(&from, &to, &[(0, 90_000)], &[], &change, &Job::default()).unwrap();
+        let pcm = unpacked(&to);
+        assert!((pitch(&pcm, 1.13, 1.37) - 880.0).abs() < 25.0, "{}", pitch(&pcm, 1.13, 1.37));
+        assert!(loudness(&pcm, 1.13, 1.37).0 > 0.2, "{:?}", loudness(&pcm, 1.13, 1.37));
         tidy(&from);
     }
 

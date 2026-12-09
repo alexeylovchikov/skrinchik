@@ -86,9 +86,16 @@ Still to do:
   `trim.rs`, faded in `player::Sound`). To try by hand with speech: the fade at the edges,
   and a muted piece in a part at another pace. Still to do: a louder or softer piece, not
   only a muted one.
-- **Record a new sound in the editor**: speak over the recording again, from the
-  microphone, while it plays, in place of the sound of a part or of the whole of it, when
-  the voice has to be said anew or was recorded badly.
+- **Record a new sound in the editor**: done (not released yet): a voice is said anew over a
+  piece of the sound, after a count of three, while that piece plays at its own pace
+  (`video_view` `Dubbing`, `sound::Take`; kept as `voice-*.skrv` in the project, mixed in
+  `player::Sound`, so the saved file and the window hear the same). Tried with a pretend
+  microphone (a higher tone) end to end, saved and checked. To try by hand: a real
+  microphone on Linux and Windows, how well the voice keeps in step with the pictures (the
+  latency of the device is not taken off), and a long piece. Still to do: a voice over a
+  recording made without sound (it has no sound track to put it in), a voice mixed with the
+  sound that was recorded instead of in its place, and the files of voices that are no
+  longer used being deleted (now they stay in the project until it is).
 - A device that is changed or unplugged while the screen is recorded is not followed: its
   sound is silent from there on.
 

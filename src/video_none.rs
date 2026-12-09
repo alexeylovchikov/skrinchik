@@ -150,6 +150,22 @@ impl State {
 
     pub fn set_sound_off(&mut self, _off: bool) {}
 
+    pub fn set_home(&mut self, _dir: Option<std::path::PathBuf>) {}
+
+    pub fn dubbing(&self) -> Option<(bool, bool)> {
+        None
+    }
+
+    pub fn voiced(&self) -> bool {
+        false
+    }
+
+    pub fn dub(&mut self) -> Option<Event> {
+        None
+    }
+
+    pub fn undub(&mut self) {}
+
     pub fn open_outside(&self, _folder: bool) -> Option<Event> {
         None
     }

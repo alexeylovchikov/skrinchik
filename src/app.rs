@@ -1593,15 +1593,12 @@ impl App {
         let wanted = self.film_wanted.take();
         let (Some(root), Some(path)) = (self.history_root.clone(), self.video.path().map(|p| p.to_path_buf())) else { return };
         let known = wanted.filter(|(of, _)| *of == path).map(|(_, id)| id).or_else(|| history::recording_of(&root, &path));
-        let id = match known {
-            Some(id) => {
-                if let Some((_, manifest)) = history::recording(&root, &id) {
-                    self.video.restore(&manifest);
-                }
-                id
-            }
-            None => history::new_id(history::now()),
-        };
+        // the voices said anew over the recording are kept in its project
+        let id = known.clone().unwrap_or_else(|| history::new_id(history::now()));
+        self.video.set_home(Some(root.join(&id)));
+        if let Some((_, manifest)) = known.and_then(|id| history::recording(&root, &id)) {
+            self.video.restore(&manifest);
+        }
         let thumbed = history::has_thumb(&root, &id);
         self.film = Some(Film { id, serial: self.video.serial(), thumbed });
     }
@@ -6122,14 +6119,27 @@ impl App {
                         // the piece of the sound that is chosen, or the one the recording
                         // stands in, muted or not, cut in two, and the whole sound off: the
                         // list stays open, for more than one can be done
-                        if let Some((muted, off)) = self.video.sound() {
-                            let rows = [(tr("Mute This Piece"), "M"), (tr("Cut the Sound in Two Here"), ""), (tr("No Sound in the Whole Recording"), "")];
+                        // a voice is said anew over the piece, or taken away from it again; the
+                        // list closes while one is said
+                        if let (Some((muted, off)), Some((can_dub, false))) = (self.video.sound(), self.video.dubbing()) {
+                            let voiced = self.video.voiced();
+                            let rows = [(tr("Mute This Piece"), "M"), (tr("Cut the Sound in Two Here"), ""), (tr("No Sound in the Whole Recording"), ""), (tr("Record a New Voice Over This Piece"), "V"), (tr("Remove the New Voice"), "")];
                             ui.set_width(menu_width(ui, rows.iter().copied(), 26.0, 200.0));
                             if menu_item_icon(ui, if muted { ic::CHECK } else { "" }, rows[0].0, rows[0].1) {
                                 self.video.set_muted(!muted);
                             }
                             if menu_item_icon(ui, "", rows[1].0, rows[1].1) {
                                 self.video.split_sound();
+                            }
+                            ui.separator();
+                            if ui.add_enabled_ui(can_dub, |ui| menu_item_icon(ui, ic::MICROPHONE, rows[3].0, rows[3].1)).inner {
+                                if let Some(crate::video_view::Event::Toast(t)) = self.video.dub() {
+                                    self.show_toast(t);
+                                }
+                                close = true;
+                            }
+                            if voiced && menu_item_icon(ui, "", rows[4].0, rows[4].1) {
+                                self.video.undub();
                             }
                             ui.separator();
                             if menu_item_icon(ui, if off { ic::CHECK } else { "" }, rows[2].0, rows[2].1) {

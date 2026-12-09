@@ -44,6 +44,34 @@ pub enum Unopened {
     Failed(String),
 }
 
+/// A voice said anew over a stretch of a recording, heard there in the place of its own
+/// sound: the stretch, where the first sample of the voice is heard (both in units of the
+/// track), and the voice itself, left and right in turn.
+#[derive(Clone)]
+pub struct Dubbed {
+    pub span: Part,
+    pub at: u64,
+    pub pcm: Arc<Vec<f32>>,
+}
+
+impl PartialEq for Dubbed {
+    /// The same stretch with the same voice: a voice is compared by where it is kept, not
+    /// sample by sample.
+    fn eq(&self, other: &Dubbed) -> bool {
+        self.span == other.span && self.at == other.at && Arc::ptr_eq(&self.pcm, &other.pcm)
+    }
+}
+
+impl std::fmt::Debug for Dubbed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Dubbed({:?} from {}, {} samples)", self.span, self.at, self.pcm.len() / sound::CHANNELS)
+    }
+}
+
+/// A voice as `Sound` hears it: where it is heard from and to, where its first sample is,
+/// in samples of the recording as `Sound::go` counts them, and the voice.
+pub(crate) type Voice = (u64, u64, u64, Arc<Vec<f32>>);
+
 /// When going somewhere has taken this long with nothing new on the screen, the picture it
 /// has got to is shown on the way, so that a long way does not look like nothing happening.
 const ON_THE_WAY: Duration = Duration::from_millis(150);
@@ -74,6 +102,8 @@ struct State {
     pace: Vec<Paced>,
     /// The stretches whose sound is muted, in units of the track.
     quiet: Vec<Part>,
+    /// The voices said anew over stretches of it.
+    voices: Vec<Dubbed>,
 }
 
 /// The part that playing is in at a time, or comes to next: none after the last one.
@@ -301,6 +331,16 @@ impl Player {
         }
     }
 
+    /// Lets these voices said anew be heard over their stretches, from what is heard next on;
+    /// the sound of the recording there is to be muted with `hush`.
+    pub fn dub(&self, voices: &[Dubbed]) {
+        let mut s = self.shared.lock();
+        if s.voices != voices {
+            s.voices = voices.to_vec();
+            self.shared.changed.notify_all();
+        }
+    }
+
     /// The step the times of the pictures are counted in: every picture comes at a whole
     /// number of these, in units of the track. A recording cut at such times has no picture
     /// left that is shown for a sliver of its time only.
@@ -325,6 +365,13 @@ impl Player {
     /// Where the recording stands, in units of the track.
     pub fn place(&self) -> u64 {
         self.units(&self.shared.lock())
+    }
+
+    /// What the clock of playing goes by while it plays: at that moment the recording stood
+    /// at that time, in units of the track. None until the first picture is due.
+    pub fn clock(&self) -> Option<(Instant, u64)> {
+        let s = self.shared.lock();
+        s.clock.filter(|_| s.playing)
     }
 
     /// When the picture that is shown at a time came, and when the next one takes its place.
@@ -495,6 +542,8 @@ pub(crate) struct Sound<'a> {
     piece: Vec<f32>,
     /// The stretches that are muted, in samples of the recording as `go` counts them.
     quiet: Vec<(u64, u64)>,
+    /// The voices said anew that are heard over the sound.
+    voices: Vec<Voice>,
 }
 
 /// How long the sound takes to fall silent before a muted stretch, and to come back after
@@ -517,7 +566,13 @@ const PRE_ROLL: usize = 8;
 
 impl<'a> Sound<'a> {
     pub(crate) fn new(movie: &'a Movie, file: File) -> Sound<'a> {
-        Sound { movie, file, decoder: None, next: 0, pcm: Default::default(), at: 0, data: Vec::new(), piece: Vec::new(), quiet: Vec::new() }
+        Sound { movie, file, decoder: None, next: 0, pcm: Default::default(), at: 0, data: Vec::new(), piece: Vec::new(), quiet: Vec::new(), voices: Vec::new() }
+    }
+
+    /// Lets these voices be heard over their stretches, from what is taken next on. Each
+    /// comes in and goes out as fast as a muted stretch does, not to be heard as a click.
+    pub(crate) fn dub(&mut self, voices: Vec<Voice>) {
+        self.voices = voices;
     }
 
     /// Mutes these stretches, in samples of the recording as `go` counts them: what is taken
@@ -579,6 +634,17 @@ impl<'a> Sound<'a> {
                 both.iter_mut().for_each(|s| *s *= kept);
             }
         }
+        for (a, b, first, pcm) in &self.voices {
+            let (a, b, first) = (*a as i64, (*b).min(end) as i64, *first as i64);
+            for t in a.max(self.at).max(first)..b.min(self.at + count as i64) {
+                let Some(said) = pcm.get((t - first) as usize * sound::CHANNELS..(t - first + 1) as usize * sound::CHANNELS) else { break };
+                let ramp = ((t - a + 1).min(b - t) as f32 / FADE as f32).min(1.0);
+                let n = (t - self.at) as usize * sound::CHANNELS;
+                for (o, v) in out[n..n + sound::CHANNELS].iter_mut().zip(said) {
+                    *o = (*o + v * ramp).clamp(-1.0, 1.0);
+                }
+            }
+        }
         self.at += count as i64;
         out
     }
@@ -610,8 +676,9 @@ fn speak(movie: &Movie, file: File, shared: &Shared) {
     let mut fed: Option<(u64, u64, u32)> = None;
     // the sound at a pace other than the recording's
     let mut stretch: Option<Stretch> = None;
-    // the muted stretches the sound was last given
+    // the muted stretches the sound was last given, and the voices said anew
     let mut quiet: Vec<Part> = Vec::new();
+    let mut voices: Vec<Dubbed> = Vec::new();
     loop {
         let heard = {
             let s = shared.lock();
@@ -621,6 +688,10 @@ fn speak(movie: &Movie, file: File, shared: &Shared) {
             if s.quiet != quiet {
                 quiet = s.quiet.clone();
                 sound.hush(quiet.iter().map(|&(a, b)| (samples(movie, a), samples(movie, b))).collect());
+            }
+            if s.voices != voices {
+                voices = s.voices.clone();
+                sound.dub(voices.iter().map(|d| (samples(movie, d.span.0), samples(movie, d.span.1), samples(movie, d.at), d.pcm.clone())).collect());
             }
             let heard = hearing(&s, movie);
             if heard.is_none() && fed.is_none() {

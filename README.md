@@ -453,6 +453,26 @@ it covered, also in a part at another pace. The sound fades out over a few thous
 second before a muted piece and comes back the same way after it, so that no click is heard.
 All of it is a step that **Undo** goes back on, and is kept with the recording in the history.
 
+A voice can be said anew over a piece of the sound, when it was recorded badly or has to be
+said otherwise: **Record a New Voice Over This Piece** in the list of the speaker, or **V**,
+does it for the piece that is chosen, or else for the one the recording stands in (cut the
+piece out with the scissors first). A count of three is shown over the picture while the
+microphone is opened (the one chosen in Preferences for recordings, or the system's own);
+then the piece plays from its start as it was recorded, at its own pace and with what is cut
+out of it, so that what is said lies under the pictures it is said over, and its own sound is
+not heard. What the microphone hears is taken until the piece ends, or until **Space** (or
+the play button) stops it: the rest of the piece is silent then. **Esc** gives it up at any
+moment, also during the count, and so does the button in place of Save. The new voice takes
+the place of the sound of the piece, in the window and in what is saved: the piece lies brown
+in its lane with the wave of the voice in orange and a microphone on it. Like muting, the voice
+stays at the times it was said at: cut the pictures afterwards, or play its part at another
+pace, and it goes with them (at 2× it is heard twice as fast, in its own tone); cut the piece
+of the sound in two and both halves keep their part of it; mute a half and only the other
+is heard. **Remove the New Voice** in the same list brings back the sound that was recorded,
+and **Undo** and **Redo** go back and forth over a voice as over any other change. The voice
+is kept in the recording's project in the history, packed with Opus. Only a recording that
+has sound can have a voice said anew: one recorded without sound has no lane for it yet.
+
 The sound plays along with the pictures, through the device the system plays sound through, and
 passes over what is cut out as the pictures do, and is silent where it is muted. **Save** and a **smaller copy** keep the
 sound of the parts that are left, each beside its pictures. The sound of a part played at

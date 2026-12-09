@@ -260,17 +260,30 @@ pub struct Hush {
     muted: Vec<bool>,
     /// Nothing of the sound is heard, and the saved recording has none.
     off: bool,
+    /// The voice said anew over each piece, heard in the place of its own sound: one for
+    /// each piece, as `muted`.
+    voices: Vec<Option<Dub>>,
+}
+
+/// A voice said anew over a piece of the sound: the file it is kept in, by its name, and
+/// where in the recording its first sample is heard. It stays at that time when the piece
+/// is cut or its edges are moved, so that what was said stays with the pictures it was
+/// said over.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dub {
+    pub name: String,
+    pub at: u64,
 }
 
 impl Hush {
     /// The whole sound as one piece that is heard.
     pub fn whole(length: u64, least: u64) -> Hush {
-        Hush { length, least: least.clamp(1, length.max(1)), cuts: Vec::new(), muted: vec![false], off: false }
+        Hush { length, least: least.clamp(1, length.max(1)), cuts: Vec::new(), muted: vec![false], off: false, voices: vec![None] }
     }
 
     /// The pieces as they were written down: None if they are not pieces the sound of a
-    /// recording this long can have.
-    pub fn kept(length: u64, least: u64, cuts: &[u64], muted: &[bool], off: bool) -> Option<Hush> {
+    /// recording this long can have. No `voices` at all is none over any piece.
+    pub fn kept(length: u64, least: u64, cuts: &[u64], muted: &[bool], off: bool, voices: Vec<Option<Dub>>) -> Option<Hush> {
         let whole = Hush::whole(length, least);
         let mut from = 0u64;
         for &cut in cuts.iter().chain([&length]) {
@@ -279,7 +292,8 @@ impl Hush {
             }
             from = cut;
         }
-        (muted.len() == cuts.len() + 1).then(|| Hush { cuts: cuts.to_vec(), muted: muted.to_vec(), off, ..whole })
+        let voices = if voices.is_empty() { vec![None; muted.len()] } else { voices };
+        (muted.len() == cuts.len() + 1 && voices.len() == muted.len()).then(|| Hush { cuts: cuts.to_vec(), muted: muted.to_vec(), off, voices, ..whole })
     }
 
     /// Each piece from its start up to (not including) its end, and whether it is muted.
@@ -308,9 +322,40 @@ impl Hush {
         self.off
     }
 
-    /// Something of the sound is not heard.
+    /// Something of the sound is not heard as it was recorded.
     pub fn hushes(&self) -> bool {
-        self.off || self.muted.contains(&true)
+        self.off || self.muted.contains(&true) || self.voices.iter().any(Option::is_some)
+    }
+
+    /// The voice said anew over piece `i`.
+    pub fn voice(&self, i: usize) -> Option<&Dub> {
+        self.voices.get(i)?.as_ref()
+    }
+
+    /// Lays a voice said anew over piece `i`, or takes it away (`None`), and says whether
+    /// that is a change. A piece with a voice of its own is heard again if it was muted.
+    pub fn set_voice(&mut self, i: usize, voice: Option<Dub>) -> bool {
+        let Some(now) = self.voices.get_mut(i) else { return false };
+        let unmuted = voice.is_some() && std::mem::replace(&mut self.muted[i], false);
+        std::mem::replace(now, voice.clone()) != voice || unmuted
+    }
+
+    /// The stretches in which a voice said anew is heard, each with its voice: pieces next
+    /// to each other with the same voice as one. None while the sound is off, and none over
+    /// a piece that is muted.
+    pub fn voiced(&self) -> Vec<(Part, Dub)> {
+        if self.off {
+            return Vec::new();
+        }
+        let mut out: Vec<(Part, Dub)> = Vec::new();
+        for (i, (part, muted)) in self.pieces().into_iter().enumerate() {
+            let Some(dub) = self.voices[i].as_ref().filter(|_| !muted) else { continue };
+            match out.last_mut() {
+                Some(last) if last.0.1 == part.0 && last.1 == *dub => last.0.1 = part.1,
+                _ => out.push((part, dub.clone())),
+            }
+        }
+        out
     }
 
     /// Cuts the piece heard at `time` in two there, if both halves are long enough: both are
@@ -323,6 +368,7 @@ impl Hush {
         }
         self.cuts.insert(i, time);
         self.muted.insert(i, self.muted[i]);
+        self.voices.insert(i, self.voices[i].clone());
         true
     }
 
@@ -354,13 +400,14 @@ impl Hush {
         self.cuts[k] = time.clamp(low, high.max(low));
     }
 
-    /// The stretches of the recording in which the sound is muted, in the fewest of them:
-    /// the whole recording when its sound is off.
+    /// The stretches of the recording in which its own sound is not heard, in the fewest of
+    /// them: the muted pieces and those with a voice said anew, and the whole recording when
+    /// its sound is off.
     pub fn quiet(&self) -> Vec<Part> {
         if self.off {
             return vec![(0, self.length)];
         }
-        let muted: Vec<Part> = self.pieces().into_iter().filter(|p| p.1).map(|p| p.0).collect();
+        let muted: Vec<Part> = self.pieces().into_iter().enumerate().filter(|(i, p)| p.1 || self.voices[*i].is_some()).map(|(_, p)| p.0).collect();
         merged(&muted, self.length)
     }
 }
@@ -683,13 +730,46 @@ mod tests {
 
     #[test]
     fn pieces_of_the_sound_that_were_written_down_are_taken_back_only_if_they_can_be() {
-        let h = Hush::kept(1000, 10, &[300, 700], &[false, true, false], true).unwrap();
+        let h = Hush::kept(1000, 10, &[300, 700], &[false, true, false], true, Vec::new()).unwrap();
         assert_eq!((h.pieces()[1], h.off()), (((300, 700), true), true));
-        assert!(Hush::kept(1000, 10, &[], &[true], false).is_some());
+        assert!(Hush::kept(1000, 10, &[], &[true], false, Vec::new()).is_some());
         // out of order, too short, past the end, and a flag too few
-        assert!(Hush::kept(1000, 10, &[700, 300], &[false; 3], false).is_none());
-        assert!(Hush::kept(1000, 10, &[300, 305], &[false; 3], false).is_none());
-        assert!(Hush::kept(1000, 10, &[995], &[false; 2], false).is_none());
-        assert!(Hush::kept(1000, 10, &[300], &[false], false).is_none());
+        assert!(Hush::kept(1000, 10, &[700, 300], &[false; 3], false, Vec::new()).is_none());
+        assert!(Hush::kept(1000, 10, &[300, 305], &[false; 3], false, Vec::new()).is_none());
+        assert!(Hush::kept(1000, 10, &[995], &[false; 2], false, Vec::new()).is_none());
+        assert!(Hush::kept(1000, 10, &[300], &[false], false, Vec::new()).is_none());
+        // a voice for each piece, or none at all
+        let dub = Dub { name: "a".into(), at: 300 };
+        let h = Hush::kept(1000, 10, &[300], &[false; 2], false, vec![None, Some(dub.clone())]).unwrap();
+        assert_eq!(h.voice(1), Some(&dub));
+        assert!(Hush::kept(1000, 10, &[300], &[false; 2], false, vec![None]).is_none());
+    }
+
+    #[test]
+    fn a_voice_said_anew_takes_the_place_of_the_sound_of_its_piece_and_stays_where_it_was_said() {
+        let mut h = Hush::whole(1000, 10);
+        assert!(h.split(300) && h.split(700) && h.set_muted(1, true));
+        let dub = Dub { name: "voice".into(), at: 300 };
+        // the muted piece is heard again, with its new voice
+        assert!(h.set_voice(1, Some(dub.clone())) && !h.set_voice(1, Some(dub.clone())));
+        assert!(!h.muted(1) && h.hushes());
+        assert_eq!(h.quiet(), [(300, 700)]);
+        assert_eq!(h.voiced(), [((300, 700), dub.clone())]);
+        // cut in two, both halves keep the voice, which is still heard as one
+        assert!(h.split(500));
+        assert_eq!((h.voice(1), h.voice(2)), (Some(&dub), Some(&dub)));
+        assert_eq!(h.voiced(), [((300, 700), dub.clone())]);
+        // its edge moved, the voice stays at its time
+        h.move_edge(1, false, 350);
+        assert_eq!(h.voiced(), [((350, 700), dub.clone())]);
+        // a muted half is not heard, nor anything with the sound off
+        assert!(h.set_muted(2, true));
+        assert_eq!(h.voiced(), [((350, 500), dub.clone())]);
+        assert_eq!(h.quiet(), [(350, 700)]);
+        assert!(h.set_off(true) && h.voiced().is_empty());
+        // taken away, the piece is heard as it was recorded
+        let mut h = Hush::whole(1000, 10);
+        assert!(h.set_voice(0, Some(dub)) && h.set_voice(0, None));
+        assert!(!h.hushes() && h.quiet().is_empty());
     }
 }

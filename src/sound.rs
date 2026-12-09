@@ -236,6 +236,11 @@ impl Line {
 /// A quiet tone that comes from nowhere in the system, as the sound of a computer would
 /// come, until `off` is set: for checks that have no sound to record.
 pub fn tone(off: Arc<AtomicBool>) -> Line {
+    tone_at(off, 440.0)
+}
+
+/// The same with a tone this high, in vibrations a second.
+pub fn tone_at(off: Arc<AtomicBool>, hz: f32) -> Line {
     let line = Line::default();
     let into = line.clone();
     std::thread::spawn(move || {
@@ -245,7 +250,7 @@ pub fn tone(off: Arc<AtomicBool>) -> Line {
             let now = Instant::now();
             let due = (now.duration_since(begin).as_micros() * RATE as u128 / 1_000_000) as u64;
             // the tone is the same every second, so the count of samples may start over
-            let piece: Vec<f32> = (sent..due).flat_map(|i| [((i % RATE) as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin() * 0.2; CHANNELS]).collect();
+            let piece: Vec<f32> = (sent..due).flat_map(|i| [((i % RATE) as f32 * hz * std::f32::consts::TAU / RATE as f32).sin() * 0.2; CHANNELS]).collect();
             sent = due;
             into.push(&piece, now);
         }
@@ -295,6 +300,78 @@ impl Mixer {
         }
         Ok(())
     }
+}
+
+/// What one line hands over from a moment on, as it comes: a voice said anew over a
+/// recording. A sample that has not come when its time is due is silence, as in a recording.
+pub struct Take {
+    line: Line,
+    begin: Instant,
+    /// How many pieces are taken so far.
+    done: u64,
+    /// What is taken, left and right in turn, from the moment it began.
+    pub pcm: Vec<f32>,
+}
+
+impl Take {
+    /// Takes what `line` hands over from `at` on.
+    pub fn new(line: Line, at: Instant) -> Take {
+        line.begin(at);
+        Take { line, begin: at, done: 0, pcm: Vec::new() }
+    }
+
+    /// Takes the pieces of sound that end by `until` and are not taken yet.
+    pub fn run(&mut self, until: Instant) {
+        let due = (until.saturating_duration_since(self.begin).as_micros() * RATE as u128 / 1_000_000) as u64 / FRAME as u64;
+        while self.done < due {
+            let at = self.pcm.len();
+            self.pcm.resize(at + FRAME * CHANNELS, 0.0);
+            self.line.add(self.done, &mut self.pcm[at..]);
+            self.done += 1;
+        }
+    }
+}
+
+/// What a file of a voice begins with.
+const VOICE: &[u8; 8] = b"SKRVOIC1";
+
+/// Writes `pcm` (left and right in turn) to the file `path`, packed with Opus: the length,
+/// the encoder's run-up and the packets, each after its size.
+pub fn write_voice(path: &std::path::Path, pcm: &[f32]) -> Result<(), String> {
+    let mut encoder = Encoder::new()?;
+    let samples = (pcm.len() / CHANNELS) as u64;
+    let mut out = Vec::with_capacity(pcm.len() / 4 + 64);
+    out.extend_from_slice(VOICE);
+    out.extend_from_slice(&samples.to_le_bytes());
+    out.extend_from_slice(&encoder.pre_skip().to_le_bytes());
+    // the run-up of the encoder and the last piece are filled up with silence
+    let mut whole = pcm[..samples as usize * CHANNELS].to_vec();
+    whole.resize((samples as usize + encoder.pre_skip() as usize).div_ceil(FRAME) * FRAME * CHANNELS, 0.0);
+    for piece in whole.chunks_exact(FRAME * CHANNELS) {
+        let packet = encoder.encode(piece)?;
+        out.extend_from_slice(&(packet.len() as u16).to_le_bytes());
+        out.extend_from_slice(packet);
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(path, out).map_err(|e| e.to_string())
+}
+
+/// The sound of a file `write_voice` wrote, left and right in turn; None for any other file.
+pub fn read_voice(path: &std::path::Path) -> Option<Vec<f32>> {
+    let bytes = std::fs::read(path).ok()?;
+    let rest = bytes.strip_prefix(VOICE.as_slice())?;
+    let samples = u64::from_le_bytes(rest.get(..8)?.try_into().ok()?) as usize;
+    let skip = u16::from_le_bytes(rest.get(8..10)?.try_into().ok()?) as usize;
+    let (mut decoder, mut pcm, mut at) = (Decoder::new().ok()?, Vec::new(), 10);
+    while at < rest.len() {
+        let size = u16::from_le_bytes(rest.get(at..at + 2)?.try_into().ok()?) as usize;
+        decoder.decode(rest.get(at + 2..at + 2 + size)?, &mut pcm).ok()?;
+        at += 2 + size;
+    }
+    let pcm = pcm.get(skip * CHANNELS..)?;
+    (pcm.len() >= samples * CHANNELS).then(|| pcm[..samples * CHANNELS].to_vec())
 }
 
 // ------------------------------------------------------------ the wave of a microphone
@@ -413,6 +490,41 @@ mod tests {
         let rest = &back[10 * FRAME * CHANNELS..];
         assert!((loudness(rest) - 0.5 / 2f32.sqrt()).abs() < 0.03, "{}", loudness(rest));
         assert!((pitch(rest) - 440.0).abs() < 3.0, "{}", pitch(rest));
+    }
+
+    #[test]
+    fn a_voice_kept_in_a_file_comes_back_as_long_and_as_it_was() {
+        let dir = std::env::temp_dir().join(format!("skrinchik-voice-{}", std::process::id()));
+        let path = dir.join("voice-1.skrv");
+        // not a whole number of pieces long
+        let said = tone(330.0, 30, 0.4)[..(30 * FRAME - 123) * CHANNELS].to_vec();
+        write_voice(&path, &said).unwrap();
+        let back = read_voice(&path).unwrap();
+        assert_eq!(back.len(), said.len());
+        let rest = &back[5 * FRAME * CHANNELS..];
+        assert!((loudness(rest) - 0.4 / 2f32.sqrt()).abs() < 0.03, "{}", loudness(rest));
+        assert!((pitch(rest) - 330.0).abs() < 3.0, "{}", pitch(rest));
+        // in step: the tone is where it was, not later by the run-up of the encoder
+        let at = 10 * FRAME * CHANNELS;
+        let near: f32 = said[at..at + 200].iter().zip(&back[at..at + 200]).map(|(a, b)| (a - b).abs()).sum::<f32>() / 200.0;
+        assert!(near < 0.05, "{near}");
+        // any other file is not a voice
+        std::fs::write(&path, b"SKRVOIC1 but no more").unwrap();
+        assert!(read_voice(&path).is_none() && read_voice(&dir.join("none")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_take_hands_over_what_came_in_its_time_and_silence_where_nothing_came() {
+        let line = Line::default();
+        let begin = Instant::now();
+        let mut take = Take::new(line.clone(), begin);
+        // a tenth of a second of sound that came at the end of the first tenth
+        line.push(&vec![0.5; RATE as usize / 10 * CHANNELS], begin + Duration::from_millis(100));
+        take.run(begin + Duration::from_millis(300));
+        assert_eq!(take.pcm.len(), 15 * FRAME * CHANNELS);
+        assert!(take.pcm[..5 * FRAME * CHANNELS].iter().all(|s| *s == 0.5));
+        assert!(take.pcm[5 * FRAME * CHANNELS..].iter().all(|s| *s == 0.0));
     }
 
     #[test]

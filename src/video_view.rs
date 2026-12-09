@@ -15,7 +15,7 @@
 //! is never changed.
 
 use crate::codec;
-use crate::cuts::{Follow, Followed, Hush, Part, Parts, RATES, Steps, ZOOMS};
+use crate::cuts::{Dub, Follow, Followed, Hush, Part, Parts, RATES, Steps, ZOOMS};
 use crate::follow::{LIGHT, Scene, Trail, light_radius};
 use crate::history;
 use crate::i18n::{tr, trf};
@@ -23,7 +23,7 @@ use crate::json::Json;
 use crate::movie::Unreadable;
 use crate::notes::{Held, Notes};
 use crate::overlay::Layer;
-use crate::player::{Player, Unopened, Wave};
+use crate::player::{Dubbed, Player, Unopened, Wave};
 use crate::record_view::free_path;
 use crate::render::{FontChoice, Shape};
 use crate::trim::{Change, Failed, Job, trim_to};
@@ -32,8 +32,10 @@ use crate::widgets::*;
 use egui::{Align2, Color32, CornerRadius, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, pos2, vec2};
 use egui_phosphor::regular as ic;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 /// Whether this system's version of the program plays recordings.
 pub const AVAILABLE: bool = true;
@@ -65,6 +67,9 @@ pub struct State {
     parting: Option<(u64, String)>,
     /// A window of the program is over the recording: the keys are that window's.
     under: bool,
+    /// The folder of the recording's project in the history, where the voices said anew
+    /// over it are kept; without one they are kept in a folder of their own.
+    home: Option<PathBuf>,
 }
 
 /// What is done to a recording: the parts of it that are kept and how fast each is played,
@@ -108,7 +113,9 @@ impl Edit {
         // where the sound is cut in pieces, which of them are muted, and whether all of it is
         let cuts: Vec<String> = self.hush.cuts().iter().map(|c| c.to_string()).collect();
         let muted: Vec<&str> = self.hush.pieces().iter().map(|p| if p.1 { "1" } else { "0" }).collect();
-        let sound = format!("{{\"cuts\":[{}],\"muted\":[{}],\"off\":{}}}", cuts.join(","), muted.join(","), self.hush.off() as u8);
+        // and the voice said anew over each piece: the file it is in and where it starts
+        let voices: Vec<String> = (0..muted.len()).map(|i| self.hush.voice(i).map_or("null".to_string(), |d| format!("{{\"file\":{},\"at\":{}}}", history::quote(&d.name), d.at))).collect();
+        let sound = format!("{{\"cuts\":[{}],\"muted\":[{}],\"off\":{},\"voices\":[{}]}}", cuts.join(","), muted.join(","), self.hush.off() as u8, voices.join(","));
         format!("{{\"size\":[{},{}],\"length\":{length},\"parts\":[{}],\"follow\":[{}],\"crop\":{crop},\"sound\":{sound},\n\"notes\":[\n{}\n]}}", size[0], size[1], parts.join(","), follow.join(","), notes.join(",\n"))
     }
 
@@ -166,7 +173,23 @@ impl Edit {
                     _ => None,
                 };
                 let muted = sound.get("muted")?.items().iter().map(|m| flag(Some(m))).collect::<Option<Vec<bool>>>()?;
-                Hush::kept(length, least, &cuts, &muted, flag(sound.get("off"))?)?
+                // a project written before a voice could be said anew has none; a file is
+                // only ever a name in the folder of the voices
+                let voices = match sound.get("voices") {
+                    None => Vec::new(),
+                    Some(voices) => voices
+                        .items()
+                        .iter()
+                        .map(|v| match v {
+                            Json::Null => Some(None),
+                            v => {
+                                let name = v.get("file")?.str().to_string();
+                                Some(voice_name(&name).then(|| Dub { name, at: whole(v.get("at")).unwrap_or(0) }))
+                            }
+                        })
+                        .collect::<Option<Vec<Option<Dub>>>>()?,
+                };
+                Hush::kept(length, least, &cuts, &muted, flag(sound.get("off"))?, voices)?
             }
         };
         Some(Edit { parts, notes: Notes::kept(length, least, notes.collect::<Option<_>>()?)?, crop, hush })
@@ -296,6 +319,71 @@ struct Showing {
     /// The window only shows what it looks like with the list of what can be made of a
     /// recording open: it is asked for once the button it hangs on has its place.
     menu: bool,
+    /// The voices said anew over the recording that were read from their files, by name;
+    /// None for one whose file is not there or cannot be read, which is silent.
+    voices: HashMap<String, Option<Arc<Vec<f32>>>>,
+    /// A voice that is being said anew over a piece of the sound.
+    dubbing: Option<Dubbing>,
+}
+
+/// How long the count before a voice is said anew takes.
+const COUNT: Duration = Duration::from_secs(3);
+
+/// A voice being said anew over a piece of the sound: first a count of three while the
+/// microphone is opened, then the piece plays as it was recorded, without its sound, and
+/// what the microphone hears is taken, until the piece ends or the user stops.
+struct Dubbing {
+    /// The piece, in units of the track.
+    span: Part,
+    /// When the count began.
+    counted: Instant,
+    /// The microphone being opened, on a thread of its own: opening one can take seconds.
+    opening: Option<mpsc::Receiver<Result<Mic, String>>>,
+    mic: Option<Mic>,
+    /// What the microphone heard since playing began.
+    take: Option<crate::sound::Take>,
+    /// When the take began, and when playing stood at the start of the piece by the clock
+    /// of the player, once it is known.
+    began: Option<(Instant, Option<Instant>)>,
+}
+
+/// A microphone that is listened to; dropping it stops the listening.
+struct Mic {
+    line: crate::sound::Line,
+    _capture: Option<crate::system_sound::Capture>,
+    /// The tone that stands for a microphone in automated checks, stopped by this.
+    tone: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for Mic {
+    fn drop(&mut self) {
+        if let Some(off) = &self.tone {
+            off.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Mic {
+    /// The microphone chosen in the preferences, or the system's own; with
+    /// `SKRINCHIK_FAKE_CAPTURE` a tone higher than the one a pretend recording has.
+    fn open() -> Result<Mic, String> {
+        if std::env::var_os("SKRINCHIK_FAKE_CAPTURE").is_some() {
+            let off = Arc::new(AtomicBool::new(false));
+            return Ok(Mic { line: crate::sound::tone_at(off.clone(), 660.0), _capture: None, tone: Some(off) });
+        }
+        use crate::system_sound::Source;
+        let (capture, mut lines, failed) = crate::system_sound::open(&[Source::Microphone(crate::sound::Choice::load().device)]);
+        match lines.pop() {
+            Some(line) => Ok(Mic { line, _capture: Some(capture), tone: None }),
+            None => Err(failed.into_iter().next().map_or_else(|| "no microphone".to_string(), |(_, why)| why)),
+        }
+    }
+}
+
+/// Whether a voice's file name is one this program gives: a plain name, never a way to
+/// another folder.
+fn voice_name(name: &str) -> bool {
+    !name.is_empty() && name.len() < 100 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') && !name.starts_with('.')
 }
 
 enum Hold {
@@ -485,6 +573,21 @@ const NOTE_PICKED: Color32 = Color32::from_rgb(0x5a, 0xa2, 0xf2);
 const SOUND: Color32 = Color32::from_rgb(0xa0, 0x84, 0xf0);
 /// The ground of a piece of the sound that is muted.
 const MUTED: Color32 = Color32::from_rgb(0x2c, 0x24, 0x2a);
+/// The wave of a voice said anew, and the ground of its piece.
+const VOICE: Color32 = Color32::from_rgb(0xf0, 0xb4, 0x5a);
+const VOICED: Color32 = Color32::from_rgb(0x33, 0x2a, 0x1a);
+/// The ground of the piece a voice is being said over now.
+const TAKING: Color32 = Color32::from_rgb(0x3a, 0x1c, 0x1c);
+
+/// How loud a voice is at its loudest from sample `from` to `to`, as high as its bar on the
+/// time line is: none where it says nothing.
+fn voice_height(pcm: &[f32], from: u64, to: u64) -> Option<f32> {
+    let channels = crate::sound::CHANNELS as u64;
+    let said = pcm.get((from * channels) as usize..((to.max(from + 1) * channels) as usize).min(pcm.len()))?;
+    // every fourth sample is enough to see how loud it is
+    let loudest = said.iter().step_by(4).fold(0.0f32, |m, s| m.max(s.abs()));
+    Some(crate::sound::height(loudest))
+}
 
 /// `0:03.2`, or `1:02:03.2` from an hour on: a time to the tenth of a second.
 /// A pace in words: `2×`, `0.5×`.
@@ -582,7 +685,7 @@ impl Showing {
         let trail = player.as_ref().and_then(|p| p.trail());
         let wave = player.as_ref().and_then(|p| p.wave());
         let weight = player.as_ref().and_then(|_| std::fs::metadata(&path).ok()).map_or(0, |m| m.len());
-        Showing { serial: serial(), path, weight, size, player, texture: None, shown: None, large: None, trail, wave, pixels: None, hold: None, sent: None, line: (1.0, 0.0), head: 0, show: false, grip: None, pretend, grid, edit, steps: Steps::default(), picked: None, out: Vec::new(), stale: true, begun: None, chosen: None, follow: 0, saving: None, stored: None, menu: false, framed: None, framing: false, ask: None }
+        Showing { serial: serial(), path, weight, size, player, texture: None, shown: None, large: None, trail, wave, pixels: None, hold: None, sent: None, line: (1.0, 0.0), head: 0, show: false, grip: None, pretend, grid, edit, steps: Steps::default(), picked: None, out: Vec::new(), stale: true, begun: None, chosen: None, follow: 0, saving: None, stored: None, menu: false, framed: None, framing: false, ask: None, voices: HashMap::new(), dubbing: None }
     }
 
     /// Where the recording stands, how long it is, whether it plays, and how many units of
@@ -690,6 +793,88 @@ impl Showing {
         }
     }
 
+    /// Goes on with the voice being said anew: the count, the microphone, playing and
+    /// taking what is heard, until the piece is over or the user stops (`stop`) or gives
+    /// it up (`give_up`). What was said is written to a file in `dir` and laid over the
+    /// piece, as one step that can be gone back on.
+    fn go_on_dubbing(&mut self, ctx: &egui::Context, dir: Option<&Path>, stop: bool, give_up: bool) -> Option<Event> {
+        let (player, d) = (self.player.as_ref()?, self.dubbing.as_mut()?);
+        let span = d.span;
+        if give_up {
+            self.dubbing = None;
+            player.pause();
+            player.go_to(span.0);
+            return None;
+        }
+        if let Some(opening) = &d.opening {
+            match opening.try_recv() {
+                Ok(Ok(mic)) => (d.mic, d.opening) = (Some(mic), None),
+                Ok(Err(why)) => {
+                    self.dubbing = None;
+                    return Some(Event::Toast(trf("Couldn't listen to the microphone: {}", &[&why])));
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.dubbing = None;
+                    return Some(Event::Toast(trf("Couldn't listen to the microphone: {}", &[&"?"])));
+                }
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(30));
+        let Some(take) = &mut d.take else {
+            // after the count, once the microphone listens: the piece plays as it was
+            // recorded, all of it at its own pace, so that what is said lies under the
+            // pictures it is said over
+            if d.counted.elapsed() >= COUNT && let Some(mic) = &d.mic {
+                player.keep(&[span], &[]);
+                let now = Instant::now();
+                player.play();
+                (d.take, d.began) = (Some(crate::sound::Take::new(mic.line.clone(), now)), Some((now, None)));
+            }
+            return None;
+        };
+        let scale = player.scale();
+        // the moment playing stood at the start of the piece, by the player's own clock
+        if let Some((_, anchor @ None)) = &mut d.began
+            && let Some((since, from)) = player.clock()
+        {
+            *anchor = Some(since.checked_sub(Duration::from_secs_f64(from.saturating_sub(span.0) as f64 / scale as f64)).unwrap_or(since));
+        }
+        let now = Instant::now();
+        let over = !player.playing() || player.place() >= span.1;
+        if !(stop || over) {
+            take.run(now.checked_sub(crate::sound::BEHIND).unwrap_or(now));
+            return None;
+        }
+        take.run(now);
+        let Some(Dubbing { take: Some(take), began: Some((began, anchor)), .. }) = self.dubbing.take() else { return None };
+        player.pause();
+        player.go_to(span.0);
+        // the voice from the moment the piece began to play, as long as the piece at most
+        let rate = crate::sound::RATE;
+        let (channels, anchor) = (crate::sound::CHANNELS, anchor.unwrap_or(began));
+        let late = (anchor.saturating_duration_since(began).as_secs_f64() * rate as f64) as usize;
+        let early = (began.saturating_duration_since(anchor).as_secs_f64() * rate as f64) as usize;
+        let mut pcm = vec![0.0f32; early * channels];
+        pcm.extend(take.pcm.get(late * channels..).unwrap_or(&[]));
+        let long = ((span.1 - span.0) as u128 * rate as u128 / scale as u128) as usize;
+        pcm.truncate(long * channels);
+        if pcm.is_empty() {
+            return None;
+        }
+        let name = format!("voice-{}-{}.skrv", history::now(), serial());
+        let Some(dir) = dir else { return Some(Event::Toast(trf("Couldn't keep the voice: {}", &[&"no folder for data"]))) };
+        if let Err(why) = crate::sound::write_voice(&dir.join(&name), &pcm) {
+            return Some(Event::Toast(trf("Couldn't keep the voice: {}", &[&why])));
+        }
+        self.voices.insert(name.clone(), Some(Arc::new(pcm)));
+        // the piece may have been changed meanwhile only by a step back: it is looked for anew
+        if let Some(i) = self.edit.hush.at(span.0).filter(|i| self.edit.hush.pieces()[*i].0.0 == span.0) {
+            self.hush(|h| h.set_voice(i, Some(Dub { name, at: span.0 })));
+        }
+        None
+    }
+
     /// `project.json` of the recording as it is now.
     fn manifest(&self) -> String {
         let name = self.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -700,7 +885,25 @@ impl Showing {
     /// pace of the parts, and `size` if they are made smaller.
     fn change(&self, size: Option<[usize; 2]>) -> Change {
         let crop = self.edit.crop.map(|c| c.map(|v| v as usize));
-        Change { crop, size, pace: self.edit.parts.pace(), follow: self.followed(), quiet: self.edit.hush.quiet(), silent: self.edit.hush.off() }
+        Change { crop, size, pace: self.edit.parts.pace(), follow: self.followed(), quiet: self.edit.hush.quiet(), voices: self.dubbed(), silent: self.edit.hush.off() }
+    }
+
+    /// The voices said anew over the recording that are heard, with their sound, as far as
+    /// their files were read (`read_voices`).
+    fn dubbed(&self) -> Vec<Dubbed> {
+        let voices = self.edit.hush.voiced().into_iter();
+        voices.filter_map(|(span, dub)| Some(Dubbed { span, at: dub.at, pcm: self.voices.get(&dub.name)?.clone()? })).collect()
+    }
+
+    /// Reads the files of the voices said anew that are not read yet, from `dir`.
+    fn read_voices(&mut self, dir: Option<&Path>) {
+        for i in 0..self.edit.hush.pieces().len() {
+            let Some(name) = self.edit.hush.voice(i).map(|d| d.name.clone()) else { continue };
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.voices.entry(name) {
+                let pcm = dir.and_then(|dir| crate::sound::read_voice(&dir.join(entry.key()))).map(Arc::new);
+                entry.insert(pcm);
+            }
+        }
     }
 }
 
@@ -724,12 +927,13 @@ impl State {
     /// The first picture of a recording that was opened has not come yet, or what is left of
     /// it is being written.
     pub fn busy(&self) -> bool {
-        self.showing.as_ref().is_some_and(|s| (s.player.is_some() && s.texture.is_none()) || s.saving.as_ref().is_some_and(|v| v.pretend.is_none()))
+        self.showing.as_ref().is_some_and(|s| (s.player.is_some() && s.texture.is_none()) || s.saving.as_ref().is_some_and(|v| v.pretend.is_none()) || (s.dubbing.is_some() && s.player.is_some()))
     }
 
-    /// Nothing is to be drawn over the recording now: it is being written.
+    /// Nothing is to be drawn over the recording now: it is being written, or a voice is
+    /// said anew over it.
     pub fn locked(&self) -> bool {
-        self.showing.as_ref().is_some_and(|s| s.saving.is_some())
+        self.showing.as_ref().is_some_and(|s| s.saving.is_some() || s.dubbing.is_some())
     }
 
     /// Which recording is on the screen: another number for each one that is shown.
@@ -866,10 +1070,14 @@ impl State {
         (sh.player.is_some() && sh.saving.is_none() && !sh.framing).then(|| Self::ask(sh, None))
     }
 
-    /// Gives up what is being written of the recording.
+    /// Gives up what is being written of the recording, or the voice being said anew.
     pub fn cancel_saving(&mut self) {
         if let Some(sh) = self.showing.as_mut() {
             sh.saving = None;
+            if let (Some(d), Some(player)) = (sh.dubbing.take(), &sh.player) {
+                player.pause();
+                player.go_to(d.span.0);
+            }
         }
     }
 
@@ -964,6 +1172,67 @@ impl State {
             let i = sh.edit.hush.at(at);
             sh.pick(i.map(Pick::Sound));
         }
+    }
+
+    /// Says the folder of the recording's project in the history, where the voices said
+    /// anew over it are kept.
+    pub fn set_home(&mut self, dir: Option<PathBuf>) {
+        self.home = dir;
+    }
+
+    /// Where the voices said anew over the recording are kept.
+    fn voices_dir(&self) -> Option<PathBuf> {
+        self.home.clone().or_else(|| crate::models::data_dir().map(|d| d.join("voices")))
+    }
+
+    /// Whether a voice can be said anew over the piece of the sound that is chosen, or else
+    /// the one the recording stands in, and whether one is being said now.
+    pub fn dubbing(&self) -> Option<(bool, bool)> {
+        let sh = self.showing.as_ref()?;
+        let can = sh.player.is_some() && sh.heard_piece().is_some() && sh.saving.is_none() && !sh.framing && !sh.edit.hush.off();
+        Some((can, sh.dubbing.is_some()))
+    }
+
+    /// Whether that piece has a voice said anew.
+    pub fn voiced(&self) -> bool {
+        self.showing.as_ref().is_some_and(|sh| sh.heard_piece().is_some_and(|i| sh.edit.hush.voice(i).is_some()))
+    }
+
+    /// Begins to say a voice anew over that piece: a count of three, then the piece plays
+    /// without its sound while the microphone is listened to.
+    pub fn dub(&mut self) -> Option<Event> {
+        let sh = self.showing.as_mut()?;
+        Self::begin_dub(sh)
+    }
+
+    fn begin_dub(sh: &mut Showing) -> Option<Event> {
+        if sh.saving.is_some() || sh.dubbing.is_some() || sh.framing {
+            return None;
+        }
+        let i = sh.heard_piece()?;
+        if sh.edit.hush.off() {
+            return Some(Event::Toast(tr("Turn the sound of the recording on first").into()));
+        }
+        let player = sh.player.as_ref()?;
+        let span = sh.edit.hush.pieces()[i].0;
+        player.pause();
+        player.go_to(span.0);
+        let (tx, opening) = mpsc::channel();
+        if let Err(e) = std::thread::Builder::new().name("microphone".into()).spawn(move || {
+            let _ = tx.send(Mic::open());
+        }) {
+            return Some(Event::Toast(trf("Couldn't listen to the microphone: {}", &[&e])));
+        }
+        sh.dubbing = Some(Dubbing { span, counted: Instant::now(), opening: Some(opening), mic: None, take: None, began: None });
+        sh.pick(Some(Pick::Sound(i)));
+        None
+    }
+
+    /// Takes the voice said anew away from that piece: its own sound is heard there again.
+    pub fn undub(&mut self) {
+        let Some(sh) = self.showing.as_mut() else { return };
+        let Some(i) = sh.heard_piece() else { return };
+        sh.hush(|h| h.set_voice(i, None));
     }
 
     /// Turns the sound of the whole recording off, or on again.
@@ -1240,6 +1509,28 @@ impl State {
             sh.edit.parts.set_rate(2, 50);
             sh.picked = Some(Pick::Part(1));
         }
+        if matches!(what, "dub" | "dub-count") {
+            // a recording with sound in two pieces, a voice said anew over the first, and
+            // one being said over the second: counted down, or taken for a few seconds
+            sh.wave = Some(Wave::pretend(83 * second, second));
+            sh.edit.hush.split(30 * second);
+            let rate = crate::sound::RATE as usize;
+            let said = |seconds: usize| Arc::new((0..seconds * rate).flat_map(|n| [((n as f32 / rate as f32 * 3.0).sin().abs() * 0.3) * (n as f32 * 0.05).sin(); crate::sound::CHANNELS]).collect::<Vec<f32>>());
+            sh.voices.insert("voice-1-1.skrv".into(), Some(said(20)));
+            sh.edit.hush.set_voice(0, Some(Dub { name: "voice-1-1.skrv".into(), at: 4 * second }));
+            sh.edit.hush.split(60 * second);
+            let span = (30 * second, 60 * second);
+            let take = (what == "dub").then(|| {
+                let mut take = crate::sound::Take::new(Default::default(), Instant::now());
+                take.pcm = said(7).to_vec();
+                take
+            });
+            // the count stands at its start
+            let counted = Instant::now().checked_add(Duration::from_secs(600)).unwrap_or_else(Instant::now);
+            sh.dubbing = Some(Dubbing { span, counted, opening: None, mic: None, take, began: None });
+            sh.picked = Some(Pick::Sound(1));
+            sh.pretend.0 = if what == "dub" { 37 * second } else { span.0 };
+        }
         if matches!(what, "sound" | "sound-menu") {
             // a recording with sound, a part of it cut out and the end played faster, and
             // its sound cut in three pieces of its own, the middle one muted and chosen
@@ -1459,7 +1750,9 @@ impl State {
     pub fn ui(&mut self, ui: &mut Ui, full: Rect, side: f32) -> Option<Event> {
         let ctx = ui.ctx().clone();
         let mut event = self.saved(&ctx);
+        let voices_dir = self.voices_dir();
         let sh = self.showing.as_mut()?;
+        sh.read_voices(voices_dir.as_deref());
         if let Some(player) = &sh.player {
             if let Some(frame) = player.take_frame() {
                 let image = std::sync::Arc::new(egui::ColorImage::new(frame.size, frame.pixels));
@@ -1495,7 +1788,9 @@ impl State {
         let (mut toggle, mut go): (bool, Option<u64>) = (false, None);
         let (mut step, mut escape, mut save) = (0i64, false, false);
         let (mut split, mut remove, mut undo, mut redo) = (false, false, false, false);
-        let (mut start_here, mut end_here, mut mute) = (false, false, false);
+        let (mut start_here, mut end_here, mut mute, mut voice) = (false, false, false, false);
+        // while a voice is said anew, Space stops and Esc gives it up, and nothing else
+        let dubbing = sh.dubbing.is_some();
         // while the frame of the pictures is being set, the keys are the editor's
         let framing = sh.framing;
         if !ctx.text_edit_focused() && !framing && !self.under {
@@ -1508,6 +1803,9 @@ impl State {
                     return;
                 }
                 toggle = i.key_pressed(Key::Space);
+                if dubbing {
+                    return;
+                }
                 // five seconds with Shift, a picture at a time without
                 for (key, by) in [(Key::ArrowLeft, -1i64), (Key::ArrowRight, 1)] {
                     if i.consume_key(shift, key) {
@@ -1530,12 +1828,13 @@ impl State {
                 start_here = i.consume_key(plain, Key::I);
                 end_here = i.consume_key(plain, Key::O);
                 mute = i.consume_key(plain, Key::M);
+                voice = i.consume_key(plain, Key::V);
             });
         }
         // Esc gives up what was begun last: the writing, the choice of a part, the watching.
         // What was cut or drawn is not given up by a key that is pressed so easily: the
         // button does that
-        if escape {
+        if escape && !dubbing {
             if saving {
                 sh.saving = None;
             } else if sh.picked.is_some() {
@@ -1708,10 +2007,22 @@ impl State {
             if let Some(wave) = &sh.wave {
                 painter.rect_filled(heard_lane, CornerRadius::same(8), Color32::from_rgb(0x1a, 0x1a, 0x1d));
                 let hush = &sh.edit.hush;
+                // the voices said anew that are heard, and the one being said now, with
+                // where their first sample is
+                let mut voices: Vec<(Part, u64, &[f32])> = sh.edit.hush.voiced().into_iter().filter_map(|(span, dub)| Some((span, dub.at, sh.voices.get(&dub.name)?.as_deref()?.as_slice()))).collect();
+                let taking = sh.dubbing.as_ref().map(|d| (d.span, d.take.as_ref().map_or(&[][..], |t| t.pcm.as_slice())));
+                if let Some((span, pcm)) = taking {
+                    voices.retain(|v| v.0.1 <= span.0 || v.0.0 >= span.1);
+                    voices.push((span, span.0, pcm));
+                }
                 for (i, ((from, to), muted)) in hush.pieces().into_iter().enumerate() {
                     let r = Rect::from_min_max(pos2(x_of(from), heard_lane.top()), pos2(x_of(to), heard_lane.bottom()));
-                    if muted || hush.off() {
+                    if taking.is_some_and(|(span, _)| span == (from, to)) {
+                        painter.rect_filled(r.shrink2(vec2(1.0, 1.0)), CornerRadius::same(7), TAKING);
+                    } else if muted || hush.off() {
                         painter.rect_filled(r.shrink2(vec2(1.0, 1.0)), CornerRadius::same(7), MUTED);
+                    } else if hush.voice(i).is_some() {
+                        painter.rect_filled(r.shrink2(vec2(1.0, 1.0)), CornerRadius::same(7), VOICED);
                     }
                     if sh.picked == Some(Pick::Sound(i)) {
                         painter.rect_stroke(r.shrink2(vec2(1.0, 1.0)), CornerRadius::same(7), Stroke::new(2.0, TEXT), StrokeKind::Inside);
@@ -1721,8 +2032,18 @@ impl State {
                 let (a, b) = (x_of(0).max(line.left()), x_of(length).min(line.right()));
                 let columns = ((b - a) / COLUMN).floor().max(0.0) as usize;
                 let edges: Vec<u64> = (0..=columns).map(|i| time_of(a + i as f32 * COLUMN)).collect();
+                let rate = crate::sound::RATE as u128;
+                let sample = |units: u64| (units as u128 * rate / scale.max(1) as u128) as u64;
                 for (i, tall) in wave.heights(&edges).into_iter().enumerate() {
                     let middle = time_of(a + (i as f32 + 0.5) * COLUMN);
+                    // where a voice is said anew, its own wave
+                    if let Some((_, first, pcm)) = voices.iter().find(|v| v.0.0 <= middle && middle < v.0.1) {
+                        let (from, to) = (edges[i].max(*first) - first, edges.get(i + 1).copied().unwrap_or(edges[i]).max(*first) - first);
+                        let tall = voice_height(pcm, sample(from), sample(to)).unwrap_or(0.0) * (heard_lane.height() - 8.0);
+                        let colour = if sh.edit.parts.at(middle).is_some() || taking.is_some() { VOICE } else { SWITCH_OFF };
+                        painter.rect_filled(Rect::from_center_size(pos2(a + (i as f32 + 0.5) * COLUMN, heard_lane.center().y), vec2(2.0, tall.max(1.0))), CornerRadius::ZERO, colour);
+                        continue;
+                    }
                     // what is cut out is not heard in what is saved, and what is muted is not
                     let kept = sh.edit.parts.at(middle).is_some();
                     let muted = hush.off() || hush.at(middle).is_some_and(|i| hush.muted(i));
@@ -1736,10 +2057,12 @@ impl State {
                     painter.vline(x, heard_lane.y_range(), Stroke::new(2.0, Color32::from_rgb(0x25, 0x25, 0x29)));
                     painter.rect_filled(Rect::from_center_size(pos2(x, heard_lane.center().y), vec2(4.0, 12.0)), CornerRadius::same(2), DIM);
                 }
-                for ((from, to), muted) in hush.pieces() {
+                for (i, ((from, to), muted)) in hush.pieces().into_iter().enumerate() {
                     let (l, r) = (x_of(from).max(line.left()), x_of(to).min(line.right()));
                     if (muted || hush.off()) && r - l > 34.0 {
                         painter.text(pos2(l + 16.0, heard_lane.center().y), Align2::CENTER_CENTER, ic::SPEAKER_SLASH, icon_font(14.0), DIM);
+                    } else if (hush.voice(i).is_some() || taking.is_some_and(|(span, _)| span == (from, to))) && r - l > 34.0 {
+                        painter.text(pos2(l + 16.0, heard_lane.center().y), Align2::CENTER_CENTER, ic::MICROPHONE, icon_font(14.0), VOICE);
                     }
                 }
             }
@@ -1752,7 +2075,8 @@ impl State {
 
             // the pointer: an end of a part or of a note is taken hold of near it, a note
             // by its middle, the recording anywhere else
-            let resp = ui.interact(line.expand2(vec2(10.0, 4.0)), Id::new("video-line"), Sense::click_and_drag());
+            // while a voice is said anew the time line only shows where it is
+            let resp = ui.interact(line.expand2(vec2(10.0, 4.0)), Id::new("video-line"), if dubbing { Sense::hover() } else { Sense::click_and_drag() });
             // the row of notes the pointer is in (or would be, above them all), the lane
             // of the parts (`None`), or neither: the times above them
             let row_at = |p: Pos2| ((drawn.bottom() - p.y) / row_h).floor().max(0.0) as usize;
@@ -2078,7 +2402,7 @@ impl State {
         }
 
         // what was asked for is done to the parts and the notes, then to the recording
-        if !saving {
+        if !saving && !dubbing {
             let mute = mute && sh.wave.is_some();
             if split || remove || start_here || end_here || mute {
                 let before = sh.edit.clone();
@@ -2164,9 +2488,61 @@ impl State {
                 event = Some(Self::ask(sh, None));
             }
         }
+        // a voice is said anew: the keys and the buttons that play stop it, and the
+        // recording goes nowhere else meanwhile
+        if voice && !dubbing && let Some(e) = Self::begin_dub(sh) {
+            event = Some(e);
+        }
+        if sh.dubbing.is_some() {
+            if let Some(e) = sh.go_on_dubbing(&ctx, voices_dir.as_deref(), toggle, escape) {
+                event = Some(e);
+            }
+            (toggle, go, step, released) = (false, None, 0, None);
+        }
+        // over the picture: the count, then what is going on and how it is stopped
+        if let Some(d) = &sh.dubbing {
+            let picture = Rect::from_min_max(pos2(area.left(), area.top() + STRIP), pos2(area.right(), band.top()));
+            match &d.take {
+                None => {
+                    let left = COUNT.saturating_sub(d.counted.elapsed());
+                    let what = if left.is_zero() { "…".to_string() } else { (left.as_secs() + 1).to_string() };
+                    painter.circle_filled(picture.center(), 54.0, Color32::from_black_alpha(170));
+                    painter.text(picture.center(), Align2::CENTER_CENTER, what, bold(48.0), TEXT);
+                    let hint = if left.is_zero() { tr("Opening the microphone…") } else { tr("Get ready to speak. Esc gives up") };
+                    painter.text(picture.center() + vec2(0.0, 76.0), Align2::CENTER_CENTER, hint, regular(14.0), TEXT);
+                }
+                Some(take) => {
+                    let said = (take.pcm.len() / crate::sound::CHANNELS) as u64 * scale / crate::sound::RATE;
+                    let words = trf("Recording the voice {}: Space stops, Esc gives up", &[&tenths(said, scale)]);
+                    let galley = painter.layout_no_wrap(words, regular(13.0), TEXT);
+                    let pill = Rect::from_center_size(pos2(picture.center().x, picture.top() + 24.0), vec2(galley.size().x + 44.0, 30.0));
+                    painter.rect_filled(pill, CornerRadius::same(15), Color32::from_black_alpha(190));
+                    let blink = (ctx.input(|i| i.time) * 2.0) as i64 % 2 == 0;
+                    painter.circle_filled(pos2(pill.left() + 16.0, pill.center().y), 5.0, if blink { Color32::from_rgb(0xe5, 0x48, 0x4d) } else { Color32::from_rgb(0x70, 0x2a, 0x2c) });
+                    painter.galley(pos2(pill.left() + 30.0, pill.center().y - galley.size().y / 2.0), galley, TEXT);
+                }
+            }
+        }
         if let Some(player) = &sh.player {
-            player.keep(&sh.edit.parts.merged(), &sh.edit.parts.pace());
-            player.hush(&sh.edit.hush.quiet());
+            match &sh.dubbing {
+                // the piece plays as it was recorded, and its own sound is not heard
+                Some(d) => {
+                    player.keep(&[d.span], &[]);
+                    let mut quiet = sh.edit.hush.quiet();
+                    quiet.push(d.span);
+                    player.hush(&crate::cuts::merged(&quiet, length));
+                }
+                None => {
+                    player.keep(&sh.edit.parts.merged(), &sh.edit.parts.pace());
+                    player.hush(&sh.edit.hush.quiet());
+                }
+            }
+            // a voice said over the piece before is not heard while it is said anew
+            let mut dubbed = sh.dubbed();
+            if let Some(d) = &sh.dubbing {
+                dubbed.retain(|v| v.span.1 <= d.span.0 || v.span.0 >= d.span.1);
+            }
+            player.dub(&dubbed);
             if (sh.hold.is_some() || sh.saving.is_some()) && playing {
                 player.pause();
             }
@@ -2466,6 +2842,23 @@ mod tests {
     }
 
     #[test]
+    fn a_voice_is_only_ever_read_from_a_file_of_the_folder_of_the_voices() {
+        assert!(voice_name("voice-1765300000-3.skrv"));
+        for name in ["", ".skrv", "../voice.skrv", "/etc/passwd", "a/b", "a\\b", "voice 1.skrv"] {
+            assert!(!voice_name(name), "{name}");
+        }
+        // a project that names a file elsewhere keeps its pieces, without that voice
+        let (mut state, _) = window(0);
+        let sh = showing(&mut state);
+        assert!(sh.edit.hush.split(10 * PRETEND_SCALE) && sh.edit.hush.set_voice(1, Some(Dub { name: "voice-1-1.skrv".into(), at: 10 * PRETEND_SCALE })));
+        let kept = state.kept().unwrap().replace("voice-1-1.skrv", "../../x");
+        let (mut again, _) = window(0);
+        assert!(again.restore(&kept));
+        let hush = &showing(&mut again).edit.hush;
+        assert!(hush.cuts() == [10 * PRETEND_SCALE] && hush.voice(1).is_none());
+    }
+
+    #[test]
     fn what_is_done_to_a_recording_is_kept_and_done_to_it_again() {
         let (mut state, mut sheet) = window(0);
         // as it was opened it is written once, and not again while nothing is done
@@ -2488,6 +2881,8 @@ mod tests {
         sh.edit.crop = framed(Some([10, 20, 301, 201]), sh.size);
         // and the sound cut in three pieces, the middle one muted
         assert!(sh.edit.hush.split(10 * PRETEND_SCALE) && sh.edit.hush.split(15 * PRETEND_SCALE) && sh.edit.hush.set_muted(1, true));
+        // and a voice said anew over the last piece
+        assert!(sh.edit.hush.set_voice(2, Some(Dub { name: "voice-1-2.skrv".into(), at: 15 * PRETEND_SCALE })));
         let before = sh.edit.clone();
         // nothing while the pointer holds something on the time line
         sh.hold = Some(Hold::Place { playing: false });
