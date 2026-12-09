@@ -35,12 +35,13 @@ The capture cannot be built or run from Linux: `wincap.rs` and the Windows parts
 
 ## 2. Sound in recordings
 
-Released in version 0.12.0: on Windows the sound of the computer and the microphone, both on
+Released in version 0.12.0 on Windows, and on Linux after it: the sound of the computer and the microphone, both on
 unless turned off in Preferences (with a list of the microphones to choose one from and a
-wave of what the chosen one hears), are read through WASAPI (`winsound.rs`),
+wave of what the chosen one hears), are read through WASAPI (`winsound.rs`) on Windows and through the PulseAudio library from
+the desktop's sound server (PipeWire or PulseAudio; `linsound.rs`) on Linux,
 mixed and packed with Opus (`sound.rs`; libopus is built into the program) into a second
 track of the MP4 file (`mp4.rs`), which `movie.rs` reads back. The editor opens such a
-recording, shows the wave of its sound under the time line and plays it on Windows, and
+recording, shows the wave of its sound under the time line and plays it, and
 **Save** and the smaller copy keep the sound of the parts that are left (`trim.rs`); a GIF
 stays silent.
 
@@ -63,12 +64,17 @@ Still to do:
   but this one play ("process loopback", Windows 10 of May 2020 and later) would not depend
   on which device plays and would follow a change of it; to be tried once the plain way is
   known to work.
-- **Linux**: read the sound through PipeWire (the monitor of the output and the microphone),
-  set in Preferences as on Windows (the system's dialog has no choice of sound).
-- **Play the sound in the editor on Linux** (PipeWire, as it will be read). On Windows it
-  plays through WASAPI in step with the pictures (`player.rs`), and the time line shows its
-  wave; to try by hand: going somewhere while it plays, passing over what is cut out, a
-  long recording, a device that is changed while it plays.
+- **Try more by hand on Linux.** Tried on GNOME with PipeWire: the sound of the computer
+  (the monitor of the default output), the default microphone, a microphone chosen by name
+  and one that is not there all open, and hand their sound over every 16 ms or so
+  (`cargo test linsound -- --ignored --nocapture`); the list of microphones and the wave of
+  the chosen one show in Preferences; a recording of a pretend screen with a tone is played
+  back out loud in step and falls silent when it stops (`player::tests::the_sound_of_a_recording_is_heard_as_it_plays`).
+  Still to try: a real recording of the screen with both sources, listened to; KDE and a
+  desktop with PulseAudio itself; a system without a sound server.
+- **Play the sound in the editor**, to try by hand on both systems: going somewhere while
+  it plays, passing over what is cut out, a long recording, a device that is changed while
+  it plays.
 - **Sound at another pace**: a part played at 0.5×–4× is silent in the saved file; its sound
   would have to be made anew to last as long. When a part is made faster, its sound should
   first be made shorter by cutting out the pauses in it, so that the voice keeps its own

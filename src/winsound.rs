@@ -9,7 +9,7 @@
 //! system is read "in a loop" from the device that plays it, which hands over nothing while
 //! nothing plays; the line the samples go into makes silence of that (see `sound`).
 
-use crate::sound::{CHANNELS, Line, RATE};
+use crate::sound::{BARS, Bars, CHANNELS, Line, Meter, RATE, Wave};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -200,36 +200,6 @@ unsafe fn fetch(capture: &IAudioCaptureClient, mut each: impl FnMut(&[f32], Inst
     }
 }
 
-/// How much sound one bar of a wave stands for: a thirtieth of a second.
-const BAR: usize = RATE as usize / 30;
-/// How many bars of a wave are kept: more than a window shows of them.
-const BARS: usize = 400;
-
-/// Makes the bars of a wave of sound as it comes: the loudest sample of each stretch of
-/// [`BAR`] samples, as a height between nothing and one.
-#[derive(Default)]
-struct Bars {
-    loudest: f32,
-    had: usize,
-}
-
-impl Bars {
-    /// Takes in samples of the left and the right channel in turn, and hands over each bar
-    /// that they fill.
-    fn take(&mut self, samples: &[f32], mut bar: impl FnMut(f32)) {
-        for both in samples.chunks_exact(CHANNELS) {
-            self.loudest = both.iter().fold(self.loudest, |m, s| m.max(s.abs()));
-            self.had += 1;
-            if self.had == BAR {
-                bar(height(self.loudest));
-                *self = Bars::default();
-            }
-        }
-    }
-}
-
-use crate::sound::height;
-
 /// The system's objects for sound can be used on this thread for as long as it is held.
 /// Whatever was made with them has to be gone before it is dropped.
 pub struct Com(bool);
@@ -329,51 +299,6 @@ impl Drop for Speaker {
     }
 }
 
-#[derive(Default)]
-struct Wave {
-    /// The bars heard so far, the newest last, no more than [`BARS`] of them.
-    bars: std::collections::VecDeque<f32>,
-    /// Why nothing is heard, when the microphone did not open or went away.
-    problem: Option<String>,
-}
-
-/// A microphone that is listened to only to show how loud what it hears is, before a
-/// recording: nothing of the sound is kept. Dropping it ends the listening.
-pub struct Meter {
-    /// The microphone listened to: the one with this name of `microphones`, or the one the
-    /// system listens with by default.
-    pub of: Option<String>,
-    wave: Arc<std::sync::Mutex<Wave>>,
-    stop: Arc<AtomicBool>,
-}
-
-impl Drop for Meter {
-    fn drop(&mut self) {
-        // the thread is not waited for: a device that does not answer would hold the window
-        self.stop.store(true, Ordering::Relaxed);
-    }
-}
-
-impl Meter {
-    /// The last `count` bars at most, the newest last, each between nothing and one.
-    pub fn bars(&self, count: usize) -> Vec<f32> {
-        let wave = self.wave.lock().unwrap_or_else(|e| e.into_inner());
-        wave.bars.iter().skip(wave.bars.len().saturating_sub(count)).copied().collect()
-    }
-
-    /// Why the microphone is not heard, if it is not.
-    pub fn problem(&self) -> Option<String> {
-        self.wave.lock().unwrap_or_else(|e| e.into_inner()).problem.clone()
-    }
-
-    /// A meter that listens to nothing and shows a wave that was made up, as of somebody
-    /// speaking: for a picture of the window.
-    pub fn pretend(of: Option<String>) -> Meter {
-        let bars = (0..BARS).map(|n| n as f32).map(|n| (0.12 + 0.75 * (n * 0.37).sin().abs() * (n * 0.045).sin().powi(2)).min(1.0)).collect();
-        Meter { of, wave: Arc::new(std::sync::Mutex::new(Wave { bars, problem: None })), stop: Arc::default() }
-    }
-}
-
 /// Starts listening to a microphone (see [`Meter::of`]), and calls `wake` whenever there is
 /// more of its wave to show, or a word about why there is none.
 pub fn listen(of: Option<String>, wake: impl Fn() + Send + 'static) -> Meter {
@@ -428,48 +353,6 @@ pub fn listen(of: Option<String>, wake: impl Fn() + Send + 'static) -> Meter {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_bar_of_a_wave_is_as_tall_as_its_loudest_sample_is_loud() {
-        assert_eq!(height(0.0), 0.0);
-        assert_eq!(height(0.0005), 0.0);
-        assert!((height(0.01) - 1.0 / 3.0).abs() < 1e-5);
-        assert!((height(0.1) - 2.0 / 3.0).abs() < 1e-5);
-        assert_eq!(height(1.0), 1.0);
-        assert_eq!(height(3.0), 1.0);
-    }
-
-    #[test]
-    fn sound_becomes_thirty_bars_a_second_however_it_is_cut_into_pieces() {
-        // a second of silence with one loud sample in the right channel, a third of a
-        // second in
-        let mut sound = vec![0.0f32; RATE as usize * CHANNELS];
-        sound[(10 * BAR + 7) * CHANNELS + 1] = -0.1;
-        for piece in [sound.len(), 480 * CHANNELS, 441 * CHANNELS, 2 * CHANNELS] {
-            let (mut bars, mut made) = (Bars::default(), Vec::new());
-            for samples in sound.chunks(piece) {
-                bars.take(samples, |bar| made.push(bar));
-            }
-            assert_eq!(made.len(), 30, "in pieces of {piece}");
-            for (n, bar) in made.iter().enumerate() {
-                let tall = if n == 10 { 2.0 / 3.0 } else { 0.0 };
-                assert!((bar - tall).abs() < 1e-5, "bar {n} in pieces of {piece}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_pretend_meter_has_a_wave_to_show_and_nothing_to_say() {
-        let meter = Meter::pretend(Some("2".into()));
-        assert_eq!(meter.of.as_deref(), Some("2"));
-        assert_eq!(meter.problem(), None);
-        let bars = meter.bars(90);
-        assert_eq!(bars.len(), 90);
-        assert!(bars.iter().all(|b| (0.0..=1.0).contains(b)));
-        assert!(bars.iter().any(|b| *b > 0.5) && bars.iter().any(|b| *b < 0.2));
-        // the newest are the last
-        assert_eq!(meter.bars(3), bars[87..]);
-    }
 
     /// Listens to the microphone of this computer for a second and prints its wave:
     /// `cargo test winsound -- --ignored --nocapture`.

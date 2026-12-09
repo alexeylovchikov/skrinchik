@@ -260,9 +260,9 @@ impl State {
     /// The codec is there: on Linux the recording starts, and the system asks what to
     /// share; on Windows the user is asked here what to record.
     fn begin(&mut self, ctx: &egui::Context, path: PathBuf) {
-        // the sound of a screen shared on Linux is not recorded yet
+        // the sound is as the preferences say at this moment
         #[cfg(not(windows))]
-        self.launch(ctx, path, What::Asked, sound::Choice::NONE);
+        self.launch(ctx, path, What::Asked, sound::Choice::load());
         #[cfg(windows)]
         {
             let screens = crate::wincap::screens();

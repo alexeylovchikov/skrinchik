@@ -67,8 +67,15 @@ mod video_view;
 mod widgets;
 #[cfg(windows)]
 mod wincap;
+#[cfg(target_os = "linux")]
+mod linsound;
 #[cfg(windows)]
 mod winsound;
+// the sound of the system, read for a recording and played back to it
+#[cfg(target_os = "linux")]
+use linsound as system_sound;
+#[cfg(windows)]
+use winsound as system_sound;
 
 use std::sync::Arc;
 

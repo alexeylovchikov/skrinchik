@@ -45,7 +45,7 @@ The name is the Russian diminutive of "screenshot".
   The window counts the seconds down and gets out of the picture by itself; Esc or Cancel
   calls the screenshot off.
 - **Screen recording** (Linux and Windows) — **Record the Screen…** in the same menu records a screen or
-  a window into an MP4 file (H.264, up to 30 pictures a second; on Windows with the sound of the computer and the microphone, unless they are turned off in Preferences), which is
+  a window into an MP4 file (H.264, up to 30 pictures a second, with the sound of the computer and the microphone, unless they are turned off in Preferences), which is
   kept in the history as a screenshot is. On Linux the system asks what to share, on Windows
   the program shows the screens, with a small picture of each, and the open windows, with their icons, to choose from; the window then gets out of the way and, when
   it is opened again, shows the time and a Stop button. Stopping the sharing in the system's
@@ -378,7 +378,7 @@ pictures (GNOME does; other desktops were not tried), Skrinchik draws the pointe
 where it is in every picture, which is what the light on the pointer and the larger picture
 around it are made from afterwards (see below); where it cannot, the system draws the
 pointer into the pictures, and nothing more can be made of it. A screen larger than
-3840×2160 is recorded at half its size. On Linux sound is not recorded yet.
+3840×2160 is recorded at half its size.
 
 On Windows the pictures come through Windows.Graphics.Capture, which takes Windows 10
 version 1903 or later. **Record the Screen…** asks what to record, much as the system's own
@@ -398,12 +398,12 @@ with **Stop Recording** in its menu; the time and **Stop** are also in Skrinchik
 which is opened again from the task bar (the only way when the tray icon is hidden in
 Preferences).
 
-**Sound** (Windows). The sound is set in **Preferences**, under **Screen Recording**, with
+**Sound**. The sound is set in **Preferences**, under **Screen Recording**, with
 two switches that are both on unless turned off: **Sound of the Computer** and
 **Microphone**. What is on goes into every recording beside the pictures, both mixed into
-one sound. The sound of the computer is what plays through the device Windows plays sound
+one sound. The sound of the computer is what plays through the device the system plays sound
 through when the recording starts. When **Microphone** is on, the microphones of the
-computer are listed under it: **Default Microphone**, which is the one Windows listens with
+computer are listed under it: **Default Microphone**, which is the one the system listens with
 when the recording starts, and each microphone by its name; a click chooses one, and the
 choice is kept. A chosen microphone that is not there any more (unplugged, turned off) is
 replaced by the default one. Under the list a wave shows what the chosen microphone hears
@@ -411,7 +411,12 @@ at that moment, to check it before recording: a bar for each thirtieth of a seco
 as the sound was loud, the newest at the right; if the microphone cannot be opened, the
 reason is written there instead. Nothing of what it hears is kept, and it is listened to
 only while Preferences are open and the switch is on. A device that is changed while the
-screen is recorded is not followed.
+screen is recorded is not followed. On Windows the sound is read through WASAPI; on Linux
+through the sound server of the desktop (PipeWire, or PulseAudio), by way of the PulseAudio
+library, which the program loads when it needs it: without it, or without a sound server,
+the list of microphones is empty and the screen is recorded without sound, as the window
+then says. The screen-sharing dialog of Linux asks only what to share; the sound is always
+as Preferences say.
 If one of them cannot be opened, the screen is recorded without it, and the window says so
 while the recording goes on and once more when it is saved. The sound is packed with Opus
 (96 kbit/s, 48 kHz, stereo), whose library is built into the program: Opus is free of
@@ -422,10 +427,9 @@ In the editor a recording with sound has one more lane under its time line, with
 of the sound: a bar every few points, as tall as the sound there is loud. The wave is purple
 where the sound is heard in what is saved, and grey where it is not: in what is cut out and
 in a part played at another pace. A click or a drag on the wave sends the recording there,
-as on the times above. On Windows the sound plays along with the pictures, through the
-device Windows plays sound through, and passes over what is cut out as the pictures do; a
-part at another pace plays silently, as it is saved. On Linux the wave is shown and the
-recording plays without its sound. **Save** and a **smaller copy** keep the sound of the
+as on the times above. The sound plays along with the pictures, through the device the
+system plays sound through, and passes over what is cut out as the pictures do; a part at
+another pace plays silently, as it is saved. **Save** and a **smaller copy** keep the sound of the
 parts that are left, each beside its pictures; a part that is played at another pace than
 it was recorded at is silent in the saved file. A GIF has no sound.
 

@@ -524,8 +524,7 @@ fn arrow() -> screen::Look {
 /// track of it. Dropping it ends the reading.
 struct Heard {
     mixer: sound::Mixer,
-    #[cfg(windows)]
-    _capture: Option<crate::winsound::Capture>,
+    _capture: Option<crate::system_sound::Capture>,
     tone: Option<Arc<AtomicBool>>,
 }
 
@@ -546,7 +545,6 @@ fn open_sound(choice: sound::Choice) -> (Option<Heard>, Option<String>) {
     }
     let mut problems: Vec<String> = Vec::new();
     let mut tone = None;
-    #[cfg(windows)]
     let mut capture = None;
     let lines: Vec<sound::Line> = if std::env::var_os("SKRINCHIK_FAKE_CAPTURE").is_some() {
         // For automated checks: a quiet tone in place of what the system would hand over.
@@ -554,11 +552,10 @@ fn open_sound(choice: sound::Choice) -> (Option<Heard>, Option<String>) {
         tone = Some(off.clone());
         vec![sound::tone(off)]
     } else {
-        #[cfg(windows)]
         {
-            use crate::winsound::Source;
+            use crate::system_sound::Source;
             let sources: Vec<Source> = [(choice.system, Source::System), (choice.microphone, Source::Microphone(choice.device.clone()))].into_iter().filter_map(|(on, s)| on.then_some(s)).collect();
-            let (reading, lines, failed) = crate::winsound::open(&sources);
+            let (reading, lines, failed) = crate::system_sound::open(&sources);
             capture = Some(reading);
             problems.extend(failed.into_iter().map(|(source, why)| match source {
                 Source::System => trf("The sound of the computer is not recorded: {}", &[&why]),
@@ -566,9 +563,6 @@ fn open_sound(choice: sound::Choice) -> (Option<Heard>, Option<String>) {
             }));
             lines
         }
-        // the sound of a screen shared on Linux is not read yet
-        #[cfg(not(windows))]
-        Vec::new()
     };
     let heard = if lines.is_empty() {
         None
@@ -576,7 +570,6 @@ fn open_sound(choice: sound::Choice) -> (Option<Heard>, Option<String>) {
         match sound::Mixer::new(lines) {
             Ok(mixer) => Some(Heard {
                 mixer,
-                #[cfg(windows)]
                 _capture: capture,
                 tone,
             }),

@@ -231,7 +231,6 @@ impl Player {
                 player.threads.push(thread);
                 player.wave = Some(wave);
             }
-            #[cfg(windows)]
             {
                 let (m, s) = (player.movie.clone(), player.shared.clone());
                 if let Ok(thread) = File::open(path).and_then(|file| std::thread::Builder::new().name("speaker".into()).spawn(move || speak(&m, file, &s))) {
@@ -552,21 +551,17 @@ fn samples(movie: &Movie, units: u64) -> u64 {
 
 /// How far ahead of what is heard the sound is handed over: enough that a late turn of the
 /// thread is not heard as a gap.
-#[cfg(windows)]
 const AHEAD: u64 = sound::RATE * 60 / 1000;
 /// Sound that is further than this from where the pictures are is started anew from there.
-#[cfg(windows)]
 const ASTRAY: u64 = sound::RATE * 80 / 1000;
 /// How often the thread of the sound looks at where playing stands.
-#[cfg(windows)]
 const LOOK: Duration = Duration::from_millis(10);
 
 /// Plays the sound of `movie` from `file` while the pictures play, until the player is
 /// closed. The device is opened when playing begins, and when it cannot be, the recording
 /// plays without sound until playing begins once more.
-#[cfg(windows)]
 fn speak(movie: &Movie, file: File, shared: &Shared) {
-    use crate::winsound::{Com, Speaker};
+    use crate::system_sound::{Com, Speaker};
     let _com = Com::new();
     let (mut speaker, mut refused): (Option<Speaker>, bool) = (None, false);
     let mut sound = Sound::new(movie, file);
@@ -1158,7 +1153,6 @@ pub(crate) mod tests {
     /// Plays the recording `SKRINCHIK_TEST_HEARD` (with sound, the codec in
     /// `SKRINCHIK_DATA_DIR`) for a second and a half, out loud, and listens to what the
     /// computer plays meanwhile: the sound is heard while it plays, and not once it stands.
-    #[cfg(windows)]
     #[test]
     #[ignore]
     fn the_sound_of_a_recording_is_heard_as_it_plays() {
@@ -1169,7 +1163,7 @@ pub(crate) mod tests {
         })
         .unwrap();
         woken.recv_timeout(Duration::from_secs(10)).expect("the first picture");
-        let (capture, lines, failed) = crate::winsound::open(&[crate::winsound::Source::System]);
+        let (capture, lines, failed) = crate::system_sound::open(&[crate::system_sound::Source::System]);
         assert!(failed.is_empty(), "{failed:?}");
         let mut mixer = sound::Mixer::new(lines).unwrap();
         let t0 = Instant::now();

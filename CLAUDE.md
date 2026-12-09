@@ -45,7 +45,7 @@ exits. It is what CI's Screenshots job and manual UI checks use:
   `app.rs`: `prefs`, `history`, `video-notes`, `record-going`, …; CI's `ci.yml` lists them).
 - `SKRINCHIK_POINTER="press x,y; move x,y; release; key ctrl+Z; type text; scroll dy; wait"`
   scripts input, one step a frame (930×700 window coordinates).
-- `SKRINCHIK_LANG=ru|en|kk`, `SKRINCHIK_FAKE_CAPTURE=1` (pretend screenshot/recording, on Windows with a tone for its sound, no
+- `SKRINCHIK_LANG=ru|en|kk`, `SKRINCHIK_FAKE_CAPTURE=1` (pretend screenshot/recording, with a tone for its sound, no
   portal), `SKRINCHIK_SAVE_AS=<path>` (answers save dialogs), `SKRINCHIK_DATA_DIR` and
   `SKRINCHIK_CONFIG_DIR` (scratch folders; without `SKRINCHIK_DATA_DIR` a `--screenshot` run
   keeps no history and does not listen for other instances, so it never touches the user's data).
@@ -84,14 +84,16 @@ via `ashpd` → `pipewire.rs`, loaded with `libloading` at run time; on Windows 
 `GetCursorInfo`), after the user picked a screen or a window in `record_view`'s own list —
 → OpenH264 (`codec.rs`; downloaded from Cisco on request, checksum-checked, never shipped)
 → `mp4.rs` (fragmented while recording,
-rewritten plain at the end, pointer path stored in the file). Sound (Windows only so far):
-`winsound.rs` reads the sound of the computer and the microphone through WASAPI into the
+rewritten plain at the end, pointer path stored in the file). Sound:
+`winsound.rs` (WASAPI) and `linsound.rs` (the PulseAudio library, loaded with `libloading`,
+which reaches PipeWire's PulseAudio side as well; `main.rs` names either `system_sound`)
+read the sound of the computer and the microphone into the
 lines of `sound.rs`, whose `Mixer` follows the clock of the pictures and packs 20 ms pieces
 with Opus (libopus built in through `opusic-sys`) into a second track of the file, and
 `trim.rs` copies its packets when a recording is saved.
 Reading back: `movie.rs` (only
 files written by `mp4.rs`), `player.rs` (decode thread; with sound also a thread that makes
-the `Wave` for the time line and, on Windows, one that plays it through `winsound::Speaker`,
+the `Wave` for the time line and one that plays it through `system_sound::Speaker`,
 started anew from where the pictures are when it strays more than 80 ms). Editing: `video_view.rs` (time line
 with `Span` zoom, notes lanes, parts), `cuts.rs` (kept parts + undo), `notes.rs` (shapes with a
 time range, in rows), `follow.rs` (`Scene`: pointer highlight and zoom per time), `trim.rs`
