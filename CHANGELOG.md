@@ -1,6 +1,15 @@
 # Changelog
 
-<!-- last-commit: 691170b4553a959ae59f1d7193d4ba4510794760 -->
+<!-- last-commit: e6e935008a944897d3f40ab93bd5c506f99529cc -->
+
+## 0.14.0 — 2026-12-09
+
+### New
+- **Bent arrows**. A selected arrow has a faint round handle in its middle; dragging it bends the arrow into a smooth curve and leaves a bright handle that pulls the curve, with new faint handles beside it for more bends. A double click on a bright handle takes it away, and each drag is one step for Undo. The head follows the curve, and a bent arrow keeps its shape when it is moved, turned, copied or opened again from the history.
+- A selected arrow is now caught along its line and its head, not anywhere in the box around it.
+
+### Fixed
+- When a recording cannot be started because its file cannot be created, the message now names that file.
 
 ## 0.13.0 — 2026-12-09
 
