@@ -124,7 +124,22 @@ impl Window {
 
 /// The command a keyboard shortcut runs to take a screenshot with this program.
 fn capture_command() -> String {
-    let exe = std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| crate::APP_ID.to_string());
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let exe = std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned());
+    capture_command_for(var("FLATPAK_ID"), exe, var("APPIMAGE"), var("APPDIR"))
+}
+
+/// The command for a program running from `exe`. Inside a Flatpak that path is the sandbox's
+/// own (`/app/bin`), which the desktop cannot start: the Flatpak is started by its name. Inside
+/// an AppImage it is a folder mounted for this run only, and the AppImage file is what stays.
+fn capture_command_for(flatpak: Option<String>, exe: Option<String>, appimage: Option<String>, appdir: Option<String>) -> String {
+    if let Some(id) = flatpak {
+        return format!("flatpak run {id} --capture");
+    }
+    let exe = match (exe, appimage, appdir) {
+        (Some(exe), Some(image), Some(dir)) if exe.starts_with(&format!("{}/", dir.trim_end_matches('/'))) => image,
+        (exe, _, _) => exe.unwrap_or_else(|| crate::APP_ID.to_string()),
+    };
     let exe = if exe.contains(' ') { format!("\"{exe}\"") } else { exe };
     format!("{exe} --capture")
 }
@@ -505,4 +520,24 @@ pub(crate) fn shade(ctx: &egui::Context, id: &str, full: Rect) {
         let (r, _) = ui.allocate_exact_size(full.size(), Sense::click_and_drag());
         ui.painter().rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(120));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shortcut_starts_the_program_the_way_it_was_installed() {
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(capture_command_for(None, s("/usr/bin/skrinchik"), None, None), "/usr/bin/skrinchik --capture");
+        assert_eq!(capture_command_for(None, s("/home/a b/skrinchik"), None, None), "\"/home/a b/skrinchik\" --capture");
+        // a Flatpak by its name, not by the path inside its sandbox
+        let id = "io.github.alexeylovchikov.Skrinchik";
+        assert_eq!(capture_command_for(s(id), s("/app/bin/skrinchik"), None, None), format!("flatpak run {id} --capture"));
+        // an AppImage by its file, not by the folder it is mounted in for this run
+        let mounted = s("/tmp/.mount_SkrAb/usr/bin/skrinchik");
+        assert_eq!(capture_command_for(None, mounted, s("/home/a/Skrinchik.AppImage"), s("/tmp/.mount_SkrAb")), "/home/a/Skrinchik.AppImage --capture");
+        // started from a terminal that is itself an AppImage
+        assert_eq!(capture_command_for(None, s("/usr/bin/skrinchik"), s("/home/a/Terminal.AppImage"), s("/tmp/.mount_Term")), "/usr/bin/skrinchik --capture");
+    }
 }
