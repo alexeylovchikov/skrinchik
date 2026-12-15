@@ -6,7 +6,7 @@ CARGO ?= $(shell command -v cargo 2>/dev/null || echo $(HOME)/.cargo/bin/cargo)
 
 .DEFAULT_GOAL := help
 .PHONY: help version bump-patch bump-minor bump-major set-version bump-release \
-	build run test release changelog notices icon rpm-el10 rpm-el9 rpm-el8 deb appimage \
+	build run test release changelog notices icon rpm-el10 rpm-el9 rpm-el8 deb appimage flatpak \
 	windows dist release-all list clean
 
 help:
@@ -29,6 +29,7 @@ help:
 	@echo "  make rpm-el8               RHEL 8 package, also installs on 9 and 10 (container)"
 	@echo "  make deb                   Debian 12+ / Ubuntu 22.04+ package (container)"
 	@echo "  make appimage              AppImage for most Linux systems (container)"
+	@echo "  make flatpak               Flatpak bundle (flatpak-builder, or a container)"
 	@echo "  make dist                  rpm-el10 + rpm-el9 + deb + appimage (the Linux packages)"
 	@echo "  make windows EXE=path      pack a skrinchik.exe built on Windows (MSI and zip)"
 	@echo "  make list                  show what is in dist/"
@@ -100,6 +101,9 @@ deb:
 
 appimage:
 	sh packaging/build-appimage.sh
+
+flatpak:
+	sh packaging/build-flatpak.sh
 
 # The Linux packages. The Windows ones need a program compiled on Windows (make windows); the
 # Release workflow on GitHub builds them all.

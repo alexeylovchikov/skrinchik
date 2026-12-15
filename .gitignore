@@ -21,3 +21,6 @@ Thumbs.db
 
 # Packages built by packaging/*.sh
 /dist
+# Written from Cargo.lock by packaging/build-flatpak.sh
+/packaging/flatpak/cargo-sources.json
+/.flatpak-builder

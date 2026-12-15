@@ -22,6 +22,7 @@ row "*.msi" "Windows 10 and 11, 64-bit: the installer (for all users, asks for a
 row "*.zip" "Windows 10 and 11, 64-bit: the program without installing, unpack and run"
 row "*.deb" "Debian 12 and newer, Ubuntu 22.04 and newer"
 row "*.AppImage" "Any Linux, 64-bit: one file, make it executable and run"
+row "*.flatpak" "Any Linux with Flatpak, 64-bit: \`flatpak install --user ./<file>\` (the runtime comes from Flathub)"
 row "*.el10.x86_64.rpm" "RHEL 10 and compatible"
 row "*.el9.x86_64.rpm" "RHEL 9 and compatible"
 row "*.el8.x86_64.rpm" "RHEL 8 and compatible"

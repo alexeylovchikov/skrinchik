@@ -1,5 +1,5 @@
 # A version tag (vX.Y.Z, made by `make release-all` and pushed) builds the packages — RPM for
-# RHEL 9 and 10, deb, AppImage, and the Windows installer and zip — and publishes them as a
+# RHEL 9 and 10, deb, AppImage, Flatpak, and the Windows installer and zip — and publishes them as a
 # GitHub release, with the section of that version from the changelog as its description.
 # Started by hand (Actions → Release → Run workflow) it only builds: the files stay with the
 # run and nothing is published.
@@ -127,6 +127,32 @@ jobs:
           path: dist/*.AppImage
           if-no-files-found: error
 
+  # Built by flatpak-builder in Flathub's own build image, which the script starts with
+  # docker: the crates are listed from Cargo.lock on the runner first, because that takes
+  # Python modules the image does not have.
+  flatpak:
+    name: Flatpak
+    runs-on: ubuntu-latest
+    env:
+      # the script starts the build image itself
+      SKRINCHIK_IN_CONTAINER: ""
+    steps:
+      - uses: actions/checkout@v7
+      - name: List the crates for the offline build
+        run: sh packaging/build-flatpak.sh --sources-only
+      - name: Build the Flatpak
+        run: sh packaging/build-flatpak.sh
+      # The bundle installed in the build image: it names its runtime, every library the
+      # program is linked with is found in it, and so are PipeWire and PulseAudio, which the
+      # program loads when it records.
+      - name: Check the Flatpak
+        run: sh packaging/build-flatpak.sh --check
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-flatpak
+          path: dist/*.flatpak
+          if-no-files-found: error
+
   # The program is compiled on Windows with the same compiler as in CI, where its tests run:
   # Tesseract and Leptonica are C and C++ compiled from source, and this is the build of them
   # that is known to work. The C runtime is linked in (.cargo/config.toml), so the program
@@ -233,7 +259,7 @@ jobs:
   publish:
     name: Publish the release
     runs-on: ubuntu-latest
-    needs: [rpm, deb, appimage, windows]
+    needs: [rpm, deb, appimage, flatpak, windows]
     if: github.ref_type == 'tag'
     permissions:
       contents: write

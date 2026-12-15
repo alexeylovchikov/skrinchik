@@ -83,7 +83,7 @@ sha2 = "0.11"
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "0.14", default-features = false, features = ["async-io", "screenshot", "screencast"] }
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "background", "screenshot", "screencast"] }
 # PipeWire, which hands over the pictures of a screen being recorded, is loaded when a
 # recording starts: the program is not linked with it.
 libloading = "0.8"

@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- What software centres show about the Flatpak. packaging/flatpak/metainfo.sh puts the
+     releases from CHANGELOG.md in place of the RELEASES line when the Flatpak is built. -->
+<component type="desktop-application">
+  <id>io.github.alexeylovchikov.Skrinchik</id>
+  <name>Skrinchik</name>
+  <summary>Put a screenshot on a background, annotate it and record the screen</summary>
+  <developer id="io.github.alexeylovchikov">
+    <name>Alexey Lovchikov</name>
+  </developer>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <description>
+    <p>
+      Skrinchik takes a screenshot or any other picture and makes it presentable: a solid,
+      gradient or image background behind it, padding around it, rounded corners and a
+      shadow.
+    </p>
+    <ul>
+      <li>Draw on a picture: arrows, shapes, text, numbers, a pen, and blocks that hide what
+        is under them</li>
+      <li>Crop it, read the text in it, and save or copy the result</li>
+      <li>Record the screen with the sound of the computer and the microphone</li>
+      <li>Cut a recording, draw over it, show a part larger around the mouse pointer, and
+        make a GIF of it</li>
+      <li>Keep an icon in the tray, ready for a screenshot</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.alexeylovchikov.Skrinchik.desktop</launchable>
+  <provides>
+    <binary>skrinchik</binary>
+  </provides>
+  <url type="homepage">https://github.com/alexeylovchikov/skrinchik</url>
+  <url type="bugtracker">https://github.com/alexeylovchikov/skrinchik/issues</url>
+  <url type="vcs-browser">https://github.com/alexeylovchikov/skrinchik</url>
+  <url type="donation">https://ko-fi.com/alexeylovchikov</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>The main window with a gradient background</caption>
+      <image>https://raw.githubusercontent.com/alexeylovchikov/skrinchik/main/docs/screenshot.png</image>
+    </screenshot>
+  </screenshots>
+  <categories>
+    <category>Graphics</category>
+  </categories>
+  <keywords>
+    <keyword>screenshot</keyword>
+    <keyword>screen recording</keyword>
+    <keyword>annotate</keyword>
+    <keyword>background</keyword>
+  </keywords>
+  <requires>
+    <display_length compare="ge">720</display_length>
+  </requires>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <content_rating type="oars-1.1"/>
+  RELEASES
+</component>

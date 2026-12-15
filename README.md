@@ -213,7 +213,9 @@ The name is the Russian diminutive of "screenshot".
   without it Preferences says so. **Start at Login** in Preferences writes
   `~/.config/autostart/skrinchik.desktop`, which starts only the tray icon; it is on by
   default where the desktop shows a tray when the program first starts, and off elsewhere.
-  Turning it off ends the background process and takes the file away.
+  Turning it off ends the background process and takes the file away. In the Flatpak the
+  desktop's Background portal writes that entry instead (it may ask once whether Skrinchik may
+  run in the background), and the tray icon works the same.
 - Windows 10 / 11, 64-bit — the program is built and its tests, text recognition included,
   are run by CI, and it is used on Windows 11. A screenshot opens the program's own picker
   over all the monitors, frozen: drag out an area, or choose one screen or a window, then
@@ -246,6 +248,13 @@ x86 processors):
   Install with `sudo apt install ./<file>`.
 - `skrinchik-<version>-x86_64.AppImage` — one file for most other systems (glibc 2.28 or
   newer). Make it executable (`chmod +x <file>`) and start it; nothing is installed.
+- `skrinchik-<version>-x86_64.flatpak` — for any system with Flatpak. Install with
+  `flatpak install --user ./<file>`, which also fetches the freedesktop runtime from Flathub
+  (add Flathub first if it is not there:
+  `flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo`),
+  start it from the applications menu or with `flatpak run io.github.alexeylovchikov.Skrinchik`,
+  and remove it with `flatpak uninstall io.github.alexeylovchikov.Skrinchik`. A newer version is
+  installed the same way, from its file.
 
 The RPM and deb packages put the program into the applications menu with its icon and add it
 to "Open With" for pictures; remove them with `dnf remove skrinchik` or `apt remove skrinchik`.
@@ -341,6 +350,9 @@ changelog section as its description. It refuses a tag that does not match the v
   `packaging/deb/control`), in an Ubuntu 22.04 container;
 - the AppImage (`packaging/build-appimage.sh`), compiled in a RHEL 8 container so that it
   also starts on older systems;
+- the Flatpak (`packaging/build-flatpak.sh`, described in
+  `packaging/flatpak/io.github.alexeylovchikov.Skrinchik.yml`), built by flatpak-builder in
+  Flathub's build image on the freedesktop 26.08 runtime;
 - `skrinchik.exe`, compiled on Windows and packed into the installer and the zip
   (`packaging/build-windows.sh`, with [wixl](https://wiki.gnome.org/msitools) on Linux; the
   installer is described in `packaging/windows/skrinchik.wxs`).
@@ -352,7 +364,10 @@ The Linux packages can also be built on your own computer, into `dist/`: `make d
 the RHEL 10 package right here (`make rpm-el10`, on RHEL 10) and the RHEL 9 package, the deb
 and the AppImage in containers (`make rpm-el9`, `make deb`, `make appimage`), which needs
 podman or docker. `make rpm-el8` builds one package for RHEL 8 that also installs on 9 and
-10. The first build for each system downloads a Rust toolchain into its container image and
+10. `make flatpak` builds the Flatpak with flatpak-builder if it is installed, and in Flathub's
+build image otherwise; it first writes `packaging/flatpak/cargo-sources.json` from
+`Cargo.lock` (Python 3 with `venv`), so that the build itself downloads no crates.
+The first build for each system downloads a Rust toolchain into its container image and
 compiles Tesseract, so it takes a while; what was compiled is kept under `target/`. The RPM
 and deb packages carry a release number after the version (`-1`), written in the spec:
 `make bump-release` raises it to pack the same version again, and a new version starts it

@@ -1,0 +1,84 @@
+# The Flatpak of Skrinchik, built by packaging/build-flatpak.sh (make flatpak) and by the
+# Release workflow into dist/skrinchik-<version>-x86_64.flatpak.
+#
+# Nothing is downloaded while the program is compiled: the crates come from
+# cargo-sources.json, which the script writes from Cargo.lock with flatpak-cargo-generator,
+# and the sources of the text recognition engine (Tesseract and Leptonica) are fetched here
+# at the tags the tesseract-rs crate pins.
+#
+# What the sandbox lets the program reach:
+# - screenshots and screen recordings go through the desktop's portals (Screenshot,
+#   ScreenCast); the portal hands over the PipeWire connection of a recording itself, so
+#   no PipeWire socket is needed;
+# - the sound of the computer and the microphone are read through PulseAudio (which
+#   PipeWire's PulseAudio side answers as well);
+# - the tray icon talks to the StatusNotifierWatcher of the desktop; inside the sandbox it
+#   is registered under the connection's own name, since a sandbox may not own the usual
+#   org.kde.StatusNotifierItem-<pid>-<n> name;
+# - the network is for language models, the H.264 library from Cisco and the update check,
+#   and carries the requests between the program's own windows on 127.0.0.1;
+# - files are opened and saved through the file chooser portal, so no folder is shared.
+id: io.github.alexeylovchikov.Skrinchik
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: skrinchik
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --share=network
+  - --socket=pulseaudio
+  - --talk-name=org.kde.StatusNotifierWatcher
+
+modules:
+  - name: skrinchik
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_HOME: /run/build/skrinchik/cargo
+        CARGO_NET_OFFLINE: 'true'
+        # Tesseract and Leptonica from the sources below, compiled into the build folder.
+        TESSERACT_RS_LEPTONICA_SRC: /run/build/skrinchik/third_party/leptonica
+        TESSERACT_RS_TESSERACT_SRC: /run/build/skrinchik/third_party/tesseract
+        TESSERACT_RS_CACHE_DIR: /run/build/skrinchik/target/tesseract-rs
+        TESSERACT_RS_SKIP_TESSDATA: '1'
+    build-commands:
+      - cargo --offline build --release --locked
+      - install -Dm755 target/release/skrinchik /app/bin/skrinchik
+      # The desktop entry and the icon take the name of the application, which is what
+      # Flatpak exports and what the window's own name is inside the sandbox.
+      - install -Dm644 packaging/linux/skrinchik.desktop /app/share/applications/${FLATPAK_ID}.desktop
+      - sed -i -e "s/^Icon=.*/Icon=${FLATPAK_ID}/" -e "s/^StartupWMClass=.*/StartupWMClass=${FLATPAK_ID}/" /app/share/applications/${FLATPAK_ID}.desktop
+      - install -Dm644 assets/icon/skrinchik.svg /app/share/icons/hicolor/scalable/apps/${FLATPAK_ID}.svg
+      - install -Dm644 assets/icon/skrinchik-256.png /app/share/icons/hicolor/256x256/apps/${FLATPAK_ID}.png
+      # The description for software centres, with the releases taken from the changelog.
+      - sh packaging/flatpak/metainfo.sh > metainfo.xml
+      - install -Dm644 metainfo.xml /app/share/metainfo/${FLATPAK_ID}.metainfo.xml
+      - install -Dm644 -t /app/share/licenses/skrinchik LICENSE THIRD-PARTY-NOTICES.md
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - .git
+          - target
+          - dist
+          - shots
+          - .flatpak-builder
+      - cargo-sources.json
+      # The versions and tags of tesseract-rs 0.6.1 (LEPTONICA_VERSION, TESSERACT_VERSION
+      # in its build.rs); change them together with that crate.
+      - type: git
+        url: https://github.com/DanBloomberg/leptonica.git
+        tag: 1.87.0
+        commit: 13275a278eb55b5746e33f95fbf5a2c8f604b3ab
+        dest: third_party/leptonica
+      - type: git
+        url: https://github.com/tesseract-ocr/tesseract.git
+        tag: 5.5.5
+        commit: 4292f6890aa86ef64eba32090358f40f69dd6d28
+        dest: third_party/tesseract

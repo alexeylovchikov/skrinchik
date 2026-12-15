@@ -12,7 +12,10 @@
 //!
 //! A window that records the screen also writes its port and secret, with its process
 //! number, into the file `recording`, for as long as the recording goes on: the tray icon
-//! shows the recording from it and asks that very window to stop it.
+//! shows the recording from it and asks that very window to stop it. On Unix the window also
+//! holds a lock on that file while it records. Inside a Flatpak the lock is what tells that
+//! the window still runs: every start of a Flatpak has its own process numbers, so the number
+//! in the file means nothing to the tray, which runs in a sandbox of its own.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -150,6 +153,9 @@ pub struct Listener {
     mine: String,
     /// Whether this window has said in the file of a recording that it records.
     recording: bool,
+    /// The lock on the file of a recording, held while this window records.
+    #[cfg(unix)]
+    recording_lock: Option<std::fs::File>,
 }
 
 impl Listener {
@@ -172,8 +178,16 @@ impl Listener {
         let file = self.recording_file();
         if on {
             let _ = write_private(&file, &format!("{}\n{}\n", self.mine, std::process::id()));
+            #[cfg(unix)]
+            {
+                self.recording_lock = lock_shared(&file);
+            }
         } else {
             self.drop_recording_file();
+            #[cfg(unix)]
+            {
+                self.recording_lock = None;
+            }
         }
     }
 
@@ -217,7 +231,28 @@ fn recording_in(file: &Path) -> bool {
 fn recorder_in(file: &Path) -> Option<u32> {
     let text = std::fs::read_to_string(file).ok()?;
     let pid = text.lines().nth(1)?.trim().parse::<u32>().ok()?;
+    #[cfg(target_os = "linux")]
+    if ashpd::is_sandboxed() {
+        return held(file).then_some(pid);
+    }
     process_runs(pid).then_some(pid)
+}
+
+/// Opens `file` and takes a shared lock on it, which lasts as long as the file is open.
+#[cfg(unix)]
+fn lock_shared(file: &Path) -> Option<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let f = std::fs::File::open(file).ok()?;
+    (unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0).then_some(f)
+}
+
+/// Whether a process holds a lock on `file`: one that ended, crashed included, holds none.
+/// The lock taken to find out is let go at once.
+#[cfg(unix)]
+fn held(file: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    let Ok(f) = std::fs::File::open(file) else { return false };
+    (unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }) != 0
 }
 
 fn process_runs(pid: u32) -> bool {
@@ -299,7 +334,14 @@ fn listen_at(file: &Path, wake: impl Fn() + Send + 'static) -> Option<Listener> 
             }
         })
         .ok()?;
-    Some(Listener { asked, file: file.to_path_buf(), mine, recording: false })
+    Some(Listener {
+        asked,
+        file: file.to_path_buf(),
+        mine,
+        recording: false,
+        #[cfg(unix)]
+        recording_lock: None,
+    })
 }
 
 /// One program that connected. An error only when the window is gone.
@@ -467,6 +509,24 @@ mod tests {
         assert!(!recording_in(&file));
         std::fs::write(&file, format!("1 00\n{}\n", std::process::id())).unwrap();
         assert!(recording_in(&file));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_of_a_recording_is_held_for_as_long_as_the_window_records() {
+        let file = temp("rec-lock");
+        let mut recorder = listen_at(&file, || {}).unwrap();
+        let rec_file = file.with_file_name(RECORDING_FILE);
+        recorder.set_recording(true);
+        assert!(held(&rec_file));
+        recorder.set_recording(false);
+        assert!(!held(&rec_file));
+        // a file left by a window that crashed is held by nobody
+        std::fs::write(&rec_file, format!("1 00\n{}\n", std::process::id())).unwrap();
+        assert!(!held(&rec_file));
+        recorder.set_recording(true);
+        drop(recorder);
+        assert!(!held(&rec_file));
     }
 
     #[test]

@@ -84,6 +84,13 @@ use std::sync::Arc;
 pub const APP_NAME: &str = "Skrinchik";
 /// Wayland app id and X11 window class: a desktop entry with this name gives the window its icon.
 pub const APP_ID: &str = "skrinchik";
+
+/// The window's Wayland app id and X11 class. Inside a Flatpak the desktop entry is named
+/// after the application (`$FLATPAK_ID`), so the window takes that name to get its icon.
+fn window_app_id() -> String {
+    std::env::var("FLATPAK_ID").ok().filter(|id| !id.is_empty()).unwrap_or_else(|| APP_ID.to_string())
+}
+
 /// The window icon, rendered from `assets/icon/skrinchik.svg`.
 pub static ICON_PNG: &[u8] = include_bytes!("../assets/icon/skrinchik-256.png");
 
@@ -191,7 +198,7 @@ fn main() -> eframe::Result<()> {
     let size = if screenshot.is_some() { [930.0, 700.0] } else { [1060.0, 760.0] };
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_NAME)
-        .with_app_id(APP_ID)
+        .with_app_id(window_app_id())
         .with_inner_size(size)
         .with_min_inner_size([720.0, 520.0])
         .with_decorations(false)

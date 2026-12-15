@@ -1,6 +1,8 @@
 //! The background process on Linux: an icon in the tray through the StatusNotifierItem
 //! interface (KDE, the AppIndicator extension of GNOME, Xfce, Cinnamon, most bars on
-//! Wayland), and starting at login through a desktop entry in `~/.config/autostart`.
+//! Wayland), and starting at login through a desktop entry in `~/.config/autostart`. Inside a
+//! Flatpak that folder is out of reach: there the Background portal of the desktop writes the
+//! entry, and may ask the user first.
 //!
 //! One background process runs at a time: it holds a lock on the file `background.lock` in
 //! the data folder for as long as it runs, and a window that wants to know whether it runs
@@ -28,6 +30,8 @@ const LOCK: &str = "background.lock";
 const AUTOSTART_FILE: &str = "skrinchik.desktop";
 /// The D-Bus name of the part of the desktop that shows the icons of the tray.
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
+/// The setting with what the Background portal was last asked for, "on" or "off".
+const PORTAL_AUTOSTART: &str = "portal_start_at_login";
 
 pub fn supported() -> bool {
     true
@@ -168,9 +172,47 @@ fn set_autostart_in(file: &Path, exe: Option<&Path>, on: bool) -> std::io::Resul
 }
 
 fn set_autostart(on: bool) {
-    if let Some(file) = autostart_file() {
+    if ashpd::is_sandboxed() {
+        ask_portal_for_autostart(on);
+    } else if let Some(file) = autostart_file() {
         let _ = set_autostart_in(&file, program().as_deref(), on);
     }
+}
+
+/// Whether the Background portal is to be asked, given what it was asked last: only for a
+/// change, and not at all to turn off what it was never asked to turn on.
+fn portal_needs_asking(last: Option<&str>, on: bool) -> bool {
+    match last {
+        Some(last) => (last == "on") != on,
+        None => on,
+    }
+}
+
+/// Inside a Flatpak: asks the Background portal to start the background process at login, or
+/// to stop doing so. It writes the desktop entry itself (`flatpak run … --background`). The
+/// portal is asked only when the setting changes, since the first time it may show the user
+/// a question, and that on a thread of its own, so that the window does not wait for the
+/// answer. What was asked is remembered only once the portal did it.
+fn ask_portal_for_autostart(on: bool) {
+    if !portal_needs_asking(read_setting(PORTAL_AUTOSTART).as_deref(), on) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let answer = pollster::block_on(async {
+            ashpd::desktop::background::Background::request()
+                .auto_start(on)
+                .command(["skrinchik", "--background"])
+                .dbus_activatable(false)
+                .send()
+                .await?
+                .response()
+        });
+        // a refusal is not remembered: the portal is asked at the next start again, and
+        // answers by itself from what the user chose
+        if answer.is_ok_and(|granted| granted.auto_start() == on) {
+            let _ = write_setting(PORTAL_AUTOSTART, if on { "on" } else { "off" });
+        }
+    });
 }
 
 // ------------------------------------------------------------ from a window
@@ -365,7 +407,9 @@ pub fn run() {
     let Ok(dbus) = zbus::blocking::fdo::DBusProxy::new(&bus) else { return };
     let recording = crate::instance::recording();
     let tray = Tray { exe, icons: tray_icons(false), recording_icons: tray_icons(true), recording };
-    let Ok(handle) = tray.assume_sni_available(true).spawn() else { return };
+    // A Flatpak may not own the usual org.kde.StatusNotifierItem-<pid>-<n> name, so there the
+    // icon is registered under the connection's own name, which the trays accept as well.
+    let Ok(handle) = tray.assume_sni_available(true).disable_dbus_name(ashpd::is_sandboxed()).spawn() else { return };
     let mut seen = settings_changed_at();
     let mut was_recording = recording;
     for tick in 1u64.. {
@@ -440,6 +484,17 @@ mod tests {
         assert_eq!(exec_argument(Path::new(r"/opt/a\b")).as_deref(), Some(r#""/opt/a\\\\b""#));
         assert_eq!(exec_argument(Path::new("/opt/100%")).as_deref(), Some("\"/opt/100%%\""));
         assert_eq!(exec_argument(Path::new("/opt/a\nb")), None);
+    }
+
+    #[test]
+    fn the_background_portal_is_asked_only_when_start_at_login_changes() {
+        // never asked: only to turn it on
+        assert!(portal_needs_asking(None, true));
+        assert!(!portal_needs_asking(None, false));
+        assert!(!portal_needs_asking(Some("on"), true));
+        assert!(portal_needs_asking(Some("on"), false));
+        assert!(portal_needs_asking(Some("off"), true));
+        assert!(!portal_needs_asking(Some("off"), false));
     }
 
     #[test]
