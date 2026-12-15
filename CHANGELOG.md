@@ -1,6 +1,14 @@
 # Changelog
 
-<!-- last-commit: 368162608ab6a2270f31295b4d0c39949fedeaf6 -->
+<!-- last-commit: 5ee900f3ea36d75e469533f346b50e1775eb91f5 -->
+
+## 0.16.0 — 2026-12-15
+
+### New
+- Linux: **Skrinchik as a Flatpak**, one file for any 64-bit system with Flatpak, installed with `flatpak install --user ./<file>`; the runtime it needs comes from Flathub. Screenshots, recordings with sound, the icon in the tray and **Start at Login** work in it as in the other packages. The desktop itself sets up **Start at Login** there and may ask once whether Skrinchik may run in the background.
+
+### Fixed
+- Linux: in the AppImage, **Shortcut Setup** showed a command that stopped working once Skrinchik was closed. It now names the AppImage file itself.
 
 ## 0.15.0 — 2026-12-09
 
