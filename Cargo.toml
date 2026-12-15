@@ -83,7 +83,9 @@ sha2 = "0.11"
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "0.14", default-features = false, features = ["async-io", "background", "screenshot", "screencast"] }
+# Not 0.14: that one talks to D-Bus through zbus 6, which sends its whole greeting at once, and
+# the D-Bus proxy of a Flatpak drops the connection then. zbus 5 greets it step by step.
+ashpd = { version = "0.13.13", default-features = false, features = ["async-io", "background", "screenshot", "screencast"] }
 # PipeWire, which hands over the pictures of a screen being recorded, is loaded when a
 # recording starts: the program is not linked with it.
 libloading = "0.8"

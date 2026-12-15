@@ -453,19 +453,20 @@ fn open_screen(slot: &Arc<Slot>, _what: What) -> Result<Source, NoSource> {
 fn share() -> Result<(Shared, u32, std::os::fd::OwnedFd, bool), NoSource> {
     use ashpd::desktop::ResponseError;
     use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
+    use ashpd::enumflags2::BitFlags;
     let res: Result<_, ashpd::Error> = pollster::block_on(async {
         let proxy = Screencast::new().await?;
         let session = proxy.create_session(Default::default()).await?;
         // what this system can share, and the mouse pointer told of beside the pictures if it
         // can do that (the program draws it then, and knows where it is), in them if not
-        let kinds = proxy.available_source_types().await.unwrap_or(SourceType::MONITOR) & (SourceType::MONITOR | SourceType::WINDOW);
-        let pointers = proxy.available_cursor_modes().await.unwrap_or(CursorMode::empty());
-        let mut options = SelectSourcesOptions::default().set_multiple(false).set_sources(if kinds.is_empty() { SourceType::MONITOR } else { kinds });
-        let apart = pointers.contains(CursorMode::METADATA);
+        let kinds = proxy.available_source_types().await.unwrap_or(SourceType::Monitor.into()) & (SourceType::Monitor | SourceType::Window);
+        let pointers = proxy.available_cursor_modes().await.unwrap_or(BitFlags::empty());
+        let mut options = SelectSourcesOptions::default().set_multiple(false).set_sources(if kinds.is_empty() { SourceType::Monitor.into() } else { kinds });
+        let apart = pointers.contains(CursorMode::Metadata);
         if apart {
-            options = options.set_cursor_mode(CursorMode::METADATA);
-        } else if pointers.contains(CursorMode::EMBEDDED) {
-            options = options.set_cursor_mode(CursorMode::EMBEDDED);
+            options = options.set_cursor_mode(CursorMode::Metadata);
+        } else if pointers.contains(CursorMode::Embedded) {
+            options = options.set_cursor_mode(CursorMode::Embedded);
         }
         proxy.select_sources(&session, options).await?.response()?;
         let streams = proxy.start(&session, None, Default::default()).await?.response()?;
