@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Writes THIRD-PARTY-NOTICES.md (in the repository root): everything by other authors that
-is built into the Skrinchik program file for Linux and Windows, with its licence and the
+is built into the Skrinchik program file for Linux, Windows and macOS, with its licence and the
 licence texts and their copyright lines. The texts are taken from the sources themselves:
 the Rust libraries' packages in the cargo registry (the Opus library comes inside one of
 them), the Tesseract and Leptonica sources that the build downloads, and the font licences
@@ -20,7 +20,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "THIRD-PARTY-NOTICES.md")
-TARGETS = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+TARGETS = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin", "x86_64-apple-darwin"]
 LICENCE_FILE = re.compile(r"^(licen[sc]e|copying|notice|unlicense|copyright)", re.I)
 
 
@@ -177,7 +177,7 @@ def main():
     w = out.append
     w("# Third-party notices\n")
     w("Skrinchik itself is free software under the GNU General Public License, version 3 or")
-    w("later (see `LICENSE`). Its program file for Linux and Windows also contains the work of")
+    w("later (see `LICENSE`). Its program file for Linux, Windows and macOS also contains the work of")
     w("other authors listed below: the text recognition engine, the codec for the sound of")
     w("recordings, fonts and Rust libraries. Each")
     w("is used under the licence named beside it. Where a library offers a choice of licences,")

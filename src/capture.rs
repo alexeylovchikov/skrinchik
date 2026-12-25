@@ -35,7 +35,7 @@ pub struct Area {
 }
 
 /// Capture the screen (or what the system picker returns). `near` is a point in physical
-/// screen pixels: the monitor with that point is the one the picker starts on (on macOS the
+/// screen pixels (in points on macOS): the monitor with that point is the one the picker starts on (on macOS the
 /// only one captured). Runs on a worker thread.
 pub fn capture_screen(near: Option<(i32, i32)>) -> Result<Capture, String> {
     // For automated checks: pretend to take a screenshot without any system dialog.

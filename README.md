@@ -234,7 +234,13 @@ The name is the Russian diminutive of "screenshot".
   Windows 10 version 1903 the recognition engine cannot open the models from a user folder
   with letters outside the system's own code page in its name; point `SKRINCHIK_DATA_DIR`
   at a folder with a plain path there.
-- macOS — not supported for now: the code is there, but it is neither built nor tested.
+- macOS 12.3 and newer, Apple silicon and Intel — the screenshot editor only, and new: the
+  program is built and its tests, text recognition included, are run by CI, but nobody has
+  used it on a Mac yet. A screenshot takes the whole screen the window is on, to be cropped in
+  the editor; macOS has to allow it first, in System Settings → Privacy & Security → Screen
+  Recording. Recording the screen and opening recordings, the icon in the menu bar and
+  starting at login are not there. The shortcuts the program shows with Ctrl are pressed with
+  ⌘.
 
 ## Installing on Linux
 
@@ -287,6 +293,17 @@ downloads the ones you ask for (see [Text extraction](#text-extraction)).
 
 The packages are built and checked by a GitHub workflow, and the installer is used on
 Windows 11, updates included.
+
+## Installing on macOS
+
+Download `skrinchik-<version>-macos-universal.dmg` from the
+[releases page](https://github.com/alexeylovchikov/skrinchik/releases), open it and drag
+Skrinchik into Applications. It is one file for Apple silicon and Intel.
+
+The application is not signed with an Apple certificate and not notarised, so macOS refuses
+the first start. Allow it in System Settings → Privacy & Security → *Open Anyway*. For the
+same reason macOS may ask for the Screen Recording permission again after an update. A newer
+version is installed the same way, from its file.
 
 ## Build and run
 
@@ -355,7 +372,9 @@ changelog section as its description. It refuses a tag that does not match the v
   Flathub's build image on the freedesktop 26.08 runtime;
 - `skrinchik.exe`, compiled on Windows and packed into the installer and the zip
   (`packaging/build-windows.sh`, with [wixl](https://wiki.gnome.org/msitools) on Linux; the
-  installer is described in `packaging/windows/skrinchik.wxs`).
+  installer is described in `packaging/windows/skrinchik.wxs`);
+- the macOS application for Apple silicon and Intel in a `.dmg` (`packaging/build-macos.sh`,
+  with `packaging/macos/Info.plist`), built on a macOS runner and signed "ad hoc" only.
 
 To get the packages without publishing anything, start the workflow by hand: Actions →
 Release → Run workflow. They are then kept with that run as the artifacts `package-…`.
@@ -372,7 +391,8 @@ compiles Tesseract, so it takes a while; what was compiled is kept under `target
 and deb packages carry a release number after the version (`-1`), written in the spec:
 `make bump-release` raises it to pack the same version again, and a new version starts it
 again at 1. With a `skrinchik.exe` built on Windows at hand,
-`make windows EXE=path/to/skrinchik.exe` packs it on Linux into `dist/`.
+`make windows EXE=path/to/skrinchik.exe` packs it on Linux into `dist/`. `make macos` builds the
+`.dmg`, on a Mac only.
 
 ## Text extraction
 

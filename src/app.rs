@@ -1993,7 +1993,8 @@ impl App {
         }
         ctx.input(|i| {
             let v = i.viewport();
-            let ppp = v.native_pixels_per_point.unwrap_or(1.0);
+            // macOS places its screens in points, the other systems in pixels
+            let ppp = if cfg!(target_os = "macos") { 1.0 } else { v.native_pixels_per_point.unwrap_or(1.0) };
             v.outer_rect.map(|r| ((r.center().x * ppp) as i32, (r.center().y * ppp) as i32))
         })
     }

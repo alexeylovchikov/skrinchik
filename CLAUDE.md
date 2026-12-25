@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Skrinchik is a screenshot editor with screen recording, written in Rust 2024 on eframe/egui 0.38
 (glow renderer). One binary, no workspace. Linux is the main platform; Windows is built and
-tested by CI; macOS is not supported (code exists, unbuilt). What is still to do is in
+tested by CI; macOS too, but only the screenshot editor, not tried by hand yet. What is still to do is in
 `ROADMAP.md`, what was released in `CHANGELOG.md`.
 
 ## Commands

@@ -5,7 +5,7 @@ on:
   push:
     branches: [main]
   pull_request:
-  # By hand (Actions → CI → Run workflow): the same jobs plus the build and tests on macOS.
+  # By hand (Actions → CI → Run workflow): the same jobs.
   workflow_dispatch:
 
 permissions:
@@ -88,11 +88,9 @@ jobs:
       - name: Test
         run: cargo test --locked
 
-  # Only when started by hand: macOS builds are not needed for now.
   macos:
     name: macOS — build and test
     runs-on: macos-latest
-    if: github.event_name == 'workflow_dispatch'
     env:
       # The usual place on macOS has a space in its path, which the cache step's list of
       # folders cannot hold, so the Tesseract build is kept somewhere else here.

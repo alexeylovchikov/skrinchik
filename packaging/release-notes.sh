@@ -20,6 +20,7 @@ echo "| File | For |"
 echo "|---|---|"
 row "*.msi" "Windows 10 and 11, 64-bit: the installer (for all users, asks for administrator rights)"
 row "*.zip" "Windows 10 and 11, 64-bit: the program without installing, unpack and run"
+row "*.dmg" "macOS 12.3 and newer, Apple silicon and Intel: the screenshot editor, without screen recording"
 row "*.deb" "Debian 12 and newer, Ubuntu 22.04 and newer"
 row "*.AppImage" "Any Linux, 64-bit: one file, make it executable and run"
 row "*.flatpak" "Any Linux with Flatpak, 64-bit: \`flatpak install --user ./<file>\` (the runtime comes from Flathub)"
@@ -30,8 +31,10 @@ echo
 echo "\`SHA256SUMS.txt\` holds the checksums of these files."
 echo
 echo "The Windows files are not signed, so Windows SmartScreen may warn before the first start:"
-echo "choose *More info → Run anyway*. Language models for text recognition are not in the"
-echo "packages; the program downloads the ones you ask for."
+echo "choose *More info → Run anyway*. The macOS application is not notarised by Apple: when"
+echo "the first start is refused, allow it in *System Settings → Privacy & Security → Open Anyway*."
+echo "Language models for text recognition are not in the packages; the program downloads the ones"
+echo "you ask for."
 echo
 echo "## What's new"
 echo

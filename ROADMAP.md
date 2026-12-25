@@ -101,9 +101,18 @@ Still to do:
 
 ## 3. macOS
 
-The code of the screenshot editor is there, but it is neither built nor tested on macOS, and
-recording would need ScreenCaptureKit. Nothing is planned here until there is a Mac to build
-and test on.
+The screenshot editor is built and tested by CI and packed into a `.dmg` for Apple silicon and
+Intel by the Release workflow. It has not been tried by hand yet. What is left:
+
+- **To try by hand** — the first start, the Screen Recording permission, a screenshot on a
+  Retina screen and with two screens, the clipboard, and dropping files on the window.
+- **Signing and notarisation**, without which macOS refuses the first start. They need a paid
+  Apple Developer account.
+- **Choosing an area or a window** when a screenshot is taken: now it is the whole screen.
+- **Shortcuts** are shown with Ctrl, while the key pressed on a Mac is ⌘.
+- **An icon in the menu bar, start at login, a shortcut for the whole system**, and opening a
+  picture from Finder with *Open With*.
+- **Screen recording** would need ScreenCaptureKit.
 
 ## 4. Smaller things in the recording editor
 
