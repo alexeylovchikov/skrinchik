@@ -1,6 +1,11 @@
 # Changelog
 
-<!-- last-commit: 5ee900f3ea36d75e469533f346b50e1775eb91f5 -->
+<!-- last-commit: 9fa2595f569f386b4d3a2aa121d8eb60c0d0f92a -->
+
+## 0.17.0 — 2026-12-26
+
+### New
+- macOS: **Skrinchik for the Mac**, the screenshot editor with text recognition in one `.dmg` for Apple silicon and Intel, macOS 12.3 and newer. Open it and drag Skrinchik into Applications. It is not notarised by Apple, so the first start has to be allowed in System Settings → Privacy & Security → Open Anyway, and taking a screenshot needs the Screen Recording permission there. A screenshot takes the whole screen the window is on, to be cropped in the editor. Recording the screen, an icon in the menu bar and starting at login are not there yet.
 
 ## 0.16.0 — 2026-12-15
 
