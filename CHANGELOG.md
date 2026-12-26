@@ -1,6 +1,18 @@
 # Changelog
 
-<!-- last-commit: 69194e35fe2331b6c9a5033f85247ec7231b9e6e -->
+<!-- last-commit: d264c12091f6b8bce6f405cd33d203d269be792b -->
+
+## 0.19.0 — 2026-12-27
+
+### New
+- macOS: **recording the screen**. **Record the Screen…** records a screen or a single window, with **Sound of the Computer** and **Microphone** as on Windows, and the recording opens in the same editor. While it goes on the icon in the menu bar is red and its menu has **Stop Recording**. macOS asks for the Screen Recording permission and, for the microphone, for that one; the sound of the computer needs macOS 13 or newer. The first recording asks to download the OpenH264 library from Cisco, about 0.5 MB.
+- macOS: **Open With** in Finder offers Skrinchik for PNG, JPEG, WebP, GIF, BMP and TIFF pictures, and pictures can be dropped on its icon. Several opened at once go to one window one after another and stay in the history. Skrinchik does not make itself the program that opens them by a double click.
+- macOS: the **System-Wide Shortcut** for a screenshot can be chosen in **Preferences** by pressing the keys wanted. Skrinchik says so when another program has them already.
+- macOS: hints and **Keyboard Shortcuts** name the keys as a Mac does, with `⌘`, `⇧` and `⌥`.
+
+### Fixed
+- A recording with sound could play silently in the editor, though the sound was in the file.
+- macOS: opening Skrinchik from the Dock after its window was closed showed a second icon there, and its icon was larger than those of other programs.
 
 ## 0.18.1 — 2026-12-26
 
