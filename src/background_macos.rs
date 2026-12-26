@@ -19,7 +19,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::*;
-use objc2_foundation::{NSData, NSSize, NSString, NSTimer};
+use objc2_foundation::{NSArray, NSData, NSSize, NSString, NSTimer, NSURL};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::fs::File;
@@ -49,6 +49,13 @@ fn spawn(exe: &Path, args: &[&str]) {
     let child = Command::new(exe).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn();
     if let Ok(mut child) = child {
         std::thread::spawn(move || child.wait());
+    }
+}
+
+/// Starts the program with a file to open: it goes to the open window, or to a new one.
+pub fn open_file(file: &Path) {
+    if let (Ok(exe), Some(file)) = (std::env::current_exe(), file.to_str()) {
+        spawn(EXE.get().unwrap_or(&exe), &[file]);
     }
 }
 
@@ -235,6 +242,13 @@ pub fn shortcut_is_free(keys: Shortcut) -> bool {
 
 // ------------------------------------------------------------ the background process
 
+/// Keeps this process out of the Dock and without menus of its own. Opened from Finder or the
+/// Dock, it is made an ordinary program by the system, with an icon in the Dock beside the
+/// one of the window it opens.
+fn leave_the_dock(app: &NSApplication) {
+    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+}
+
 /// The program as it was when the process started.
 static EXE: OnceLock<PathBuf> = OnceLock::new();
 
@@ -281,9 +295,17 @@ define_class!(
     unsafe impl NSApplicationDelegate for Agent {
         /// The program was opened again from Finder or the Dock.
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
-        fn reopened(&self, _app: &NSApplication, _windows: bool) -> bool {
+        fn reopened(&self, app: &NSApplication, _windows: bool) -> bool {
+            leave_the_dock(app);
             start(&[]);
             false
+        }
+
+        /// Pictures were opened with the program from Finder.
+        #[unsafe(method(application:openURLs:))]
+        fn open_urls(&self, app: &NSApplication, urls: &NSArray<NSURL>) {
+            leave_the_dock(app);
+            crate::open_with::files(urls).iter().for_each(|f| open_file(f));
         }
     }
 
@@ -482,8 +504,7 @@ pub fn run() {
         let _ = std::fs::remove_file(old);
     }
     let app = NSApplication::sharedApplication(mtm);
-    // no icon in the Dock and no menus of its own
-    app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    leave_the_dock(&app);
     let agent = Agent::new(mtm);
     app.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*agent)));
     hotkey::listen();

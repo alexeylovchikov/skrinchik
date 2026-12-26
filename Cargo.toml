@@ -127,7 +127,7 @@ objc2-core-graphics = { version = "0.3", default-features = false, features = ["
 # The pictures of a screen or a window that is being recorded, and the sound the computer plays.
 objc2-core-media = { version = "0.3", default-features = false, features = ["std", "objc2", "objc2-core-audio-types", "objc2-core-video", "CMBlockBuffer", "CMSampleBuffer", "CMTime"] }
 objc2-core-video = { version = "0.3", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSString", "NSTimer"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSArray", "NSData", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSNotification", "NSOperation", "NSString", "NSTimer", "NSURL"] }
 objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["std", "SCError", "SCShareableContent", "SCStream", "block2", "dispatch2", "libc", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media"] }
 raw-window-handle = "0.6"
 winit = "0.30"

@@ -27,6 +27,27 @@
   <string>public.app-category.graphics-design</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <!-- the pictures the program is offered for in Open With; it never opens them by itself -->
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Picture</string>
+      <key>CFBundleTypeRole</key>
+      <string>Editor</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.png</string>
+        <string>public.jpeg</string>
+        <string>org.webmproject.webp</string>
+        <string>com.compuserve.gif</string>
+        <string>com.microsoft.bmp</string>
+        <string>public.tiff</string>
+      </array>
+    </dict>
+  </array>
   <!-- shown when the system asks whether the program may listen to the microphone -->
   <key>NSMicrophoneUsageDescription</key>
   <string>Skrinchik records what the microphone hears beside the screen when you record it, and shows that it hears in Preferences.</string>

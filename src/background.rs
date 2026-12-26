@@ -74,7 +74,7 @@ pub fn autostart_label() -> &'static str {
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::shortcut_is_free;
+pub use imp::{open_file, shortcut_is_free};
 pub use imp::{on_window_start, remember_selection, run, supported, tray_missing};
 
 /// Set for a `--screenshot` run: its window may show Preferences and have its switches

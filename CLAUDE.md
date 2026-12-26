@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Skrinchik is a screenshot editor with screen recording, written in Rust 2024 on eframe/egui 0.38
 (glow renderer). One binary, no workspace. Linux is the main platform; Windows is built and
-tested by CI; macOS too, but only the screenshot editor, not tried by hand yet. What is still to do is in
+tested by CI; macOS too. What is still to do is in
 `ROADMAP.md`, what was released in `CHANGELOG.md`.
 
 ## Commands
@@ -114,6 +114,13 @@ key; on Linux `background_linux.rs` (StatusNotifierItem through `ksni`, a deskto
 `settings.txt` changes); on macOS `background_macos.rs` (a menu bar item, a launch agent in
 `~/Library/LaunchAgents`, a shortcut of the user's choice (`shortcut.rs`) through Carbon, the same lock; opening the app again
 reaches this process, which starts the window).
+
+**Files from Finder.** macOS tells a program of files once it runs, never by its arguments:
+`open_with.rs` teaches winit's delegate `application:openURLs:`, and `App::take_opened` opens
+them. The background process has the same bundle, so on macOS it is started only once the
+window's program has launched: started earlier, it made the system lose the files now and then.
+Opened from Finder or the Dock while it runs, the background process is also made an ordinary
+program by the system, with a second icon in the Dock: `leave_the_dock` takes that back.
 
 **Names of keys.** Texts name keys with Ctrl; on macOS `i18n::tr`, and `i18n::keys` for keys that
 are not part of a translated text, show them with ⌘ and ⇧.

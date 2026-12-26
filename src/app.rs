@@ -1023,6 +1023,24 @@ impl App {
         }
     }
 
+    /// Opens the pictures macOS has told the window of. One after another in this window, each
+    /// staying in the history; or each in a window of its own, where the user wants that or
+    /// this window is busy.
+    #[cfg(target_os = "macos")]
+    fn take_opened(&mut self, ctx: &egui::Context) {
+        let (files, starts) = crate::open_with::take(ctx);
+        for (i, file) in files.iter().enumerate() {
+            let taking = self.capture_rx.is_some() || self.picker.is_some() || self.countdown.is_some();
+            let busy = taking || self.rec.open() || self.video.locked();
+            if (starts && i == 0) || (crate::instance::wanted() && !busy) {
+                self.open_path(file);
+                self.come_forward(ctx);
+            } else {
+                crate::background::open_file(file);
+            }
+        }
+    }
+
     /// Notes whether the window is maximised while it is shown as itself, for `on_exit` to keep.
     fn note_maximized(&mut self, ctx: &egui::Context) {
         if self.capture_hidden || self.capture_rx.is_some() || self.picker.is_some() || self.covered.is_some() {
@@ -3320,6 +3338,8 @@ impl eframe::App for App {
             self.video_event(ctx, event);
         }
         self.take_asked(ctx);
+        #[cfg(target_os = "macos")]
+        self.take_opened(ctx);
         // once the window is up, what it was started for besides
         if self.frame_no >= 2 {
             match self.then.take() {

@@ -310,6 +310,11 @@ Download `skrinchik-<version>-macos-universal.dmg` from the
 [releases page](https://github.com/alexeylovchikov/skrinchik/releases), open it and drag
 Skrinchik into Applications. It is one file for Apple silicon and Intel.
 
+Finder offers Skrinchik for PNG, JPEG, WebP, GIF, BMP and TIFF pictures under *Open With*, and
+pictures can be dropped on its icon. It never makes itself the program that opens them by a
+double click. Several pictures opened at once go to the same window one after another, and all
+of them are in the history.
+
 The application is not signed with an Apple certificate and not notarised, so macOS refuses
 the first start. Allow it in System Settings → Privacy & Security → *Open Anyway*. For the
 same reason macOS may ask for the Screen Recording permission again after an update. A newer

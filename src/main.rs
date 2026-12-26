@@ -28,6 +28,8 @@ mod notes;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod mp4;
 mod ocr;
+#[cfg(target_os = "macos")]
+mod open_with;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod overlay;
 mod veil;
@@ -221,7 +223,11 @@ fn main() -> eframe::Result<()> {
     if cfg!(target_os = "macos") {
         viewport = viewport.with_decorations(true).with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
     }
-    if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON_PNG) {
+    if cfg!(target_os = "macos") {
+        // the Dock shows the icon of the application, with the margin the others have; an
+        // empty one here leaves it alone, and none would be the library's own
+        viewport = viewport.with_icon(egui::IconData::default());
+    } else if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON_PNG) {
         viewport = viewport.with_icon(icon);
     }
     // On Wayland the window can't be hidden, so it is made see-through during a capture.
@@ -236,7 +242,10 @@ fn main() -> eframe::Result<()> {
     if screenshot.is_none() && !capture && app::starts_maximized() {
         viewport = viewport.with_maximized(true);
     }
-    if screenshot.is_none() && !capture {
+    // on macOS once the program has launched: the background process is the same program to
+    // the system, and started before that it can lose the file the window was opened with
+    let starts_background = screenshot.is_none() && !capture;
+    if starts_background && !cfg!(target_os = "macos") {
         background::on_window_start();
     }
     if screenshot.is_some() {
@@ -257,10 +266,18 @@ fn main() -> eframe::Result<()> {
         }));
     }
 
+    #[cfg(target_os = "macos")]
+    if screenshot.is_none() {
+        open_with::listen();
+    }
+
     eframe::run_native(
         APP_NAME,
         options,
         Box::new(move |cc| {
+            if starts_background && cfg!(target_os = "macos") {
+                background::on_window_start();
+            }
             setup_fonts(&cc.egui_ctx);
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
             // Ctrl with + and − zoom the picture; without this they would also scale the
