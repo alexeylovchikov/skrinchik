@@ -15,7 +15,7 @@
 //!
 //! Windows has it here; Linux in `background_linux.rs` (the tray through StatusNotifierItem,
 //! a desktop entry in `~/.config/autostart`, no Print Screen key); macOS in
-//! `background_macos.rs` (the menu bar, a launch agent, and Cmd+Shift+2 in place of the Print
+//! `background_macos.rs` (the menu bar, a launch agent, and keys of the user's choice in place of the Print
 //! Screen key); elsewhere `supported` says no and the rest does nothing.
 
 use crate::models::{read_setting, write_setting};
@@ -23,6 +23,8 @@ use crate::models::{read_setting, write_setting};
 const AUTOSTART: &str = "start_at_login";
 const PRINT_SCREEN: &str = "print_screen";
 const HIDE_TRAY: &str = "hide_tray_icon";
+#[cfg(target_os = "macos")]
+const SHORTCUT: &str = "shortcut";
 
 /// What the user chose about running in the background.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -32,6 +34,9 @@ pub struct Prefs {
     /// The Print Screen key opens the program's own screen picker instead of the system's; on
     /// macOS, where there is no such key, a shortcut that works in every program does.
     pub print_screen: bool,
+    /// The keys of that shortcut.
+    #[cfg(target_os = "macos")]
+    pub shortcut: crate::shortcut::Shortcut,
     /// No icon in the tray; the background process runs all the same.
     pub hide_tray: bool,
 }
@@ -39,13 +44,21 @@ pub struct Prefs {
 impl Prefs {
     pub fn load() -> Self {
         let flag = |key: &str, default: bool| read_setting(key).map_or(default, |v| v == "on");
-        Prefs { autostart: flag(AUTOSTART, true), print_screen: flag(PRINT_SCREEN, false), hide_tray: flag(HIDE_TRAY, false) }
+        Prefs {
+            autostart: flag(AUTOSTART, true),
+            print_screen: flag(PRINT_SCREEN, false),
+            #[cfg(target_os = "macos")]
+            shortcut: read_setting(SHORTCUT).and_then(|s| crate::shortcut::Shortcut::from_setting(&s)).unwrap_or_default(),
+            hide_tray: flag(HIDE_TRAY, false),
+        }
     }
 
     pub fn save(&self) {
         let on = |b: bool| if b { "on" } else { "off" };
         let _ = write_setting(AUTOSTART, on(self.autostart));
         let _ = write_setting(PRINT_SCREEN, on(self.print_screen));
+        #[cfg(target_os = "macos")]
+        let _ = write_setting(SHORTCUT, &self.shortcut.setting());
         let _ = write_setting(HIDE_TRAY, on(self.hide_tray));
     }
 
@@ -60,6 +73,8 @@ pub fn autostart_label() -> &'static str {
     if cfg!(windows) { crate::i18n::tr("Start with Windows") } else { crate::i18n::tr("Start at Login") }
 }
 
+#[cfg(target_os = "macos")]
+pub use imp::shortcut_is_free;
 pub use imp::{on_window_start, remember_selection, run, supported, tray_missing};
 
 /// Set for a `--screenshot` run: its window may show Preferences and have its switches

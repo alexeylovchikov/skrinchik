@@ -86,6 +86,10 @@ pub struct Window {
     /// The sound of the recordings, while the window is open.
     #[cfg(any(windows, target_os = "linux"))]
     heard: Option<Heard>,
+    /// The next keys pressed are the new shortcut of the whole system; with the keys comes
+    /// what was wrong with the last ones.
+    #[cfg(target_os = "macos")]
+    choosing: Option<Option<&'static str>>,
 }
 
 /// The sound that goes into a recording of the screen, as the window shows it: the choice,
@@ -101,6 +105,14 @@ struct Heard {
 }
 
 impl Window {
+    /// Whether the window waits for the keys of a new shortcut.
+    pub fn choosing_keys(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.open && self.choosing.is_some();
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
     /// Opens the shortcut instructions over the window.
     pub fn show_help(&mut self) {
         self.help = true;
@@ -119,6 +131,58 @@ impl Window {
             let choice = crate::sound::Choice { system: true, microphone: true, device: Some("2".into()) };
             self.heard = Some(Heard { choice, microphones, meter: Some(Meter::pretend(Some("2".into()))), pretend: true });
         }
+    }
+}
+
+/// The shortcut that works in every program: whether there is one, and its keys, which a
+/// click lets the user press anew.
+#[cfg(target_os = "macos")]
+fn shortcut_ui(win: &mut Window, ui: &mut Ui, b: &mut background::Prefs) {
+    use crate::shortcut::Shortcut;
+    let pressed = win.choosing.is_some().then(|| ui.input(|i| i.events.iter().find_map(key_down))).flatten();
+    if let Some((key, held)) = pressed {
+        win.choosing = match Shortcut::pressed(key, held) {
+            None => Some(Some("Add ⌘ or ⌃ and one more of ⌘ ⌃ ⌥ ⇧, or take an F key")),
+            Some(keys) if keys != b.shortcut && !background::shortcut_is_free(keys) => Some(Some("Another program has these keys, choose others")),
+            Some(keys) => {
+                b.shortcut = keys;
+                b.print_screen = true;
+                None
+            }
+        };
+    }
+    let rows = card_rows(ui, &[58.0, 58.0]);
+    let shown = b.shortcut.shown();
+    two_lines(ui, rows[0], tr("System-Wide Shortcut"), &i18n::trf("{} takes a screenshot from any program", &[&shown]));
+    switch(ui, pos2(rows[0].right() - 14.0, rows[0].center().y), Id::new("prefs-shortcut"), &mut b.print_screen);
+    let about = match win.choosing {
+        None => "Click the keys to choose others",
+        Some(None) => "Press the new keys, or Esc to keep the old ones",
+        Some(Some(wrong)) => wrong,
+    };
+    two_lines(ui, rows[1], tr("Keys of the Shortcut"), tr(about));
+    let label = if win.choosing.is_some() { tr("Press the keys…").to_owned() } else { shown };
+    let galley = ui.painter().layout_no_wrap(label, bold(14.0), TEXT);
+    let size = vec2((galley.size().x + 28.0).max(72.0), 32.0);
+    let r = Rect::from_min_size(pos2(rows[1].right() - 14.0 - size.x, rows[1].center().y - size.y / 2.0), size);
+    let resp = ui.interact(r, Id::new("prefs-shortcut-keys"), Sense::click());
+    let fill = if win.choosing.is_some() { BTN_SEL } else if resp.hovered() { BTN_HOVER } else { CARD_SEP };
+    ui.painter().rect_filled(r, CornerRadius::same(8), fill);
+    ui.painter().galley(r.center() - galley.size() / 2.0, galley, TEXT);
+    if resp.clicked() {
+        win.choosing = if win.choosing.is_some() { None } else { Some(None) };
+    } else if win.choosing.is_some() && ui.input(|i| i.pointer.any_pressed()) && !resp.contains_pointer() {
+        win.choosing = None;
+    }
+}
+
+/// A key that has gone down, by its place on the keyboard, and the keys held with it. Copy,
+/// cut and paste come as events of their own and are left out: no program can do without them.
+#[cfg(target_os = "macos")]
+fn key_down(event: &egui::Event) -> Option<(egui::Key, egui::Modifiers)> {
+    match event {
+        egui::Event::Key { key, physical_key, pressed: true, repeat: false, modifiers } if *key != egui::Key::Escape => Some((physical_key.unwrap_or(*key), *modifiers)),
+        _ => None,
     }
 }
 
@@ -165,7 +229,12 @@ pub fn ui(win: &mut Window, ui: &mut Ui, full: Rect, prefs: &mut Preferences, bg
     let ctx = ui.ctx().clone();
     shade(&ctx, "prefs-shade", full);
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        if win.help {
+        if win.choosing_keys() {
+            #[cfg(target_os = "macos")]
+            {
+                win.choosing = None;
+            }
+        } else if win.help {
             win.help = false;
         } else {
             win.open = false;
@@ -236,10 +305,9 @@ pub fn ui(win: &mut Window, ui: &mut Ui, full: Rect, prefs: &mut Preferences, bg
                         switch(ui, pos2(rows[0].right() - 14.0, rows[0].center().y), Id::new("prefs-prtsc"), &mut b.print_screen);
                     }
                 } else if cfg!(target_os = "macos") {
+                    #[cfg(target_os = "macos")]
                     if let Some(b) = &mut bg_new {
-                        let rows = card_rows(ui, &[58.0]);
-                        two_lines(ui, rows[0], tr("System-Wide Shortcut"), tr("Cmd+Shift+2 takes a screenshot from any program"));
-                        switch(ui, pos2(rows[0].right() - 14.0, rows[0].center().y), Id::new("prefs-shortcut"), &mut b.print_screen);
+                        shortcut_ui(win, ui, b);
                     }
                 } else if cfg!(target_os = "linux") {
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());

@@ -1,4 +1,4 @@
-use crate::i18n::{tr, trf};
+use crate::i18n::{self, tr, trf};
 use crate::render::*;
 use crate::widgets::*;
 use crate::{APP_NAME, background, capture, cover, history, models, ocr, picker, preferences, sample, snippet};
@@ -10,6 +10,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
+/// The key of the history, with Ctrl or Cmd: on macOS Cmd+H hides the program, in every
+/// program, and never reaches the window.
+const HISTORY_KEY: Key = if cfg!(target_os = "macos") { Key::Y } else { Key::H };
 const SIDEBAR_W: f32 = 300.0;
 const HEADER_H: f32 = 44.0;
 /// The room the system's own window buttons take at the left of the header on macOS, and the
@@ -2139,7 +2142,7 @@ impl App {
     /// is done here, and the recording under the window is told to leave the keys alone.
     fn keys_over_video(&mut self, ctx: &egui::Context) {
         let typing = ctx.text_edit_focused();
-        let (esc, again) = ctx.input_mut(|i| (i.key_pressed(Key::Escape), i.consume_key(egui::Modifiers::COMMAND, Key::H)));
+        let (esc, again) = ctx.input_mut(|i| (i.key_pressed(Key::Escape), i.consume_key(egui::Modifiers::COMMAND, HISTORY_KEY)));
         if again && !typing && self.history_win.open {
             return self.close_history();
         }
@@ -2189,7 +2192,7 @@ impl App {
             }
             return;
         }
-        if take(command, Key::H) {
+        if take(command, HISTORY_KEY) {
             return self.open_history();
         }
         // what the panel and its menu offer beside a recording has its keys here too
@@ -2878,6 +2881,10 @@ impl App {
         // a window of the program over a recording has the keys: the recording gets none
         let over = self.countdown.is_some() || self.rec.open() || self.history_win.open || self.dialog.is_some() || self.models_win.open || self.prefs_win.open || self.snippet.open || self.update.open;
         self.video.under(over);
+        // the keys pressed are a new shortcut, not what they do otherwise
+        if self.prefs_win.choosing_keys() {
+            return;
+        }
         // while the seconds to a screenshot are counted, the keys do nothing but call it off
         if self.countdown.is_some() {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
@@ -2910,10 +2917,10 @@ impl App {
                             Key::S => self.save_as(),
                             Key::Z if modifiers.shift => self.do_redo(),
                             Key::Z => self.do_undo(),
-                            Key::Y => self.do_redo(),
+                            Key::Y if HISTORY_KEY != Key::Y => self.do_redo(),
                             Key::A if !typing => self.start_capture(ctx),
                             Key::P => self.snippet.open = true,
-                            Key::H if !typing => {
+                            HISTORY_KEY if !typing => {
                                 if self.history_win.open {
                                     self.close_history();
                                 } else {
@@ -6504,8 +6511,9 @@ impl App {
                 .inner_margin(egui::Margin::same(20))
                 .stroke(Stroke::new(1.0, Color32::from_rgb(0x4a, 0x4a, 0x4e)))
                 .show(ui, |ui| {
-                    // the changelog is a long read: it gets a wider window, as high as fits
-                    ui.set_width(if changelog { 600.0f32.min(full.width() - 80.0) } else { 440.0 });
+                    // the changelog is a long read: it gets a wider window, as high as fits; the
+                    // list of the keys has two columns
+                    ui.set_width(if changelog { 600.0f32.min(full.width() - 80.0) } else if shortcuts { 590.0f32.min(full.width() - 80.0) } else { 440.0 });
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(title).font(bold(16.0)).color(TEXT));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -6518,13 +6526,17 @@ impl App {
                     if changelog {
                         crate::changelog::body(ui, (full.height() - 150.0).clamp(160.0, 560.0));
                     } else if shortcuts {
-                        egui::Grid::new("keys").num_columns(2).spacing(vec2(24.0, 8.0)).show(ui, |ui| {
-                            for line in body.lines() {
-                                let mut it = line.split('\t');
-                                ui.label(egui::RichText::new(it.next().unwrap_or("")).font(regular(14.0)).color(TEXT));
-                                ui.label(egui::RichText::new(it.next().unwrap_or("")).font(semibold(13.0)).color(DIM));
-                                ui.end_row();
-                            }
+                        // the list is taller than a small window
+                        let room = (full.height() - 150.0).max(160.0);
+                        egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, |ui| {
+                            egui::Grid::new("keys").num_columns(2).spacing(vec2(24.0, 8.0)).show(ui, |ui| {
+                                for line in body.lines() {
+                                    let mut it = line.split('\t');
+                                    ui.label(egui::RichText::new(it.next().unwrap_or("")).font(regular(14.0)).color(TEXT));
+                                    ui.label(egui::RichText::new(i18n::keys(it.next().unwrap_or(""))).font(semibold(13.0)).color(DIM));
+                                    ui.end_row();
+                                }
+                            });
                         });
                     } else if ocr_running {
                         ui.horizontal(|ui| {
@@ -7035,7 +7047,7 @@ fn menu_item_icon_enabled(ui: &mut Ui, glyph: &str, label: &str, key: &str, enab
     icon(ui, pos2(r.left() + 18.0, r.center().y), glyph, 15.0, fg);
     ui.painter().text(pos2(r.left() + 34.0, r.center().y), Align2::LEFT_CENTER, label, regular(14.0), fg);
     if !key.is_empty() {
-        ui.painter().text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, key, regular(12.5), if enabled { DIM } else { fg });
+        ui.painter().text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, i18n::keys(key), regular(12.5), if enabled { DIM } else { fg });
     }
     enabled && resp.clicked()
 }
@@ -7087,7 +7099,7 @@ fn menu_item_enabled(ui: &mut Ui, label: &str, key: &str, enabled: bool) -> bool
     let fg = if enabled { TEXT } else { Color32::from_white_alpha(70) };
     ui.painter().text(pos2(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER, label, regular(14.0), fg);
     if !key.is_empty() {
-        ui.painter().text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, key, regular(12.5), if enabled { DIM } else { fg });
+        ui.painter().text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, i18n::keys(key), regular(12.5), if enabled { DIM } else { fg });
     }
     enabled && resp.clicked()
 }

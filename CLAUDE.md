@@ -110,8 +110,11 @@ which starts `--capture` processes: on Windows with the Print Screen key and the
 key; on Linux `background_linux.rs` (StatusNotifierItem through `ksni`, a desktop entry in
 `~/.config/autostart`, one process by a lock in the data folder, settings re-read when
 `settings.txt` changes); on macOS `background_macos.rs` (a menu bar item, a launch agent in
-`~/Library/LaunchAgents`, Cmd+Shift+2 through Carbon, the same lock; opening the app again
+`~/Library/LaunchAgents`, a shortcut of the user's choice (`shortcut.rs`) through Carbon, the same lock; opening the app again
 reaches this process, which starts the window).
+
+**Names of keys.** Texts name keys with Ctrl; on macOS `i18n::tr`, and `i18n::keys` for keys that
+are not part of a translated text, show them with ⌘ and ⇧.
 
 **Window frame.** On Linux and Windows the program draws its own buttons and resize edges; on
 macOS the frame is the system's under a clear title bar, `cover::dress` places its three buttons

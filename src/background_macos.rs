@@ -14,6 +14,7 @@
 use super::Prefs;
 use crate::i18n::tr;
 use crate::models::read_setting;
+use crate::shortcut::Shortcut;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
@@ -202,11 +203,6 @@ mod hotkey {
         fn UnregisterEventHotKey(key: *mut c_void) -> i32;
     }
 
-    /// The key with 2 on it, whatever the keyboard layout, with Cmd and Shift: beside the
-    /// system's own shortcuts for screenshots, on 3, 4 and 5.
-    const KEY: u32 = 0x13;
-    const CMD_SHIFT: u32 = 0x100 | 0x200;
-
     extern "C" fn pressed(_: *mut c_void, _: *mut c_void, _: *mut c_void) -> i32 {
         capture();
         0
@@ -220,16 +216,21 @@ mod hotkey {
     }
 
     /// Takes the shortcut; None while the system does not give it.
-    pub fn take() -> Option<*mut c_void> {
+    pub fn take(keys: Shortcut) -> Option<*mut c_void> {
         let id = EventHotKeyID { signature: u32::from_be_bytes(*b"Skrn"), id: 1 };
         let mut key = std::ptr::null_mut();
-        let status = unsafe { RegisterEventHotKey(KEY, CMD_SHIFT, id, GetApplicationEventTarget(), 0, &mut key) };
+        let status = unsafe { RegisterEventHotKey(keys.code()?, keys.carbon_modifiers(), id, GetApplicationEventTarget(), 0, &mut key) };
         (status == 0 && !key.is_null()).then_some(key)
     }
 
     pub fn give_back(key: *mut c_void) {
         unsafe { UnregisterEventHotKey(key) };
     }
+}
+
+/// Whether the system gives these keys: it does not when another program has them for itself.
+pub fn shortcut_is_free(keys: Shortcut) -> bool {
+    hotkey::take(keys).map(hotkey::give_back).is_some()
 }
 
 // ------------------------------------------------------------ the background process
@@ -260,8 +261,9 @@ struct Shown {
     /// The icon in the menu bar, unless the user has hidden it.
     item: RefCell<Option<Retained<NSStatusItem>>>,
     /// The shortcut, while it is taken.
-    key: Cell<Option<*mut c_void>>,
-    wants_key: Cell<bool>,
+    key: Cell<Option<(Shortcut, *mut c_void)>>,
+    /// The one the user wants, if any.
+    wanted: Cell<Option<Shortcut>>,
     seen: Cell<Option<SystemTime>>,
 }
 
@@ -315,7 +317,7 @@ define_class!(
 
 impl Agent {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let shown = Shown { item: RefCell::new(None), key: Cell::new(None), wants_key: Cell::new(false), seen: Cell::new(settings_changed_at()) };
+        let shown = Shown { item: RefCell::new(None), key: Cell::new(None), wanted: Cell::new(None), seen: Cell::new(settings_changed_at()) };
         let this = Self::alloc(mtm).set_ivars(shown);
         unsafe { msg_send![super(this), init] }
     }
@@ -326,9 +328,22 @@ impl Agent {
             // the language may have been changed as well
             crate::i18n::init();
             self.follow_settings();
-        } else if self.ivars().wants_key.get() && self.ivars().key.get().is_none() {
+        } else if self.ivars().wanted.get().is_some() && self.ivars().key.get().is_none() {
             // another program had the shortcut; it may have let go of it
-            self.ivars().key.set(hotkey::take());
+            self.follow_shortcut();
+        }
+    }
+
+    /// Lets go of a shortcut that is not wanted any more and takes the one that is.
+    fn follow_shortcut(&self) {
+        let shown = self.ivars();
+        let wanted = shown.wanted.get();
+        if let Some((_, key)) = shown.key.get().filter(|(keys, _)| Some(*keys) != wanted) {
+            hotkey::give_back(key);
+            shown.key.set(None);
+        }
+        if shown.key.get().is_none() {
+            shown.key.set(wanted.and_then(|keys| Some((keys, hotkey::take(keys)?))));
         }
     }
 
@@ -340,15 +355,8 @@ impl Agent {
             std::process::exit(0);
         }
         let shown = self.ivars();
-        shown.wants_key.set(prefs.print_screen);
-        match (prefs.print_screen, shown.key.get()) {
-            (true, None) => shown.key.set(hotkey::take()),
-            (false, Some(key)) => {
-                hotkey::give_back(key);
-                shown.key.set(None);
-            }
-            _ => {}
-        }
+        shown.wanted.set(prefs.print_screen.then_some(prefs.shortcut));
+        self.follow_shortcut();
         let mut item = shown.item.borrow_mut();
         if prefs.hide_tray {
             if let Some(item) = item.take() {
@@ -379,10 +387,15 @@ impl Agent {
             row
         };
         let shot = add(tr("Take a Screenshot"), sel!(shot:), 0);
-        if self.ivars().key.get().is_some() {
+        if let Some((keys, _)) = self.ivars().key.get() {
             // shown beside the row; the key itself is taken for the whole system
-            shot.setKeyEquivalent(&NSString::from_str("2"));
-            shot.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Shift);
+            shot.setKeyEquivalent(&NSString::from_str(&keys.menu_key()));
+            let mut held = NSEventModifierFlags::empty();
+            held.set(NSEventModifierFlags::Control, keys.control);
+            held.set(NSEventModifierFlags::Option, keys.option);
+            held.set(NSEventModifierFlags::Shift, keys.shift);
+            held.set(NSEventModifierFlags::Command, keys.command);
+            shot.setKeyEquivalentModifierMask(held);
         }
         add(tr("With a 3-Second Delay"), sel!(shotLater:), 3);
         add(tr("With a 5-Second Delay"), sel!(shotLater:), 5);

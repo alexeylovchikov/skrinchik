@@ -110,9 +110,7 @@ Intel by the Release workflow. It has not been tried by hand yet. What is left:
   Apple Developer account.
 - **The picker over all the screens**: now it covers the one the mouse pointer is on, as
   macOS shows a window on a single screen at a time.
-- **Shortcuts** are shown with Ctrl, while the key pressed on a Mac is ⌘.
 - **Opening a picture from Finder** with *Open With*.
-- **Another key for the shortcut of the whole system**: it is always Cmd+Shift+2.
 - **Screen recording** would need ScreenCaptureKit.
 
 ## 4. Smaller things in the recording editor

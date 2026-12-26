@@ -123,9 +123,56 @@ pub fn tr_in(lang: Lang, text: &str) -> &str {
     }
 }
 
-/// `text` in the interface language.
+/// `text` in the interface language, with the keys named as the system names them.
 pub fn tr(text: &str) -> &str {
+    #[cfg(target_os = "macos")]
+    if let Some(of_mac) = mac_texts().get(text) {
+        return &of_mac[lang() as usize];
+    }
     tr_in(lang(), text)
+}
+
+/// The texts that name keys, in each language as they are shown on macOS.
+#[cfg(target_os = "macos")]
+fn mac_texts() -> &'static HashMap<&'static str, [String; 3]> {
+    static MAP: OnceLock<HashMap<&'static str, [String; 3]>> = OnceLock::new();
+    MAP.get_or_init(|| crate::i18n_text::TEXTS.iter().filter(|t| mac_keys(t[0]) != t[0]).map(|t| (t[0], t.map(mac_keys))).collect())
+}
+
+/// Keys that are not part of a translated text, such as those beside a row of a menu.
+pub fn keys(names: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(target_os = "macos") { mac_keys(names).into() } else { names.into() }
+}
+
+/// The keys named in `text` as a Mac has them: ⇧⌘Z for Ctrl+Shift+Z. The history is on Y
+/// there, as in web browsers: Cmd+H hides the program, in every program.
+fn mac_keys(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("Ctrl+") {
+        out.push_str(&rest[..i]);
+        rest = &rest[i + "Ctrl+".len()..];
+        if let Some(after) = rest.strip_prefix("Shift+") {
+            out.push('⇧');
+            rest = after;
+        }
+        out.push('⌘');
+        let mut next = rest.chars();
+        let (key, after) = (next.next(), next.next());
+        if after.is_some_and(char::is_alphabetic) {
+            // a word, such as the wheel of the mouse, not a key
+            out.push('+');
+        } else if key == Some('H') {
+            out.push('Y');
+            rest = &rest[1..];
+        } else if let Some(key) = key {
+            // the key itself may be a plus
+            out.push(key);
+            rest = &rest[key.len_utf8()..];
+        }
+    }
+    out.push_str(rest);
+    out.replace("Shift / Alt", "Shift / Option")
 }
 
 /// `text` with its `{}` places filled in order with `args`.
@@ -177,6 +224,26 @@ mod tests {
         assert_eq!(fill("Saved to {}", &[&"/tmp/a.png"]), "Saved to /tmp/a.png");
         assert_eq!(fill(tr_in(Lang::Ru, "Saved to {}"), &[&"/tmp/a.png"]), "Сохранено в /tmp/a.png");
         assert_eq!(fill("{} of {}", &[&1]), "1 of ", "a place with nothing to fill it is left empty");
+    }
+
+    #[test]
+    fn keys_as_a_mac_names_them() {
+        assert_eq!(mac_keys("Redo (Ctrl+Shift+Z)"), "Redo (⇧⌘Z)");
+        assert_eq!(mac_keys("Ctrl++ / Ctrl+− / Ctrl+0"), "⌘+ / ⌘− / ⌘0");
+        assert_eq!(mac_keys("Ctrl+] / Ctrl+["), "⌘] / ⌘[");
+        assert_eq!(mac_keys("Preferences: Ctrl+,"), "Preferences: ⌘,");
+        assert_eq!(mac_keys("Шкала: крупнее (Ctrl+колесо)"), "Шкала: крупнее (⌘+колесо)");
+        assert_eq!(mac_keys("История (Ctrl+H)"), "История (⌘Y)");
+        assert_eq!(mac_keys("удерживать Shift / Alt"), "удерживать Shift / Option");
+        assert_eq!(mac_keys("Delete"), "Delete");
+        if cfg!(target_os = "macos") {
+            assert_eq!(keys("Ctrl+O"), "⌘O");
+        } else {
+            assert_eq!(keys("Ctrl+O"), "Ctrl+O");
+        }
+        for text in crate::i18n_text::TEXTS.iter().flatten() {
+            assert!(!mac_keys(text).contains("Ctrl"), "{text}");
+        }
     }
 
     #[test]

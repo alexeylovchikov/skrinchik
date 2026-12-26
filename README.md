@@ -243,12 +243,13 @@ The name is the Russian diminutive of "screenshot".
   also runs in the background with an icon in the menu bar, whose menu has **Take a
   Screenshot**, the same with a delay of 3, 5 or 10 seconds, **Open Skrinchik** and **Quit**.
   In Preferences **Start at Login** (on by default) keeps a launch agent in
-  `~/Library/LaunchAgents`, **System-Wide Shortcut** (off by default) makes Cmd+Shift+2 take a
-  screenshot from any program, and **Hide Menu Bar Icon** leaves the program running without
+  `~/Library/LaunchAgents`, **System-Wide Shortcut** (off by default) makes ⇧⌘2 take a
+  screenshot from any program (a click on the keys there lets you press others: ⌘ or ⌃ with one
+  more of ⌘ ⌃ ⌥ ⇧, or an F key), and **Hide Menu Bar Icon** leaves the program running without
   the icon. The window has the system's own frame: its three buttons at the left of the header
   and round corners; the green button makes the window as large as the screen allows. Recording
-  the screen and opening recordings are not there. The shortcuts the program shows with Ctrl are pressed with
-  ⌘.
+  the screen and opening recordings are not there. The shortcuts have ⌘ in place of
+  Ctrl, and the program shows them so; the history is on ⌘Y, as ⌘H hides any program there.
 
 ## Installing on Linux
 
@@ -667,7 +668,7 @@ another length or other pictures is opened as it is.
 | Take a screenshot | Ctrl+A |
 | Screenshot picker: a new area over the one there is | drag with the right mouse button |
 | Code snippet | Ctrl+P |
-| History | Ctrl+H |
+| History | Ctrl+H (⌘Y on macOS) |
 | Save | Ctrl+S |
 | Copy picture | Ctrl+C |
 | Copy the selected object / lay a copy of it on the sheet | Ctrl+C / Ctrl+V |

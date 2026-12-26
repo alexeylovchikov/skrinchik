@@ -49,6 +49,8 @@ mod record_view;
 mod record_view;
 mod render;
 mod sample;
+#[cfg(target_os = "macos")]
+mod shortcut;
 #[cfg(any(target_os = "linux", windows))]
 mod screen;
 #[cfg(any(target_os = "linux", windows))]
