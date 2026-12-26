@@ -1,6 +1,16 @@
 # Changelog
 
-<!-- last-commit: 9fa2595f569f386b4d3a2aa121d8eb60c0d0f92a -->
+<!-- last-commit: 28f81df6ea1be4a62626b77214168fc3e88a8b5c -->
+
+## 0.18.0 — 2026-12-26
+
+### New
+- macOS: **choosing what to take**. A screenshot opens the same picker as on Windows, over the screen the mouse pointer is on: drag out an area, or choose the screen or a window in the panel at the bottom, then press the round button or `Enter`; `Esc` cancels. The mouse pointer can be drawn into the screenshot, and the picker starts with the area taken last.
+- macOS: **Skrinchik runs in the background with an icon in the menu bar**. Its menu has **Take a Screenshot**, the same after 3, 5 or 10 seconds, **Open Skrinchik** and **Quit**. **Start at Login** in **Preferences**, on unless turned off, starts it when you log in, and **Hide Menu Bar Icon** leaves it running without the icon.
+- macOS: **System-Wide Shortcut** in **Preferences** makes `Cmd+Shift+2` take a screenshot from any program. It is off until turned on.
+
+### Fixed
+- macOS: without the Screen Recording permission a screenshot was a picture of the empty desktop. Skrinchik now says where to give the permission.
 
 ## 0.17.0 — 2026-12-26
 
