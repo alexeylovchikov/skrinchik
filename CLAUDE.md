@@ -113,6 +113,10 @@ key; on Linux `background_linux.rs` (StatusNotifierItem through `ksni`, a deskto
 `~/Library/LaunchAgents`, Cmd+Shift+2 through Carbon, the same lock; opening the app again
 reaches this process, which starts the window).
 
+**Window frame.** On Linux and Windows the program draws its own buttons and resize edges; on
+macOS the frame is the system's under a clear title bar, `cover::dress` places its three buttons
+in the header, and `BUTTONS_LEFT` / `BUTTONS_RIGHT` in `app.rs` keep the room for either.
+
 **One window (`instance.rs`).** A started program hands `--capture`, a file path or "show" to
 the open window over 127.0.0.1 (port + secret in `data_dir()/instance`) and exits; setting
 `one_window`, `--new-window` forces a new window (used by the restart after an update).

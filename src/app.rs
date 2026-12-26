@@ -12,6 +12,10 @@ use std::sync::{Arc, Mutex, mpsc};
 
 const SIDEBAR_W: f32 = 300.0;
 const HEADER_H: f32 = 44.0;
+/// The room the system's own window buttons take at the left of the header on macOS, and the
+/// program's at the right of it elsewhere.
+const BUTTONS_LEFT: f32 = if cfg!(target_os = "macos") { 76.0 } else { 0.0 };
+const BUTTONS_RIGHT: f32 = if cfg!(target_os = "macos") { 0.0 } else { 116.0 };
 const BOTTOM_H: f32 = 64.0;
 /// The least the user may zoom out, counted from the scale the picture opens at.
 const ZOOM_MIN: f32 = 0.25;
@@ -3613,6 +3617,12 @@ impl App {
     }
 
     fn window_buttons(&mut self, ui: &mut Ui, full: Rect) {
+        // macOS has its own, at the left
+        #[cfg(target_os = "macos")]
+        if let Some(h) = self.win {
+            cover::dress(h, HEADER_H);
+            return;
+        }
         let y = full.top() + 23.0;
         let xs = [full.right() - 97.0, full.right() - 61.0, full.right() - 24.0];
         let glyphs = [ic::MINUS, ic::SQUARE, ic::X];
@@ -3639,7 +3649,8 @@ impl App {
     fn resize_edges(&mut self, ui: &mut Ui, full: Rect) {
         use egui::ResizeDirection as R;
         let maxed = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
-        if maxed {
+        // macOS resizes the window by its edges itself
+        if maxed || cfg!(target_os = "macos") {
             return;
         }
         let m = 5.0;
@@ -3669,22 +3680,22 @@ impl App {
     fn welcome_ui(&mut self, ui: &mut Ui, full: Rect) {
         let ctx = ui.ctx().clone();
         ui.painter().rect_filled(full, CornerRadius::ZERO, SIDEBAR);
-        self.drag_region(ui, Rect::from_min_max(pos2(full.left() + 84.0, full.top()), pos2(full.right() - 160.0, full.top() + HEADER_H)), "welcome-drag");
-        if round_icon_button(ui, Rect::from_center_size(full.min + vec2(22.0, 22.0), vec2(34.0, 34.0)), Id::new("w-snip"), ic::CODE, 18.0, false, None, true)
+        self.drag_region(ui, Rect::from_min_max(pos2(full.left() + BUTTONS_LEFT + 84.0, full.top()), pos2(full.right() - BUTTONS_RIGHT - 44.0, full.top() + HEADER_H)), "welcome-drag");
+        if round_icon_button(ui, Rect::from_center_size(full.min + vec2(BUTTONS_LEFT + 22.0, 22.0), vec2(34.0, 34.0)), Id::new("w-snip"), ic::CODE, 18.0, false, None, true)
             .on_hover_text(tr("Code Snippet (Ctrl+P)"))
             .clicked()
         {
             self.snippet.open = true;
         }
         if !self.history.is_empty()
-            && round_icon_button(ui, Rect::from_center_size(full.min + vec2(62.0, 22.0), vec2(34.0, 34.0)), Id::new("w-history"), ic::CLOCK_COUNTER_CLOCKWISE, 18.0, false, None, true)
+            && round_icon_button(ui, Rect::from_center_size(full.min + vec2(BUTTONS_LEFT + 62.0, 22.0), vec2(34.0, 34.0)), Id::new("w-history"), ic::CLOCK_COUNTER_CLOCKWISE, 18.0, false, None, true)
                 .on_hover_text(tr("History (Ctrl+H)"))
                 .clicked()
         {
             self.open_history();
         }
         ui.painter().text(pos2(full.center().x, full.top() + 22.0), Align2::CENTER_CENTER, APP_NAME, bold(15.0), TEXT);
-        let mresp = round_icon_button(ui, Rect::from_center_size(pos2(full.right() - 140.0, full.top() + 23.0), vec2(34.0, 34.0)), Id::new("w-menu"), ic::LIST, 18.0, false, None, true);
+        let mresp = round_icon_button(ui, Rect::from_center_size(pos2(full.right() - BUTTONS_RIGHT - 24.0, full.top() + 23.0), vec2(34.0, 34.0)), Id::new("w-menu"), ic::LIST, 18.0, false, None, true);
         if mresp.clicked() {
             self.toggle_pop(Pop::Menu, mresp.rect.left_bottom() + vec2(-190.0, 6.0));
         }
@@ -3760,19 +3771,19 @@ impl App {
         // header: the same beside a picture and beside a recording, which gives way to what
         // is opened or taken from here; while a recording is being written it stays
         let free = !self.video.locked();
-        self.drag_region(ui, Rect::from_min_max(pos2(rect.left() + 102.0, rect.top()), pos2(rect.right() - 46.0, rect.top() + HEADER_H)), "side-drag");
-        if round_icon_button(ui, Rect::from_center_size(rect.min + vec2(22.0, 22.0), vec2(34.0, 34.0)), Id::new("h-open"), ic::FOLDER_OPEN, 18.0, false, None, free)
+        self.drag_region(ui, Rect::from_min_max(pos2(rect.left() + BUTTONS_LEFT + 102.0, rect.top()), pos2(rect.right() - 46.0, rect.top() + HEADER_H)), "side-drag");
+        if round_icon_button(ui, Rect::from_center_size(rect.min + vec2(BUTTONS_LEFT + 22.0, 22.0), vec2(34.0, 34.0)), Id::new("h-open"), ic::FOLDER_OPEN, 18.0, false, None, free)
             .on_hover_text(tr("Open File (Ctrl+O)"))
             .clicked()
         {
             self.open_dialog();
         }
-        let shot = round_icon_button(ui, Rect::from_center_size(rect.min + vec2(62.0, 22.0), vec2(34.0, 34.0)), Id::new("h-shot"), ic::SELECTION_PLUS, 18.0, false, None, free);
+        let shot = round_icon_button(ui, Rect::from_center_size(rect.min + vec2(BUTTONS_LEFT + 62.0, 22.0), vec2(34.0, 34.0)), Id::new("h-shot"), ic::SELECTION_PLUS, 18.0, false, None, free);
         if shot.clicked() {
             self.start_capture(&ctx);
         }
         // the small arrow beside it: the same with a delay
-        let later = round_icon_button(ui, Rect::from_center_size(rect.min + vec2(90.0, 22.0), vec2(20.0, 20.0)), Id::new("h-shot-later"), ic::CARET_DOWN, 12.0, self.pop.map(|p| p.0) == Some(Pop::Shot), None, free);
+        let later = round_icon_button(ui, Rect::from_center_size(rect.min + vec2(BUTTONS_LEFT + 90.0, 22.0), vec2(20.0, 20.0)), Id::new("h-shot-later"), ic::CARET_DOWN, 12.0, self.pop.map(|p| p.0) == Some(Pop::Shot), None, free);
         if later.clicked() {
             self.toggle_pop(Pop::Shot, shot.rect.left_bottom() + vec2(-18.0, 6.0));
         }
@@ -3780,7 +3791,7 @@ impl App {
             shot.on_hover_text(tr("Take a Screenshot (Ctrl+A)"));
             later.on_hover_text(tr("Take a Screenshot with a Delay"));
         }
-        ui.painter().text(pos2(rect.left() + 150.0, rect.top() + 22.0), Align2::CENTER_CENTER, APP_NAME, bold(15.0), TEXT);
+        ui.painter().text(pos2(rect.left() + if BUTTONS_LEFT > 0.0 { 217.0 } else { 150.0 }, rect.top() + 22.0), Align2::CENTER_CENTER, APP_NAME, bold(15.0), TEXT);
         let mresp = round_icon_button(ui, Rect::from_center_size(rect.min + vec2(276.0, 22.0), vec2(34.0, 34.0)), Id::new("h-menu"), ic::LIST, 19.0, false, None, true);
         if mresp.clicked() {
             self.toggle_pop(Pop::Menu, mresp.rect.left_bottom() + vec2(-150.0, 6.0));
@@ -4702,7 +4713,7 @@ impl App {
         // window drag strip at the top, only where the picture isn't (last frame's position)
         let strip_bottom = if self.img_rect.is_positive() && self.img_rect.top() < area.top() + 40.0 { self.img_rect.top().max(area.top()) } else { area.top() + 40.0 };
         if strip_bottom > area.top() + 4.0 && !video {
-            self.drag_region(ui, Rect::from_min_max(area.min, pos2(area.right() - 120.0, strip_bottom)), "canvas-drag");
+            self.drag_region(ui, Rect::from_min_max(area.min, pos2(area.right() - if BUTTONS_RIGHT > 0.0 { 120.0 } else { 0.0 }, strip_bottom)), "canvas-drag");
         }
 
         let Some(tex) = self.texture.clone() else { return };

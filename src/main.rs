@@ -203,6 +203,11 @@ fn main() -> eframe::Result<()> {
         .with_min_inner_size([720.0, 520.0])
         .with_decorations(false)
         .with_resizable(true);
+    // macOS draws the frame itself: its three buttons, the round corners and the shadow, with
+    // the title bar clear over the program's own header (`cover::dress` puts the buttons there)
+    if cfg!(target_os = "macos") {
+        viewport = viewport.with_decorations(true).with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
+    }
     if let Ok(icon) = eframe::icon_data::from_png_bytes(ICON_PNG) {
         viewport = viewport.with_icon(icon);
     }

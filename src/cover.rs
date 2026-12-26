@@ -2,6 +2,8 @@
 //! Windows, the captured one on macOS) while the screen picker is shown, and back where it was
 //! afterwards; and keeps the window out of the screenshot while it is taken.
 //!
+//! On macOS it also puts the system's own window buttons into the header of the program.
+//!
 //! On Windows the window library can only make a window full-screen on one monitor, so the window is
 //! placed with the system's own calls, in physical pixels. When the window comes onto a
 //! monitor with another scale, the window library resizes it to that scale; `keep` puts it
@@ -121,7 +123,7 @@ mod imp {
 mod imp {
     use objc2::rc::Retained;
     use objc2_app_kit::*;
-    use objc2_foundation::{MainThreadMarker, NSRect};
+    use objc2_foundation::{MainThreadMarker, NSPoint, NSRect};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::ptr::NonNull;
 
@@ -158,6 +160,43 @@ mod imp {
             w.setAlphaValue(if on { 0.0 } else { 1.0 });
         }
     }
+
+    /// Puts the system's three buttons in the middle of a header this tall, a little further
+    /// from the corner than in a plain title bar. Called every frame: the system puts them
+    /// back when the window changes its size.
+    pub fn dress(h: Handle, header: f32) {
+        let Some(w) = h.window() else { return };
+        // the green button makes the window as large as the screen, not full-screen: hidden for
+        // a screenshot, a window in a space of its own would leave that space empty
+        let spaces = w.collectionBehavior();
+        let wanted = (spaces - NSWindowCollectionBehavior::FullScreenPrimary) | NSWindowCollectionBehavior::FullScreenNone;
+        if spaces != wanted {
+            w.setCollectionBehavior(wanted);
+        }
+        let all = [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton].map(|b| w.standardWindowButton(b));
+        let [Some(close), Some(small), Some(large)] = all else { return };
+        // the buttons lie in the title bar, and that in a view at the top of the window
+        let Some(bar) = (unsafe { close.superview().and_then(|v| v.superview()) }) else { return };
+        let header = header as f64;
+        let mut r = bar.frame();
+        let top = w.frame().size.height - header;
+        if r.size.height != header || r.origin.y != top {
+            r.size.height = header;
+            r.origin.y = top;
+            bar.setFrame(r);
+        }
+        let step = small.frame().origin.x - close.frame().origin.x;
+        for (i, b) in [close, small, large].iter().enumerate() {
+            let f = b.frame();
+            let at = NSPoint::new(LEFT + step * i as f64, ((header - f.size.height) / 2.0).round());
+            if f.origin != at {
+                b.setFrameOrigin(at);
+            }
+        }
+    }
+
+    /// Where the first of the buttons starts.
+    const LEFT: f64 = 14.0;
 
     /// What the window was like before it covered the monitor.
     pub struct Saved {

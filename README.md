@@ -244,7 +244,9 @@ The name is the Russian diminutive of "screenshot".
   In Preferences **Start at Login** (on by default) keeps a launch agent in
   `~/Library/LaunchAgents`, **System-Wide Shortcut** (off by default) makes Cmd+Shift+2 take a
   screenshot from any program, and **Hide Menu Bar Icon** leaves the program running without
-  the icon. Recording the screen and opening recordings are not there. The shortcuts the program shows with Ctrl are pressed with
+  the icon. The window has the system's own frame: its three buttons at the left of the header
+  and round corners; the green button makes the window as large as the screen allows. Recording
+  the screen and opening recordings are not there. The shortcuts the program shows with Ctrl are pressed with
   ⌘.
 
 ## Installing on Linux
