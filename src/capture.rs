@@ -5,7 +5,7 @@ use image::RgbaImage;
 /// A captured screen.
 pub struct Capture {
     pub image: RgbaImage,
-    /// Set on Windows, where the system has no picker of its own: the user chooses an area,
+    /// Set on Windows and macOS, where the system leaves the picking to the program: the user chooses an area,
     /// the whole screen or a window of `image` in the program's own picker. These are the
     /// windows that can be chosen, topmost first.
     pub windows: Option<Vec<Area>>,
@@ -13,8 +13,12 @@ pub struct Capture {
     /// desktop), and which of them the program's window was on.
     pub monitors: Vec<Area>,
     pub home: usize,
-    /// Where the top-left corner of `image` is on the desktop, in physical pixels.
+    /// Where the top-left corner of `image` is on the desktop, in physical pixels (in points
+    /// on macOS).
     pub origin: (i32, i32),
+    /// How many pixels of `image` one unit of the desktop is: 1, but on macOS, which measures
+    /// its desktop in points, the scale of the monitor.
+    pub scale: f32,
     /// The mouse pointer as it was on the screen, if the system lets the program see it.
     pub pointer: Option<Pointer>,
 }
@@ -50,7 +54,7 @@ impl Capture {
     /// A picture with nothing more to choose from.
     fn plain(image: RgbaImage) -> Self {
         let monitors = vec![Area { x: 0, y: 0, w: image.width() as i32, h: image.height() as i32 }];
-        Capture { image, windows: None, monitors, home: 0, origin: (0, 0), pointer: None }
+        Capture { image, windows: None, monitors, home: 0, origin: (0, 0), scale: 1.0, pointer: None }
     }
 }
 
@@ -127,23 +131,20 @@ mod imp {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(windows)]
 mod imp {
     use super::*;
 
     pub fn capture(near: Option<(i32, i32)>) -> Result<Capture, String> {
         let monitors = xcap::Monitor::all().map_err(|e| e.to_string())?;
         // with no window to go by, the monitor with the mouse pointer
-        #[cfg(windows)]
         let near = near.or_else(super::pointer::cursor);
         let at = near.and_then(|(x, y)| xcap::Monitor::from_point(x, y).ok()).and_then(|m| m.id().ok());
         let primary = monitors.iter().position(|m| m.is_primary().unwrap_or(false)).unwrap_or(0);
         let home = monitors.iter().position(|m| at.is_some() && m.id().ok() == at).unwrap_or(primary);
-        // Windows: every monitor, for the picker to choose from; macOS: the one the window is on
-        let wanted: Vec<usize> = if cfg!(windows) { (0..monitors.len()).collect() } else { vec![home] };
+        // every monitor, for the picker to choose from
         let mut shots = Vec::new();
-        for &i in &wanted {
-            let m = monitors.get(i).ok_or("no monitor found")?;
+        for m in &monitors {
             let img = m.capture_image().map_err(|e| e.to_string())?;
             let (w, h) = (img.width(), img.height());
             let img = RgbaImage::from_raw(w, h, img.into_raw()).ok_or_else(|| "bad capture".to_string())?;
@@ -161,13 +162,9 @@ mod imp {
             image::imageops::replace(&mut image, img, (x - ox) as i64, (y - oy) as i64);
             areas.push(Area { x: x - ox, y: y - oy, w: img.width() as i32, h: img.height() as i32 });
         }
-        let home = wanted.iter().position(|&i| i == home).unwrap_or(0);
-        let windows = if cfg!(windows) { Some(windows_on(ox, oy, w, h)) } else { None };
-        #[cfg(windows)]
+        let windows = Some(windows_on(ox, oy, w, h));
         let pointer = super::pointer::grab().map(|p| Pointer { x: p.x - ox, y: p.y - oy, image: p.image });
-        #[cfg(not(windows))]
-        let pointer = None;
-        Ok(Capture { image, windows, monitors: areas, home, origin: (ox, oy), pointer })
+        Ok(Capture { image, windows, monitors: areas, home, origin: (ox, oy), scale: 1.0, pointer })
     }
 
     /// The visible windows on the captured desktop, topmost first, other than the program's own.
@@ -184,6 +181,128 @@ mod imp {
                 (r - l >= 8 && b - t >= 8).then_some(Area { x: l, y: t, w: r - l, h: b - t })
             })
             .collect()
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::*;
+    use objc2_core_foundation::{CFDictionary, CFNumber, CFNumberType, CFString, CGPoint, CGRect};
+    use objc2_core_graphics::*;
+    use std::ffi::c_void;
+
+    /// Takes the one monitor `near` is on: macOS shows a window on a single monitor at a time,
+    /// so the picker could not cover more of them. With no window to go by it is the monitor
+    /// with the mouse pointer.
+    pub fn capture(near: Option<(i32, i32)>) -> Result<Capture, String> {
+        // Without the permission macOS gives a picture of the empty desktop instead of an
+        // error. Asked for it, the system shows its own question the first time.
+        if !CGPreflightScreenCaptureAccess() && !CGRequestScreenCaptureAccess() {
+            return Err(crate::i18n::tr("Allow Skrinchik in System Settings → Privacy & Security → Screen Recording, then start it again").into());
+        }
+        let monitors = xcap::Monitor::all().map_err(|e| e.to_string())?;
+        let at = near.or_else(|| mouse().map(|p| (p.x as i32, p.y as i32)));
+        let at = at.and_then(|(x, y)| xcap::Monitor::from_point(x, y).ok()).and_then(|m| m.id().ok());
+        let m = monitors
+            .iter()
+            .find(|m| at.is_some() && m.id().ok() == at)
+            .or_else(|| monitors.iter().find(|m| m.is_primary().unwrap_or(false)))
+            .or(monitors.first())
+            .ok_or("no monitor found")?;
+        let img = m.capture_image().map_err(|e| e.to_string())?;
+        let (w, h) = (img.width(), img.height());
+        let image = RgbaImage::from_raw(w, h, img.into_raw()).ok_or_else(|| "bad capture".to_string())?;
+        let origin = (m.x().unwrap_or(0), m.y().unwrap_or(0));
+        let points = m.width().map_err(|e| e.to_string())?;
+        if w == 0 || h == 0 || points == 0 {
+            return Err("bad capture".into());
+        }
+        let scale = w as f32 / points as f32;
+        let windows = Some(windows_on(origin, scale, (w as i32, h as i32)));
+        let monitors = vec![Area { x: 0, y: 0, w: w as i32, h: h as i32 }];
+        let pointer = objc2::rc::autoreleasepool(|_| pointer(origin, scale));
+        Ok(Capture { image, windows, monitors, home: 0, origin, scale, pointer })
+    }
+
+    /// Where the mouse pointer is, in points from the top-left corner of the main monitor.
+    fn mouse() -> Option<CGPoint> {
+        CGEvent::new(None).map(|e| CGEvent::location(Some(&e)))
+    }
+
+    /// The mouse pointer, at the size it has on a monitor of this scale.
+    #[allow(deprecated)]
+    fn pointer(origin: (i32, i32), scale: f32) -> Option<Pointer> {
+        let at = mouse()?;
+        let cursor = objc2_app_kit::NSCursor::currentSystemCursor()?;
+        let picture = cursor.image();
+        let (size, hot) = (picture.size(), cursor.hotSpot());
+        let image = image::load_from_memory(&picture.TIFFRepresentation()?.to_vec()).ok()?.to_rgba8();
+        let px = |v: f64| (v * scale as f64).round() as i32;
+        let (w, h) = (px(size.width), px(size.height));
+        if !(1..=1024).contains(&w) || !(1..=1024).contains(&h) {
+            return None;
+        }
+        let image = image::imageops::resize(&image, w as u32, h as u32, image::imageops::FilterType::CatmullRom);
+        Some(Pointer { image, x: px(at.x - hot.x - origin.0 as f64), y: px(at.y - hot.y - origin.1 as f64) })
+    }
+
+    /// The ordinary windows on the captured monitor, topmost first, other than the program's
+    /// own. The menu bar, the Dock and what else the system draws lie on layers of their own
+    /// and are left out.
+    fn windows_on(origin: (i32, i32), scale: f32, size: (i32, i32)) -> Vec<Area> {
+        let own = std::process::id() as f64;
+        let what = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+        let Some(all) = CGWindowListCopyWindowInfo(what, 0) else { return Vec::new() };
+        (0..all.count())
+            .filter_map(|i| {
+                // the list is made of dictionaries, and lives as long as `all`
+                let win = unsafe { (all.value_at_index(i) as *const CFDictionary).as_ref() }?;
+                let (layer, alpha, pid) = unsafe { (number(win, kCGWindowLayer)?, number(win, kCGWindowAlpha)?, number(win, kCGWindowOwnerPID)?) };
+                if layer != 0.0 || alpha <= 0.0 || pid == own {
+                    return None;
+                }
+                let mut r = CGRect::default();
+                let bounds = unsafe { (value(win, kCGWindowBounds) as *const CFDictionary).as_ref() }?;
+                if !unsafe { CGRectMakeWithDictionaryRepresentation(Some(bounds), &mut r) } {
+                    return None;
+                }
+                on_image((r.origin.x, r.origin.y, r.size.width, r.size.height), origin, scale, size)
+            })
+            .collect()
+    }
+
+    fn value(d: &CFDictionary, key: &CFString) -> *const c_void {
+        unsafe { d.value((key as *const CFString).cast()) }
+    }
+
+    fn number(d: &CFDictionary, key: &CFString) -> Option<f64> {
+        let n = unsafe { (value(d, key) as *const CFNumber).as_ref() }?;
+        let mut v = 0f64;
+        unsafe { n.value(CFNumberType::DoubleType, (&mut v as *mut f64).cast()) }.then_some(v)
+    }
+
+    /// A window given in points of the desktop (x, y, width, height), in pixels of the picture
+    /// and clipped to it; `None` for one that is not on it.
+    fn on_image((x, y, w, h): (f64, f64, f64, f64), origin: (i32, i32), scale: f32, size: (i32, i32)) -> Option<Area> {
+        let px = |v: f64| (v * scale as f64).round() as i32;
+        let (x, y) = (x - origin.0 as f64, y - origin.1 as f64);
+        let (l, t) = (px(x).max(0), px(y).max(0));
+        let (r, b) = (px(x + w).min(size.0), px(y + h).min(size.1));
+        (r - l >= 8 && b - t >= 8).then_some(Area { x: l, y: t, w: r - l, h: b - t })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_window_is_found_on_the_picture_of_a_retina_monitor() {
+            let at = |w| on_image(w, (1000, -200), 2.0, (2000, 1200)).map(|a| (a.x, a.y, a.w, a.h));
+            assert_eq!(at((1100.0, -150.0, 300.0, 200.0)), Some((200, 100, 600, 400)));
+            // partly off the monitor, and on another one
+            assert_eq!(at((900.0, -300.0, 300.0, 200.0)), Some((0, 0, 400, 200)));
+            assert_eq!(at((0.0, 0.0, 900.0, 600.0)), None);
+        }
     }
 }
 

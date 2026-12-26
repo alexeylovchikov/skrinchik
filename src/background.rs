@@ -14,8 +14,9 @@
 //! and is asked to stop the way a program started again asks it for a screenshot.
 //!
 //! Windows has it here; Linux in `background_linux.rs` (the tray through StatusNotifierItem,
-//! a desktop entry in `~/.config/autostart`, no Print Screen key); elsewhere `supported` says
-//! no and the rest does nothing.
+//! a desktop entry in `~/.config/autostart`, no Print Screen key); macOS in
+//! `background_macos.rs` (the menu bar, a launch agent, and Cmd+Shift+2 in place of the Print
+//! Screen key); elsewhere `supported` says no and the rest does nothing.
 
 use crate::models::{read_setting, write_setting};
 
@@ -28,7 +29,8 @@ const HIDE_TRAY: &str = "hide_tray_icon";
 pub struct Prefs {
     /// Start the background process when the user logs in. On unless turned off.
     pub autostart: bool,
-    /// The Print Screen key opens the program's own screen picker instead of the system's.
+    /// The Print Screen key opens the program's own screen picker instead of the system's; on
+    /// macOS, where there is no such key, a shortcut that works in every program does.
     pub print_screen: bool,
     /// No icon in the tray; the background process runs all the same.
     pub hide_tray: bool,
@@ -673,7 +675,11 @@ mod imp {
 #[path = "background_linux.rs"]
 mod imp;
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+#[path = "background_macos.rs"]
+mod imp;
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod imp {
     use super::Prefs;
 

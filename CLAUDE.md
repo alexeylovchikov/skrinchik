@@ -104,11 +104,14 @@ they are encoded; order: light → notes → zoom).
 
 **Platform split for screenshots.** `capture.rs` per platform; on Linux the system portal
 picks the area, on Windows `picker.rs` shows the frozen desktop full-screen and `cover.rs`
-places the window over all monitors. `background.rs` is the tray process (`--background`),
+places the window over all monitors; macOS uses the same picker over the one monitor that was
+captured (its desktop is measured in points, `Capture::scale` pixels each). `background.rs` is the tray process (`--background`),
 which starts `--capture` processes: on Windows with the Print Screen key and the Run registry
 key; on Linux `background_linux.rs` (StatusNotifierItem through `ksni`, a desktop entry in
 `~/.config/autostart`, one process by a lock in the data folder, settings re-read when
-`settings.txt` changes).
+`settings.txt` changes); on macOS `background_macos.rs` (a menu bar item, a launch agent in
+`~/Library/LaunchAgents`, Cmd+Shift+2 through Carbon, the same lock; opening the app again
+reaches this process, which starts the window).
 
 **One window (`instance.rs`).** A started program hands `--capture`, a file path or "show" to
 the open window over 127.0.0.1 (port + secret in `data_dir()/instance`) and exits; setting

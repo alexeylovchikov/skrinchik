@@ -53,6 +53,7 @@ pub const TEXTS: &[[&str; 3]] = &[
     ["Nothing would be left of the picture", "От изображения ничего не останется", "Суреттен ештеңе қалмайды"],
     ["Screen capture failed ({}; {})", "Не удалось снять экран ({}; {})", "Экранды түсіру мүмкін болмады ({}; {})"],
     ["Screen capture is not supported on this system", "Съёмка экрана в этой системе не поддерживается", "Бұл жүйеде экранды түсіруге қолдау жоқ"],
+    ["Allow Skrinchik in System Settings → Privacy & Security → Screen Recording, then start it again", "Разрешите Skrinchik в «Системных настройках» → «Конфиденциальность и безопасность» → «Запись экрана» и запустите его снова", "Skrinchik бағдарламасына «Жүйе баптаулары» → «Құпиялық және қауіпсіздік» → «Экранды жазу» бөлімінде рұқсат беріп, оны қайта іске қосыңыз"],
     ["no screenshot tool answered", "ни одно средство съёмки экрана не ответило", "экранды түсіретін құралдардың ешқайсысы жауап бермеді"],
 
     // ------------------------------------------------------------ the top bar and the tools
@@ -433,6 +434,8 @@ pub const TEXTS: &[[&str; 3]] = &[
     ["The system's choice", "На усмотрение системы", "Жүйенің таңдауы бойынша"],
     ["Use Print Screen Key", "Клавиша Print Screen", "Print Screen пернесі"],
     ["Print Screen opens Skrinchik instead of the Snipping Tool", "Print Screen открывает Skrinchik вместо «Ножниц»", "Print Screen «Қайшы» орнына Skrinchik ашады"],
+    ["System-Wide Shortcut", "Системное сочетание клавиш", "Жүйелік пернелер тіркесімі"],
+    ["Cmd+Shift+2 takes a screenshot from any program", "Cmd+Shift+2 делает снимок из любой программы", "Cmd+Shift+2 кез келген бағдарламадан скриншот түсіреді"],
     ["Screenshot Shortcut", "Сочетание клавиш для снимка", "Скриншот пернелер тіркесімі"],
     ["Save Options", "Сохранение", "Сақтау"],
     ["Image Format", "Формат изображения", "Сурет пішімі"],
@@ -444,6 +447,7 @@ pub const TEXTS: &[[&str; 3]] = &[
     ["Start with Windows", "Запускать вместе с Windows", "Windows-пен бірге іске қосу"],
     ["Start at Login", "Запускать при входе в систему", "Жүйеге кіргенде іске қосу"],
     ["Hide Tray Icon", "Скрыть значок в трее", "Трейдегі белгішені жасыру"],
+    ["Hide Menu Bar Icon", "Скрыть значок в строке меню", "Мәзір жолағындағы белгішені жасыру"],
     ["The program keeps running in the background", "Программа продолжает работать в фоне", "Бағдарлама фонда жұмыс істей береді"],
     ["No tray on this desktop: on GNOME, turn on AppIndicator", "На этом рабочем столе нет трея: в GNOME включите AppIndicator", "Бұл жұмыс үстелінде трей жоқ: GNOME-да AppIndicator қосыңыз"],
     ["Shortcut Setup", "Настройка сочетания клавиш", "Пернелер тіркесімін баптау"],

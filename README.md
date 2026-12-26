@@ -236,10 +236,15 @@ The name is the Russian diminutive of "screenshot".
   at a folder with a plain path there.
 - macOS 12.3 and newer, Apple silicon and Intel — the screenshot editor only, and new: the
   program is built and its tests, text recognition included, are run by CI, but nobody has
-  used it on a Mac yet. A screenshot takes the whole screen the window is on, to be cropped in
-  the editor; macOS has to allow it first, in System Settings → Privacy & Security → Screen
-  Recording. Recording the screen and opening recordings, the icon in the menu bar and
-  starting at login are not there. The shortcuts the program shows with Ctrl are pressed with
+  used it on a Mac yet. A screenshot opens the same picker as on Windows, over the one screen
+  the mouse pointer is on: drag out an area, or choose the screen or a window. macOS has to
+  allow it first, in System Settings → Privacy & Security → Screen Recording. The program
+  also runs in the background with an icon in the menu bar, whose menu has **Take a
+  Screenshot**, the same with a delay of 3, 5 or 10 seconds, **Open Skrinchik** and **Quit**.
+  In Preferences **Start at Login** (on by default) keeps a launch agent in
+  `~/Library/LaunchAgents`, **System-Wide Shortcut** (off by default) makes Cmd+Shift+2 take a
+  screenshot from any program, and **Hide Menu Bar Icon** leaves the program running without
+  the icon. Recording the screen and opening recordings are not there. The shortcuts the program shows with Ctrl are pressed with
   ⌘.
 
 ## Installing on Linux

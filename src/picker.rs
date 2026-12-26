@@ -1,13 +1,13 @@
-//! The screen picker shown on Windows after a screen capture, where the system has no picker
-//! of its own: the captured desktop is shown frozen over all the monitors, and the user
-//! chooses an area of it, one screen or one window.
+//! The screen picker shown on Windows and macOS after a screen capture, where the system
+//! leaves the picking to the program: the captured desktop is shown frozen over the monitors
+//! (on macOS over the one that was captured), and the user chooses an area of it, one screen or one window.
 
 use crate::capture::{Area, Capture, Pointer};
 use crate::widgets::*;
 use egui::{Color32, CornerRadius, CursorIcon, Id, Key, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2, pos2, vec2};
 use std::sync::Mutex;
 
-/// The last area selected and taken, on the desktop in physical pixels (x, y, width, height):
+/// The last area selected and taken, on the desktop in its own units (see `Capture::scale`; x, y, width, height):
 /// the next screenshot starts with it. A window opened for one screenshot gets it from the
 /// background process, which keeps it for as long as it runs.
 static LAST: Mutex<Option<[i32; 4]>> = Mutex::new(None);
@@ -55,8 +55,10 @@ pub struct Picker {
     monitors: Vec<Area>,
     /// The monitor the program's window was on: the panel is shown there.
     home: usize,
-    /// Where the captured desktop is on the real one, in physical pixels.
+    /// Where the captured desktop is on the real one, in the units of the desktop, and how
+    /// many pixels of the image one of them is.
     origin: (i32, i32),
+    scale: f32,
     /// The monitor chosen in the Screen mode.
     screen: usize,
     tex: Option<TextureHandle>,
@@ -80,7 +82,7 @@ const MIN_SEL: f32 = 4.0;
 
 impl Picker {
     pub fn new(cap: Capture, show_pointer: bool) -> Self {
-        let Capture { image, windows, mut monitors, home, origin, pointer } = cap;
+        let Capture { image, windows, mut monitors, home, origin, scale, pointer } = cap;
         if monitors.is_empty() {
             monitors.push(Area { x: 0, y: 0, w: image.width() as i32, h: image.height() as i32 });
         }
@@ -88,7 +90,7 @@ impl Picker {
         // starts with the area taken last, where it is still on the desktop; otherwise with
         // the middle of the window's monitor, half its width and height
         let whole = Rect::from_min_size(Pos2::ZERO, vec2(image.width() as f32, image.height() as f32));
-        let last = LAST.lock().unwrap().map(|[x, y, w, h]| Rect::from_min_size(pos2((x - origin.0) as f32, (y - origin.1) as f32), vec2(w as f32, h as f32)).intersect(whole));
+        let last = LAST.lock().unwrap().map(|area| on_image(area, origin, scale).intersect(whole));
         let m = area_rect(&monitors[home]);
         let sel = last.filter(|r| r.width() >= MIN_SEL && r.height() >= MIN_SEL).unwrap_or_else(|| Rect::from_center_size(m.center(), m.size() / 2.0).round());
         let windows = windows.unwrap_or_default();
@@ -99,6 +101,7 @@ impl Picker {
             monitors,
             home,
             origin,
+            scale,
             screen: home,
             tex: None,
             mode: Mode::Selection,
@@ -112,9 +115,15 @@ impl Picker {
         }
     }
 
-    /// The desktop the picker covers, in physical pixels: x, y, width, height.
+    /// The desktop the picker covers, in its own units: x, y, width, height.
     pub fn desktop(&self) -> (i32, i32, i32, i32) {
-        (self.origin.0, self.origin.1, self.image.width() as i32, self.image.height() as i32)
+        let units = |px: u32| (px as f32 / self.scale).round() as i32;
+        (self.origin.0, self.origin.1, units(self.image.width()), units(self.image.height()))
+    }
+
+    /// The size of that desktop in physical pixels.
+    pub fn pixels(&self) -> (i32, i32) {
+        (self.image.width() as i32, self.image.height() as i32)
     }
 
     fn image_rect(&self) -> Rect {
@@ -143,7 +152,7 @@ impl Picker {
             return None;
         }
         if self.mode == Mode::Selection {
-            let area = [x0 as i32 + self.origin.0, y0 as i32 + self.origin.1, (x1 - x0) as i32, (y1 - y0) as i32];
+            let area = on_desktop([x0, y0, x1 - x0, y1 - y0], self.origin, self.scale);
             remember(area);
             crate::background::remember_selection(area);
         }
@@ -454,6 +463,17 @@ fn panel_rect(screen: Rect) -> Rect {
     Rect::from_min_size(pos2(screen.center().x - size.x / 2.0, screen.bottom() - 48.0 - size.y), size)
 }
 
+/// An area of the desktop, in its units, as pixels of the image that starts at `origin`.
+fn on_image([x, y, w, h]: [i32; 4], origin: (i32, i32), scale: f32) -> Rect {
+    Rect::from_min_size(pos2((x - origin.0) as f32 * scale, (y - origin.1) as f32 * scale), vec2(w as f32 * scale, h as f32 * scale))
+}
+
+/// The other way round; at least one unit wide and high.
+fn on_desktop([x, y, w, h]: [u32; 4], origin: (i32, i32), scale: f32) -> [i32; 4] {
+    let units = |px: u32| (px as f32 / scale).round() as i32;
+    [origin.0 + units(x), origin.1 + units(y), units(w).max(1), units(h).max(1)]
+}
+
 fn area_rect(a: &Area) -> Rect {
     Rect::from_min_size(pos2(a.x as f32, a.y as f32), vec2(a.w as f32, a.h as f32))
 }
@@ -461,6 +481,14 @@ fn area_rect(a: &Area) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_area_taken_last_is_found_again_on_a_retina_monitor() {
+        let area = on_desktop([200, 100, 640, 480], (1736, -50), 2.0);
+        assert_eq!(area, [1836, 0, 320, 240]);
+        assert_eq!(on_image(area, (1736, -50), 2.0), Rect::from_min_size(pos2(200.0, 100.0), vec2(640.0, 480.0)));
+        assert_eq!(on_desktop([10, 20, 30, 40], (-5, 5), 1.0), [5, 25, 30, 40]);
+    }
 
     #[test]
     fn an_area_is_read_from_its_text() {

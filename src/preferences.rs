@@ -235,6 +235,12 @@ pub fn ui(win: &mut Window, ui: &mut Ui, full: Rect, prefs: &mut Preferences, bg
                         two_lines(ui, rows[0], tr("Use Print Screen Key"), tr("Print Screen opens Skrinchik instead of the Snipping Tool"));
                         switch(ui, pos2(rows[0].right() - 14.0, rows[0].center().y), Id::new("prefs-prtsc"), &mut b.print_screen);
                     }
+                } else if cfg!(target_os = "macos") {
+                    if let Some(b) = &mut bg_new {
+                        let rows = card_rows(ui, &[58.0]);
+                        two_lines(ui, rows[0], tr("System-Wide Shortcut"), tr("Cmd+Shift+2 takes a screenshot from any program"));
+                        switch(ui, pos2(rows[0].right() - 14.0, rows[0].center().y), Id::new("prefs-shortcut"), &mut b.print_screen);
+                    }
                 } else if cfg!(target_os = "linux") {
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
                     ui.painter().rect_filled(r, CornerRadius::same(12), if resp.hovered() { BTN_HOVER } else { CARD });
@@ -295,12 +301,14 @@ pub fn ui(win: &mut Window, ui: &mut Ui, full: Rect, prefs: &mut Preferences, bg
                     section_title(ui, tr("Background"));
                     // on Linux the background process is there for the tray icon alone, so
                     // the icon cannot be hidden
-                    let rows = card_rows(ui, if cfg!(windows) { &[58.0, 58.0] } else { &[58.0] });
+                    let can_hide = cfg!(any(windows, target_os = "macos"));
+                    let rows = card_rows(ui, if can_hide { &[58.0, 58.0] } else { &[58.0] });
                     let about = if background::tray_missing() { tr("No tray on this desktop: on GNOME, turn on AppIndicator") } else { tr("Keeps the program ready for a screenshot") };
                     two_lines(ui, rows[0], background::autostart_label(), about);
                     switch(ui, pos2(rows[0].right() - 14.0, rows[0].center().y), Id::new("prefs-autostart"), &mut b.autostart);
-                    if cfg!(windows) {
-                        two_lines(ui, rows[1], tr("Hide Tray Icon"), tr("The program keeps running in the background"));
+                    if can_hide {
+                        let title = if cfg!(target_os = "macos") { tr("Hide Menu Bar Icon") } else { tr("Hide Tray Icon") };
+                        two_lines(ui, rows[1], title, tr("The program keeps running in the background"));
                         switch(ui, pos2(rows[1].right() - 14.0, rows[1].center().y), Id::new("prefs-tray"), &mut b.hide_tray);
                     }
                 }

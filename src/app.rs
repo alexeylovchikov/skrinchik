@@ -1986,15 +1986,16 @@ impl App {
     }
 
     /// The middle of the window in physical pixels of the screen: the picker starts on the
-    /// monitor it is on. A window that was never shown leaves it to the mouse pointer.
+    /// monitor it is on. A window that was never shown leaves it to the mouse pointer, and so
+    /// does macOS, where only one monitor is taken: with the shortcut of the whole system that
+    /// is to be the one the user works on, wherever the window is.
     fn window_middle(&self, ctx: &egui::Context) -> Option<(i32, i32)> {
-        if self.capture_only {
+        if self.capture_only || cfg!(target_os = "macos") {
             return None;
         }
         ctx.input(|i| {
             let v = i.viewport();
-            // macOS places its screens in points, the other systems in pixels
-            let ppp = if cfg!(target_os = "macos") { 1.0 } else { v.native_pixels_per_point.unwrap_or(1.0) };
+            let ppp = v.native_pixels_per_point.unwrap_or(1.0);
             v.outer_rect.map(|r| ((r.center().x * ppp) as i32, (r.center().y * ppp) as i32))
         })
     }
@@ -3335,14 +3336,14 @@ impl eframe::App for App {
                 if let Some(h) = self.win {
                     cover::hide_from_capture(h, false);
                 }
-                // Windows: the window comes back full-screen, as the picker over the frozen screen
+                // Windows and macOS: the window comes back over the screen, as the picker over the frozen screen
                 let r = match r {
                     Ok(cap) if cap.windows.is_some() => {
                         let p = picker::Picker::new(cap, self.show_pointer);
                         // cloaked until the picker is drawn over the desktop: shown at once,
                         // the window would first show its last picture stretched to that size
                         let d = p.desktop();
-                        self.cloak_for_change((d.2, d.3), true);
+                        self.cloak_for_change(p.pixels(), true);
                         self.covered = cover::cover(frame, d);
                         if self.covered.is_none() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
@@ -3377,8 +3378,9 @@ impl eframe::App for App {
                         let name = trf("Screenshot {}", &[&clock_now()]);
                         self.set_image(cap.image, name, tr("Screenshot").into(), None, true);
                     }
-                    // a window opened only for this screenshot has nothing else to show
-                    Some(Err(_)) if self.capture_only && self.base.is_none() => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    // a window opened only for this screenshot has nothing else to show; but on
+                    // macOS it says that the permission to see the screen is missing
+                    Some(Err(_)) if self.capture_only && self.base.is_none() && !cfg!(target_os = "macos") => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                     Some(Err(e)) => self.show_toast(e),
                     None => {}
                 }
@@ -3425,7 +3427,7 @@ impl eframe::App for App {
             }
             if let Some(outcome) = p.ui(ui) {
                 self.show_pointer = p.show_pointer;
-                let d = p.desktop();
+                let pixels = p.pixels();
                 self.picker = None;
                 // nothing was taken, and this window was opened only to take it: it closes
                 // without first showing itself as the program's window
@@ -3435,7 +3437,7 @@ impl eframe::App for App {
                     Some(saved) => {
                         // cloaked until it has drawn itself at its own size again, or it
                         // would first show the picker squeezed into it
-                        self.cloak_for_change((d.2, d.3), false);
+                        self.cloak_for_change(pixels, false);
                         cover::restore(saved);
                     }
                     None if closing => ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false)),
