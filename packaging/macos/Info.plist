@@ -27,6 +27,9 @@
   <string>public.app-category.graphics-design</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <!-- shown when the system asks whether the program may listen to the microphone -->
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Skrinchik records what the microphone hears beside the screen when you record it, and shows that it hears in Preferences.</string>
   <key>NSHumanReadableCopyright</key>
   <string>GPL-3.0-or-later</string>
 </dict>

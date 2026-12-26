@@ -111,7 +111,11 @@ Intel by the Release workflow. It has not been tried by hand yet. What is left:
 - **The picker over all the screens**: now it covers the one the mouse pointer is on, as
   macOS shows a window on a single screen at a time.
 - **Opening a picture from Finder** with *Open With*.
-- **Screen recording** would need ScreenCaptureKit.
+- **Screen recording**: done (not released yet), through ScreenCaptureKit, with the sound of
+  the computer and the microphone. Still to try: a screen and a window recorded for real, the
+  pointer on a Retina screen and on a window that is moved or resized, a window closed while
+  it is recorded, stopping from the system's own sign in the menu bar, the question about the
+  microphone, both sounds listened to, macOS 12 (no sound of the computer) and an Intel Mac.
 
 ## 4. Smaller things in the recording editor
 

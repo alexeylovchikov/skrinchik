@@ -74,19 +74,21 @@ under `data_dir()/history/<unix secs>-<pid>-<n>/` with `project.json`, PNGs and 
 saved shortly after each change by a background `Saver`. A recording is a project of
 kind `"recording"` pointing at its `.mp4`.
 
-**Screen recording and the recording editor are built on Linux and Windows.** On other
+**Screen recording and the recording editor are built on Linux, Windows and macOS.** On other
 systems `record_none.rs` and `video_none.rs` are compiled in place of `record_view` /
 `video_view` (`#[path]` in `main.rs`) and must keep the same public names and signatures; any
 method added to the real views needs a stub there. Pipeline: `record.rs` takes pictures
 (`screen.rs`: `Raw`, `Pointer`, `What`) from the system's source — on Linux the xdg portal
 via `ashpd` → `pipewire.rs`, loaded with `libloading` at run time; on Windows `wincap.rs`
 (Windows.Graphics.Capture through the `windows` crate, the pointer read with
-`GetCursorInfo`), after the user picked a screen or a window in `record_view`'s own list —
+`GetCursorInfo`), after the user picked a screen or a window in `record_view`'s own list; on macOS
+`maccap.rs` (ScreenCaptureKit), with the same list (`main.rs` names either `system_screens`) —
 → OpenH264 (`codec.rs`; downloaded from Cisco on request, checksum-checked, never shipped)
 → `mp4.rs` (fragmented while recording,
 rewritten plain at the end, pointer path stored in the file). Sound:
-`winsound.rs` (WASAPI) and `linsound.rs` (the PulseAudio library, loaded with `libloading`,
-which reaches PipeWire's PulseAudio side as well; `main.rs` names either `system_sound`)
+`winsound.rs` (WASAPI), `macsound.rs` (ScreenCaptureKit for the computer, audio queues for
+the microphone and for playing) and `linsound.rs` (the PulseAudio library, loaded with `libloading`,
+which reaches PipeWire's PulseAudio side as well; `main.rs` names one of them `system_sound`)
 read the sound of the computer and the microphone into the
 lines of `sound.rs`, whose `Mixer` follows the clock of the pictures and packs 20 ms pieces
 with Opus (libopus built in through `opusic-sys`) into a second track of the file, and

@@ -5,14 +5,14 @@ mod background;
 mod capture;
 mod catalog;
 mod changelog;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod codec;
 mod cover;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod export;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod cuts;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod follow;
 mod heal;
 mod history;
@@ -21,56 +21,65 @@ mod i18n_text;
 mod instance;
 mod json;
 mod models;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod movie;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod notes;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod mp4;
 mod ocr;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod overlay;
 mod veil;
 mod picker;
 #[cfg(target_os = "linux")]
 mod pipewire;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod player;
 mod preferences;
 #[cfg(target_os = "linux")]
 mod raise;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod record;
 // the window of a recording; where the screen cannot be recorded yet, its stand-in
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 #[path = "record_none.rs"]
 mod record_view;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod record_view;
 mod render;
 mod sample;
 #[cfg(target_os = "macos")]
 mod shortcut;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod screen;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod sound;
 mod snippet;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod stretch;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod trim;
 mod update;
 mod update_view;
 // the window a recording is watched in; where recordings cannot be played yet, its stand-in
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 #[path = "video_none.rs"]
 mod video_view;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod video_view;
 mod widgets;
 #[cfg(windows)]
 mod wincap;
+#[cfg(target_os = "macos")]
+mod maccap;
+#[cfg(target_os = "macos")]
+mod macsound;
+// the screens and windows there are to record, where the program itself asks which
+#[cfg(target_os = "macos")]
+use maccap as system_screens;
+#[cfg(windows)]
+use wincap as system_screens;
 #[cfg(target_os = "linux")]
 mod linsound;
 #[cfg(windows)]
@@ -78,6 +87,8 @@ mod winsound;
 // the sound of the system, read for a recording and played back to it
 #[cfg(target_os = "linux")]
 use linsound as system_sound;
+#[cfg(target_os = "macos")]
+use macsound as system_sound;
 #[cfg(windows)]
 use winsound as system_sound;
 

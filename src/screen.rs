@@ -1,19 +1,20 @@
 //! The pictures of a screen that is being recorded, as they come from the system, and what
 //! it says of the mouse pointer beside them: the same on every system, whatever hands them
-//! over (PipeWire on Linux, the capture of Windows).
+//! over (PipeWire on Linux, the capture of Windows, ScreenCaptureKit on macOS).
 
 /// What of the screen is recorded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum What {
     /// What the user chooses when the system asks (Linux, where the system shows its own
     /// dialog once the recording is started).
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     Asked,
-    /// A screen, by the handle Windows knows it by.
-    #[cfg(windows)]
+    /// A screen, by the handle or the number the system knows it by (Windows and macOS,
+    /// where the program itself asks what to record).
+    #[cfg(any(windows, target_os = "macos"))]
     Screen(isize),
-    /// A window, by its handle.
-    #[cfg(windows)]
+    /// A window, by its handle or number.
+    #[cfg(any(windows, target_os = "macos"))]
     Window(isize),
 }
 

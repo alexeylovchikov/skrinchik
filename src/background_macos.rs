@@ -265,6 +265,8 @@ struct Shown {
     /// The one the user wants, if any.
     wanted: Cell<Option<Shortcut>>,
     seen: Cell<Option<SystemTime>>,
+    /// A window records the screen: the icon is red, and the menu stops the recording.
+    recording: Cell<bool>,
 }
 
 define_class!(
@@ -297,6 +299,17 @@ define_class!(
             start(&["--delay", &sender.tag().to_string()]);
         }
 
+        #[unsafe(method(record:))]
+        fn record(&self, _sender: Option<&AnyObject>) {
+            start(&["--record"]);
+        }
+
+        /// The window that records saves the recording and comes back with it.
+        #[unsafe(method(stopRecording:))]
+        fn stop_recording(&self, _sender: Option<&AnyObject>) {
+            crate::instance::stop_recording(None);
+        }
+
         #[unsafe(method(openWindow:))]
         fn open_window(&self, _sender: Option<&AnyObject>) {
             start(&[]);
@@ -311,13 +324,17 @@ define_class!(
         #[unsafe(method(look:))]
         fn look(&self, _timer: Option<&AnyObject>) {
             self.look_at_settings();
+            let recording = crate::instance::recording();
+            if recording != self.ivars().recording.replace(recording) {
+                self.follow_settings();
+            }
         }
     }
 );
 
 impl Agent {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let shown = Shown { item: RefCell::new(None), key: Cell::new(None), wanted: Cell::new(None), seen: Cell::new(settings_changed_at()) };
+        let shown = Shown { item: RefCell::new(None), key: Cell::new(None), wanted: Cell::new(None), seen: Cell::new(settings_changed_at()), recording: Cell::new(crate::instance::recording()) };
         let this = Self::alloc(mtm).set_ivars(shown);
         unsafe { msg_send![super(this), init] }
     }
@@ -368,11 +385,15 @@ impl Agent {
         let item = item.get_or_insert_with(|| {
             let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSSquareStatusItemLength);
             if let Some(button) = item.button(mtm) {
-                button.setImage(menu_bar_image().as_deref());
                 button.setToolTip(Some(&NSString::from_str(crate::APP_NAME)));
             }
             item
         });
+        let recording = shown.recording.get();
+        if let Some(button) = item.button(mtm) {
+            button.setImage(menu_bar_image(recording).as_deref());
+            button.setToolTip(Some(&NSString::from_str(if recording { tr("The Screen Is Being Recorded") } else { crate::APP_NAME })));
+        }
         item.setMenu(Some(&self.menu(mtm)));
     }
 
@@ -386,6 +407,11 @@ impl Agent {
             menu.addItem(&row);
             row
         };
+        let recording = self.ivars().recording.get();
+        if recording {
+            add(tr("Stop Recording"), sel!(stopRecording:), 0);
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+        }
         let shot = add(tr("Take a Screenshot"), sel!(shot:), 0);
         if let Some((keys, _)) = self.ivars().key.get() {
             // shown beside the row; the key itself is taken for the whole system
@@ -400,6 +426,10 @@ impl Agent {
         add(tr("With a 3-Second Delay"), sel!(shotLater:), 3);
         add(tr("With a 5-Second Delay"), sel!(shotLater:), 5);
         add(tr("With a 10-Second Delay"), sel!(shotLater:), 10);
+        if !recording {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            add(tr("Record the Screen…"), sel!(record:), 0);
+        }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         add(tr("Open Skrinchik"), sel!(openWindow:), 0);
         add(tr("Quit"), sel!(quitAll:), 0);
@@ -408,14 +438,16 @@ impl Agent {
 }
 
 /// The picture for the menu bar: the corners of a frame around a dot, `size` pixels wide.
-/// Only its transparency counts: the system draws it dark or light, as the menu bar asks.
-fn menu_bar_picture(size: u32) -> Option<tiny_skia::Pixmap> {
+/// Black, only its transparency counts: the system draws it dark or light, as the menu bar
+/// asks. While the screen is recorded it is red, and drawn as it is.
+fn menu_bar_picture(size: u32, recording: bool) -> Option<tiny_skia::Pixmap> {
     use tiny_skia::{LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
     let mut picture = Pixmap::new(size, size)?;
     // drawn on a sheet of 18 by 18
     let scale = Transform::from_scale(size as f32 / 18.0, size as f32 / 18.0);
     let mut paint = Paint::default();
-    paint.set_color_rgba8(0, 0, 0, 255);
+    let [r, g, b] = if recording { [0xff, 0x3b, 0x30] } else { [0; 3] };
+    paint.set_color_rgba8(r, g, b, 255);
     paint.anti_alias = true;
     let (near, far, arm, round) = (2.5, 15.5, 4.0, 2.0);
     let mut corners = PathBuilder::new();
@@ -431,11 +463,12 @@ fn menu_bar_picture(size: u32) -> Option<tiny_skia::Pixmap> {
     Some(picture)
 }
 
-fn menu_bar_image() -> Option<Retained<NSImage>> {
-    let png = menu_bar_picture(36)?.encode_png().ok()?;
+fn menu_bar_image(recording: bool) -> Option<Retained<NSImage>> {
+    let png = menu_bar_picture(36, recording)?.encode_png().ok()?;
     let image = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&png))?;
     image.setSize(NSSize::new(18.0, 18.0));
-    image.setTemplate(true);
+    // the system would paint over the red of a template, whatever colour it is asked for
+    image.setTemplate(!recording);
     Some(image)
 }
 
@@ -512,11 +545,21 @@ mod tests {
 
     #[test]
     fn the_menu_bar_picture_is_a_frame_with_a_dot_in_it() {
-        let p = menu_bar_picture(36).unwrap();
+        let p = menu_bar_picture(36, false).unwrap();
         let alpha = |x, y| p.pixel(x, y).unwrap().alpha();
         assert_eq!(alpha(18, 18), 255);
         assert_eq!(alpha(5, 10), 255);
         // clear between the corners, between the frame and the dot, and at the very edge
         assert_eq!((alpha(18, 5), alpha(18, 10), alpha(0, 0)), (0, 0, 0));
+    }
+
+    #[test]
+    fn the_menu_bar_picture_is_red_while_the_screen_is_recorded() {
+        let color = |recording| {
+            let c = menu_bar_picture(36, recording).unwrap().pixel(18, 18).unwrap();
+            (c.red(), c.green(), c.blue())
+        };
+        assert_eq!((color(true), color(false)), ((0xff, 0x3b, 0x30), (0, 0, 0)));
+        assert!(!menu_bar_image(true).unwrap().isTemplate() && menu_bar_image(false).unwrap().isTemplate());
     }
 }

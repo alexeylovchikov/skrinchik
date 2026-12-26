@@ -20,7 +20,7 @@ A native program written in Rust, for Linux and Windows.
 Skrinchik takes a screenshot or any other picture and makes it presentable: a solid,
 gradient or image background behind it, padding around it, rounded corners and a shadow.
 You can draw on it, crop it, read the text in it, and save or copy the result. It also
-records the screen, on Linux and on Windows, and works on its recordings itself: cut them,
+records the screen and works on its recordings itself: cut them,
 draw over them, show a part larger around the mouse pointer, and make a GIF of them. It is
 written in Rust with [egui](https://github.com/emilk/egui).
 
@@ -32,7 +32,7 @@ The name is the Russian diminutive of "screenshot".
 |---|---|---|
 | ![A pen stroke, an arrow, a rectangle and a numbered marker on a picture](docs/annotations.png) | ![The crop frame pulled past the picture onto a clear sheet, with its size](docs/crop.png) | ![The code snippet window with a C example](docs/snippet.png) |
 
-| A recording of the screen | What to record (Windows) | While the screen is recorded |
+| A recording of the screen | What to record (Windows and macOS) | While the screen is recorded |
 |---|---|---|
 | ![A recording with an arrow, a rectangle and a numbered mark drawn over it, and their strips on the time line above the green strip of the recording](docs/recording-editor.png) | ![The screens to choose from, each as a small picture of what is on it, with a tab for the open windows beside](docs/recording-choose.png) | ![The time and the size of a recording that goes on, with the Stop button](docs/recording-going.png) |
 
@@ -44,12 +44,12 @@ The name is the Russian diminutive of "screenshot".
   window.
   The window counts the seconds down and gets out of the picture by itself; Esc or Cancel
   calls the screenshot off.
-- **Screen recording** (Linux and Windows) — **Record the Screen…** in the same menu records a screen or
+- **Screen recording** — **Record the Screen…** in the same menu records a screen or
   a window into an MP4 file (H.264, up to 30 pictures a second, with the sound of the computer and the microphone, unless they are turned off in Preferences), which is
-  kept in the history as a screenshot is. On Linux the system asks what to share, on Windows
+  kept in the history as a screenshot is. On Linux the system asks what to share, on Windows and macOS
   the program shows the screens, with a small picture of each, and the open windows, with their icons, to choose from; the window then gets out of the way and, when
   it is opened again, shows the time and a Stop button. Stopping the sharing in the system's
-  panel (Linux), or closing the window that is recorded (Windows), ends the recording too. A recording cut short by a crash still plays up to its last
+  panel (Linux), or closing the window that is recorded (Windows, macOS), ends the recording too. A recording cut short by a crash still plays up to its last
   two seconds. When it is stopped, the recording is opened in the program itself at once,
   and so does opening or dropping the file of a recording: play and stop with Space, go along the time line with the mouse, a
   picture at a time with ← and →, five seconds with Shift. The recording is shown where a
@@ -235,20 +235,21 @@ The name is the Russian diminutive of "screenshot".
   Windows 10 version 1903 the recognition engine cannot open the models from a user folder
   with letters outside the system's own code page in its name; point `SKRINCHIK_DATA_DIR`
   at a folder with a plain path there.
-- macOS 12.3 and newer, Apple silicon and Intel — the screenshot editor only, and new: the
+- macOS 12.3 and newer, Apple silicon and Intel — new: the
   program is built and its tests, text recognition included, are run by CI, but nobody has
   used it on a Mac yet. A screenshot opens the same picker as on Windows, over the one screen
   the mouse pointer is on: drag out an area, or choose the screen or a window. macOS has to
   allow it first, in System Settings → Privacy & Security → Screen Recording. The program
   also runs in the background with an icon in the menu bar, whose menu has **Take a
-  Screenshot**, the same with a delay of 3, 5 or 10 seconds, **Open Skrinchik** and **Quit**.
+  Screenshot**, the same with a delay of 3, 5 or 10 seconds, **Record the Screen…**, **Open
+  Skrinchik** and **Quit**. While the screen is recorded the icon is red, and the menu starts
+  with **Stop Recording**.
   In Preferences **Start at Login** (on by default) keeps a launch agent in
   `~/Library/LaunchAgents`, **System-Wide Shortcut** (off by default) makes ⇧⌘2 take a
   screenshot from any program (a click on the keys there lets you press others: ⌘ or ⌃ with one
   more of ⌘ ⌃ ⌥ ⇧, or an F key), and **Hide Menu Bar Icon** leaves the program running without
   the icon. The window has the system's own frame: its three buttons at the left of the header
-  and round corners; the green button makes the window as large as the screen allows. Recording
-  the screen and opening recordings are not there. The shortcuts have ⌘ in place of
+  and round corners; the green button makes the window as large as the screen allows. The shortcuts have ⌘ in place of
   Ctrl, and the program shows them so; the history is on ⌘Y, as ⌘H hides any program there.
 
 ## Installing on Linux
@@ -424,7 +425,7 @@ first time you extract text with no model on the computer, that window opens by 
 
 ![A recording open in the window, with the list of Export over it: a frame to the editor, a GIF at four sizes, a smaller copy at three](docs/recording-export.png)
 
-On Linux and on Windows. The screen is recorded as H.264 video in an MP4 file, which plays
+The screen is recorded as H.264 video in an MP4 file, which plays
 everywhere. On Linux the pictures come from the system through the screen-sharing portal and
 PipeWire, so it works on Wayland. Where the system can tell of the mouse pointer beside the
 pictures (GNOME does; other desktops were not tried), Skrinchik draws the pointer into them itself and writes down
@@ -451,6 +452,16 @@ with **Stop Recording** in its menu; the time and **Stop** are also in Skrinchik
 which is opened again from the task bar (the only way when the tray icon is hidden in
 Preferences).
 
+On macOS the pictures come through ScreenCaptureKit, once Screen Recording is allowed in
+System Settings. **Record the Screen…** asks what to record as on Windows, and the program's
+window is in none of the pictures of a screen. Skrinchik draws the mouse pointer itself and
+knows where it is, unless the system does not say what the pointer looks like. A window that
+changes its size is fitted into the size it had when the recording began. A recording is
+stopped with **Stop Recording** in the menu of the icon in the menu bar, which is red for as
+long as the screen is recorded, with **Stop** in Skrinchik's window, or where the system
+itself shows in the menu bar that the screen is being recorded. Recordings go to Movies when
+they are not kept in the history.
+
 **Sound**. The sound is set in **Preferences**, under **Screen Recording**, with
 two switches that are both on unless turned off: **Sound of the Computer** and
 **Microphone**. What is on goes into every recording beside the pictures, both mixed into
@@ -464,7 +475,9 @@ at that moment, to check it before recording: a bar for each thirtieth of a seco
 as the sound was loud, the newest at the right; if the microphone cannot be opened, the
 reason is written there instead. Nothing of what it hears is kept, and it is listened to
 only while Preferences are open and the switch is on. A device that is changed while the
-screen is recorded is not followed. On Windows the sound is read through WASAPI; on Linux
+screen is recorded is not followed. On Windows the sound is read through WASAPI; on macOS
+the sound of the computer comes through ScreenCaptureKit, which takes macOS 13 or later, and
+the system asks before the microphone is heard for the first time; on Linux
 through the sound server of the desktop (PipeWire, or PulseAudio), by way of the PulseAudio
 library, which the program loads when it needs it: without it, or without a sound server,
 the list of microphones is empty and the screen is recorded without sound, as the window
@@ -528,9 +541,9 @@ it is hurried, at 0.5× a long note may sound a little rough. A GIF has no sound
 
 **The video codec is not part of Skrinchik.** H.264 is covered by patents, and whoever hands out
 an encoder answers for them. So the program has no encoder of its own: on the first recording
-it asks to download the OpenH264 library from Cisco's server (about 0.6 MB, 0.5 MB on Windows), checks it
+it asks to download the OpenH264 library from Cisco's server (about 0.6 MB, 0.5 MB on Windows and macOS), checks it
 against the checksum Cisco published and keeps it in `codecs` in its data folder
-(`~/.local/share/skrinchik`, `%LOCALAPPDATA%\Skrinchik` on Windows). Cisco pays the patent fees for the library it hands out
+(`~/.local/share/skrinchik`, `%LOCALAPPDATA%\Skrinchik` on Windows, `~/Library/Application Support/Skrinchik` on macOS). Cisco pays the patent fees for the library it hands out
 itself, on the terms of its licence, which the program shows before the download and in
 **Preferences → Screen Recording**; the same place turns the codec off (removes it) and on
 again. Those terms cover personal use and other uses without remuneration: read them before

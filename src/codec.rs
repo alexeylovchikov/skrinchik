@@ -30,7 +30,11 @@ const BLOB: Option<Blob> = Some(Blob { name: "libopenh264-2.7.0-linux64.8.so", p
 const BLOB: Option<Blob> = Some(Blob { name: "libopenh264-2.7.0-linux-arm64.8.so", packed: 629_040, size: 1_505_912, sha256: "9ac664b0154fd0868491c2a904397b8a05779874c0603b8b1f16ad15de1ffd82" });
 #[cfg(all(windows, target_arch = "x86_64"))]
 const BLOB: Option<Blob> = Some(Blob { name: "openh264-2.7.0-win64.dll", packed: 456_237, size: 975_352, sha256: "0ef5e7f3b38753b15c13afa0418d4d7805fa228e6adfd3e425bbf758cff1c288" });
-#[cfg(not(any(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")), all(windows, target_arch = "x86_64"))))]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const BLOB: Option<Blob> = Some(Blob { name: "libopenh264-2.7.0-mac-arm64.dylib", packed: 467_536, size: 1_208_304, sha256: "2e1ae3cd10c08328ca03a1f304fd2a1a2a7e5658c6d5a8582101a963f7995ef0" });
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+const BLOB: Option<Blob> = Some(Blob { name: "libopenh264-2.7.0-mac-x64.dylib", packed: 545_598, size: 1_398_128, sha256: "31d38bcbe9348e9b44ca38dd08fa1e2af79ffce6521276449ef05e3cd39136f4" });
+#[cfg(not(any(all(any(target_os = "linux", target_os = "macos"), any(target_arch = "x86_64", target_arch = "aarch64")), all(windows, target_arch = "x86_64"))))]
 const BLOB: Option<Blob> = None;
 
 /// Whether Cisco publishes a library for this kind of computer.

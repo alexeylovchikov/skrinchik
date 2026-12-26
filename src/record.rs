@@ -3,7 +3,7 @@
 //! On Linux the system is asked to share a screen or a window (it shows its own dialog to
 //! choose which) and hands the pictures over through PipeWire. On Windows the user chooses a
 //! screen or a window in the program's own window, and the system hands its pictures over
-//! through Windows.Graphics.Capture (see `wincap`). A thread of its own turns them into H.264
+//! through Windows.Graphics.Capture (see `wincap`), on macOS through ScreenCaptureKit (see `maccap`). A thread of its own turns them into H.264
 //! with the OpenH264 library and writes them into an MP4 file, so a recording goes on whatever
 //! the window is doing, minimised or behind other windows.
 
@@ -341,8 +341,8 @@ struct Source {
     stream: Option<pipewire::Stream>,
     #[cfg(target_os = "linux")]
     shared: Option<Shared>,
-    #[cfg(windows)]
-    capture: Option<crate::wincap::Capture>,
+    #[cfg(any(windows, target_os = "macos"))]
+    capture: Option<crate::system_screens::Capture>,
     pattern: Option<Arc<AtomicBool>>,
 }
 
@@ -363,7 +363,7 @@ impl Drop for Source {
                 let _ = pollster::block_on(s.session.close());
             }
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             self.capture = None;
         }
@@ -388,7 +388,7 @@ impl Source {
             stream: None,
             #[cfg(target_os = "linux")]
             shared: None,
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             capture: None,
             pattern: Some(off),
         }
@@ -408,10 +408,10 @@ fn open_source(slot: &Arc<Slot>, what: What) -> Result<Source, NoSource> {
 }
 
 /// The screen or the window the user chose in the program's window, read through the
-/// capture of Windows.
-#[cfg(windows)]
+/// capture of Windows or macOS.
+#[cfg(any(windows, target_os = "macos"))]
 fn open_screen(slot: &Arc<Slot>, what: What) -> Result<Source, NoSource> {
-    let mut capture = crate::wincap::Capture::open(what).map_err(|e| NoSource::Failed(trf("Couldn't read the screen: {}", &[&e])))?;
+    let mut capture = crate::system_screens::Capture::open(what).map_err(|e| NoSource::Failed(trf("Couldn't read the screen: {}", &[&e])))?;
     // known before the first picture comes
     slot.lock().apart = capture.apart;
     let (on_frame, on_end) = (slot.clone(), slot.clone());
@@ -887,7 +887,7 @@ mod tests {
     /// `SKRINCHIK_FAKE_CAPTURE=1 SKRINCHIK_DATA_DIR=<folder with codecs/> SKRINCHIK_TEST_OUT=<file.mp4>
     /// cargo test record -- --ignored`. With `SKRINCHIK_RECORD_NODE=<node>` in place of
     /// `SKRINCHIK_FAKE_CAPTURE` it records a screen that is already shared (Linux); with
-    /// neither, on Windows, the main screen. `SKRINCHIK_TEST_SOUND=system,microphone` records
+    /// neither, on Windows and macOS, the main screen. `SKRINCHIK_TEST_SOUND=system,microphone` records
     /// sound beside the pictures (a tone with `SKRINCHIK_FAKE_CAPTURE`) and says how loud it is.
     #[test]
     #[ignore]
@@ -895,11 +895,11 @@ mod tests {
         let path = PathBuf::from(std::env::var("SKRINCHIK_TEST_OUT").expect("where to write"));
         let secs: u64 = std::env::var("SKRINCHIK_TEST_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
         // with `SKRINCHIK_FAKE_CAPTURE` nothing of the system is asked for; without it, what
-        // the system asks about on Linux and the main screen on Windows
+        // the system asks about on Linux and the main screen on Windows and macOS
         #[cfg(target_os = "linux")]
         let what = What::Asked;
-        #[cfg(windows)]
-        let what = crate::wincap::screens().first().map(|s| s.what).expect("a screen");
+        #[cfg(any(windows, target_os = "macos"))]
+        let what = crate::system_screens::screens().first().map(|s| s.what).expect("a screen");
         let asked = std::env::var("SKRINCHIK_TEST_SOUND").unwrap_or_default();
         let sound = sound::Choice { system: asked.contains("system"), microphone: asked.contains("microphone"), device: None };
         let rec = start(path.clone(), what, sound.clone(), || {});

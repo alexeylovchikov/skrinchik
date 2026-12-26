@@ -1,5 +1,5 @@
 //! Recording the screen, as the user sees it: the question about the video codec before
-//! the first recording, with its download and Cisco's licence for it; on Windows, the
+//! the first recording, with its download and Cisco's licence for it; on Windows and macOS, the
 //! screens and windows to choose what is recorded from, as the system's own dialog shows
 //! them on Linux, where the system asks that itself; the notice that a recording is going
 //! on, with the button that ends it; and what became of the recording. The sound that goes
@@ -48,22 +48,22 @@ enum View {
     Downloading(Arc<Progress>, Receiver<Result<(), DownloadError>>),
     DownloadFailed(String),
     /// What to record into a file: a screen or a window.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     Choose(Box<Choosing>),
     /// Cisco's licence; `true` when it was opened from the question, to go back to it.
     License(bool),
     Failed(String),
 }
 
-/// The question what to record (Windows): the screens and the windows there are to choose
+/// The question what to record (Windows and macOS): the screens and the windows there are to choose
 /// from, in two lists of which one is shown at a time, as the system's own dialog has them on
 /// Linux.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 struct Choosing {
     /// The file to record into.
     path: PathBuf,
-    screens: Vec<crate::wincap::Choice>,
-    windows: Vec<crate::wincap::Choice>,
+    screens: Vec<crate::system_screens::Choice>,
+    windows: Vec<crate::system_screens::Choice>,
     /// The screens are shown, not the windows.
     on_screens: bool,
     chosen: Option<What>,
@@ -75,9 +75,9 @@ struct Choosing {
     sound: sound::Choice,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 impl Choosing {
-    fn new(path: PathBuf, screens: Vec<crate::wincap::Choice>, windows: Vec<crate::wincap::Choice>) -> Choosing {
+    fn new(path: PathBuf, screens: Vec<crate::system_screens::Choice>, windows: Vec<crate::system_screens::Choice>) -> Choosing {
         // the main screen is chosen to begin with: Record records it
         let chosen = screens.first().map(|s| s.what);
         Choosing { path, screens, windows, on_screens: true, chosen, looks: None, seen: Vec::new(), sound: sound::Choice::load() }
@@ -92,8 +92,8 @@ impl Choosing {
         std::thread::spawn(move || {
             for what in wanted {
                 let look = match what {
-                    What::Window(_) => crate::wincap::icon(what),
-                    _ => crate::wincap::screen_picture(what, 480),
+                    What::Window(_) => crate::system_screens::icon(what),
+                    _ => crate::system_screens::screen_picture(what, 480),
                 };
                 let Some(look) = look else { continue };
                 let image = egui::ColorImage::from_rgba_unmultiplied([look.width() as usize, look.height() as usize], look.as_raw());
@@ -171,7 +171,7 @@ pub fn videos_dir() -> Option<PathBuf> {
 
 /// The folder recordings go to: the user's folder for videos as the system names it, or the
 /// home folder when there is none.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 pub fn videos_dir() -> Option<PathBuf> {
     let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let home = env("HOME").map(PathBuf::from).filter(|p| p.is_absolute())?;
@@ -181,7 +181,7 @@ pub fn videos_dir() -> Option<PathBuf> {
 }
 
 /// The folder for videos in the text of `user-dirs.dirs`: `XDG_VIDEOS_DIR="$HOME/Videos"`.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 fn videos_dir_in(text: &str, home: &Path) -> Option<PathBuf> {
     let value = text.lines().filter_map(|l| l.trim().strip_prefix("XDG_VIDEOS_DIR=")).next_back()?;
     let value = value.trim().trim_matches('"');
@@ -191,6 +191,13 @@ fn videos_dir_in(text: &str, home: &Path) -> Option<PathBuf> {
     };
     // the system writes the home folder itself here when the user has no folder for videos
     (path.is_absolute() && path != home).then_some(path)
+}
+
+/// The folder recordings go to: Movies, as macOS has it for every user, or the home folder.
+#[cfg(target_os = "macos")]
+pub fn videos_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute())?;
+    Some(home.join("Movies")).filter(|d| d.is_dir()).or(Some(home))
 }
 
 /// A file for a recording named `name` in `dir` that is not there yet.
@@ -258,21 +265,24 @@ impl State {
     }
 
     /// The codec is there: on Linux the recording starts, and the system asks what to
-    /// share; on Windows the user is asked here what to record.
+    /// share; on Windows and macOS the user is asked here what to record.
     fn begin(&mut self, ctx: &egui::Context, path: PathBuf) {
         // the sound is as the preferences say at this moment
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
         self.launch(ctx, path, What::Asked, sound::Choice::load());
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
-            let screens = crate::wincap::screens();
+            let screens = crate::system_screens::screens();
             // a check without a desktop records stripes: there is nothing to choose
             match (std::env::var_os("SKRINCHIK_FAKE_CAPTURE").is_some(), screens.first()) {
                 (true, screen) => self.launch(ctx, path, screen.map_or(What::Screen(0), |s| s.what), sound::Choice::load()),
                 (_, None) => self.view = View::Failed(tr("There is no screen to record").into()),
-                _ if !crate::wincap::supported() => self.view = View::Failed(tr("This version of Windows cannot record the screen: it takes Windows 10 of May 2019 or later").into()),
+                #[cfg(windows)]
+                _ if !crate::system_screens::supported() => self.view = View::Failed(tr("This version of Windows cannot record the screen: it takes Windows 10 of May 2019 or later").into()),
+                #[cfg(target_os = "macos")]
+                _ if crate::system_screens::refused().is_some() => self.view = View::Failed(crate::system_screens::refused().unwrap_or_default()),
                 _ => {
-                    let mut choosing = Choosing::new(path, screens, crate::wincap::windows());
+                    let mut choosing = Choosing::new(path, screens, crate::system_screens::windows());
                     choosing.look_for(ctx);
                     self.view = View::Choose(Box::new(choosing));
                 }
@@ -388,10 +398,10 @@ impl State {
             "download-failed" => self.view = View::DownloadFailed(DownloadError::Network(String::new()).message()),
             "license" => self.view = View::License(false),
             // the screens, two of them with pictures of what they show; or the windows
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             "choose" | "choose-windows" => {
-                let window = |n: isize, title: &str, size| crate::wincap::Choice { what: What::Window(n), title: title.into(), size, main: false };
-                let screen = |n: isize, size, main| crate::wincap::Choice { what: What::Screen(n), title: String::new(), size, main };
+                let window = |n: isize, title: &str, size| crate::system_screens::Choice { what: What::Window(n), title: title.into(), size, main: false };
+                let screen = |n: isize, size, main| crate::system_screens::Choice { what: What::Screen(n), title: String::new(), size, main };
                 let mut choosing = Choosing::new(sample(), vec![screen(1, [2560, 1440], true), screen(2, [1920, 1080], false)], vec![window(1, "Quarterly report.xlsx - Excel", [1600, 900]), window(2, "Inbox - Mail", [1280, 800]), window(3, "Documents", [1100, 700])]);
                 choosing.sound = sound::Choice { system: true, microphone: true, device: None };
                 let (tx, rx) = mpsc::channel();
@@ -434,18 +444,18 @@ impl State {
         }
         shade(&ctx, "record-shade", full);
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         let choosing = matches!(self.view, View::Choose(_));
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
         let choosing = false;
         let w = (full.width() - 40.0).min(if choosing { 600.0 } else { 520.0 });
         let mut next: Option<View> = None;
         let mut download = false;
         // what was clicked on to be recorded, the list to show, and whether to record now:
         // set only where what is recorded is chosen here
-        #[cfg_attr(not(windows), allow(unused_mut))]
+        #[cfg_attr(target_os = "linux", allow(unused_mut))]
         let (mut picked, mut tab, mut go): (Option<What>, Option<bool>, bool) = (None, None, false);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let View::Choose(c) = &mut self.view {
             c.take_looks(&ctx);
             go = c.chosen.is_some() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
@@ -507,7 +517,7 @@ impl State {
                         }
                         ctx.request_repaint_after(std::time::Duration::from_millis(100));
                     }
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     View::Choose(c) => {
                         let mut close = header(ui, tr("Choose what to record")) || esc;
                         say(ui, tr("When the recording starts, this window gets out of the way."), 13.0, DIM);
@@ -609,7 +619,7 @@ impl State {
                 }
             });
         });
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         if let View::Choose(c) = &mut self.view {
             if let Some(on) = tab {
                 c.show(on);
@@ -618,10 +628,10 @@ impl State {
                 c.chosen = Some(what);
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
         let _ = (picked, tab);
         if go {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             if let View::Choose(c) = std::mem::take(&mut self.view) {
                 match c.chosen {
                     // the sound is as the preferences say at this moment
@@ -667,8 +677,8 @@ impl State {
                 p.galley(pos2(cx, y - galley.size().y / 2.0), galley, color);
             };
             match phase {
-                // on Windows what is recorded was chosen before this: the recording is on its way
-                Phase::Starting if cfg!(windows) => {
+                // except on Linux what is recorded was chosen before this: the recording is on its way
+                Phase::Starting if cfg!(not(target_os = "linux")) => {
                     egui::Spinner::new().size(34.0).color(TEXT).paint_at(ui, Rect::from_center_size(pos2(cx, r.top() + 92.0), vec2(34.0, 34.0)));
                     lines(tr("Starting the recording…"), r.top() + 150.0, bold(16.0), TEXT);
                 }
@@ -686,7 +696,7 @@ impl State {
                     p.circle_filled(pos2(left + 10.0, r.top() + 60.0), 10.0, if lit { RED } else { Color32::from_rgb(0x6a, 0x2c, 0x2f) });
                     p.galley(pos2(left + 34.0, r.top() + 60.0 - galley.size().y / 2.0), galley, TEXT);
                     lines(&trf("The screen is being recorded  ·  {}", &[&human_size(bytes)]), r.top() + 114.0, bold(15.0), TEXT);
-                    let how = if cfg!(windows) { tr("To finish, open this window again and press Stop.") } else { tr("To finish, press Stop here or stop sharing the screen in the system's panel.") };
+                    let how = if cfg!(not(target_os = "linux")) { tr("To finish, open this window again and press Stop.") } else { tr("To finish, press Stop here or stop sharing the screen in the system's panel.") };
                     lines(how, r.top() + 150.0, regular(13.0), DIM);
                     if let Some(note) = note {
                         lines(note, r.top() + 190.0, regular(13.0), WARN);
@@ -706,7 +716,7 @@ impl State {
 
 /// The two lists to choose what to record from, as tabs: the windows and the screens.
 /// Gives the one that is clicked on: true for the screens.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn tabs(ui: &mut Ui, on_screens: bool) -> Option<bool> {
     use egui_phosphor::regular as ic;
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), egui::Sense::hover());
@@ -736,7 +746,7 @@ fn tabs(ui: &mut Ui, on_screens: bool) -> Option<bool> {
 
 /// A screen to choose: a small picture of what it shows (a sign of a screen until the
 /// picture is made), its name under it and a word about it. A chosen one is framed.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn screen_tile(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, wide: f32, name: &str, about: &str, look: Option<&egui::TextureHandle>, chosen: bool) -> egui::Response {
     let high = wide * 9.0 / 16.0;
     let (r, _) = ui.allocate_exact_size(vec2(wide, high + 48.0), egui::Sense::hover());
@@ -766,7 +776,7 @@ fn screen_tile(ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, wide: f3
 
 /// A window to choose, as a row: its icon (a sign of a window when it has none), its title
 /// and its size at the right. A chosen one stands out.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn window_row(ui: &mut Ui, id: impl std::hash::Hash, title: &str, size: [u32; 2], look: Option<&egui::TextureHandle>, chosen: bool) -> egui::Response {
     let (row, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), egui::Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -807,7 +817,7 @@ mod tests {
         assert_eq!(clock(3_723_000), "1:02:03");
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_folder_for_videos_is_read_from_the_systems_list() {
         let home = Path::new("/home/ann");

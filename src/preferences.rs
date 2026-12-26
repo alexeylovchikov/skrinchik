@@ -84,7 +84,7 @@ pub struct Window {
     /// The user asked to read the licence of the video codec.
     pub wants_license: bool,
     /// The sound of the recordings, while the window is open.
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     heard: Option<Heard>,
     /// The next keys pressed are the new shortcut of the whole system; with the keys comes
     /// what was wrong with the last ones.
@@ -95,7 +95,7 @@ pub struct Window {
 /// The sound that goes into a recording of the screen, as the window shows it: the choice,
 /// the microphones there are to choose from, and the one that is listened to meanwhile, to
 /// show that it hears.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 struct Heard {
     choice: crate::sound::Choice,
     microphones: Vec<crate::system_sound::Microphone>,
@@ -122,7 +122,7 @@ impl Window {
     /// from, for a picture of the program: nothing is listened to.
     pub fn pretend_sound(&mut self) {
         self.open = true;
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         {
             use crate::sound::Meter;
             use crate::system_sound::Microphone;
@@ -220,7 +220,7 @@ pub enum Told {
 pub fn ui(win: &mut Window, ui: &mut Ui, full: Rect, prefs: &mut Preferences, bg: &mut Option<background::Prefs>) -> Option<Told> {
     if !win.open {
         // the microphone is listened to only while the window is open
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         {
             win.heard = None;
         }
@@ -247,7 +247,7 @@ pub fn ui(win: &mut Window, ui: &mut Ui, full: Rect, prefs: &mut Preferences, bg
     let mut close = false;
     let mut changed = false;
     // set only where the screen can be recorded
-    #[cfg_attr(not(any(target_os = "linux", windows)), allow(unused_mut))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos", windows)), allow(unused_mut))]
     let mut codec_removed: Option<std::io::Result<()>> = None;
     let mut bg_new = *bg;
     let w = (full.width() - 40.0).min(560.0);
@@ -318,7 +318,7 @@ pub fn ui(win: &mut Window, ui: &mut Ui, full: Rect, prefs: &mut Preferences, bg
                     }
                 }
 
-                #[cfg(any(target_os = "linux", windows))]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 if crate::codec::available() {
                     ui.add_space(10.0);
                     section_title(ui, tr("Screen Recording"));
@@ -340,7 +340,7 @@ pub fn ui(win: &mut Window, ui: &mut Ui, full: Rect, prefs: &mut Preferences, bg
                     if resp.clicked() {
                         win.wants_license = true;
                     }
-                    #[cfg(any(windows, target_os = "linux"))]
+                    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
                     sound_ui(win, ui);
                 }
 
@@ -406,7 +406,7 @@ pub fn ui(win: &mut Window, ui: &mut Ui, full: Rect, prefs: &mut Preferences, bg
 /// The sound of the recordings: a switch for the sound of the computer and one for the
 /// microphone, and while that is on, the microphones to choose one from and a wave of what
 /// the chosen one hears.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn sound_ui(win: &mut Window, ui: &mut Ui) {
     use crate::sound::Meter;
     use crate::system_sound;
@@ -466,7 +466,7 @@ fn sound_ui(win: &mut Window, ui: &mut Ui) {
 /// What the microphone hears, as a wave in the card row `r`: a bar for each thirtieth of a
 /// second, as tall as that moment was loud, the newest at the right, and a dot where there
 /// was nothing to hear; or, in place of the wave, why the microphone is not heard.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn wave(ui: &Ui, r: Rect, meter: &crate::sound::Meter) {
     let field = Rect::from_min_max(pos2(r.left() + 14.0, r.top() + 10.0), pos2(r.right() - 14.0, r.bottom() - 10.0));
     let p = ui.painter().with_clip_rect(r);
@@ -489,7 +489,7 @@ fn wave(ui: &Ui, r: Rect, meter: &crate::sound::Meter) {
 }
 
 /// The colour of what is said about a microphone that is not heard.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 const WARN: Color32 = Color32::from_rgb(0xf0, 0x6a, 0x6a);
 
 /// A row of choices at the right of the card row `r`, one of them chosen: PNG | JPEG | WebP.

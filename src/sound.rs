@@ -2,7 +2,7 @@
 //! into one track and packed with Opus.
 //!
 //! Each source of sound is a [`Line`] that the system fills on a thread of its own (see
-//! `winsound` and `linsound`). A [`Mixer`] takes the lines apart into pieces of a fiftieth of a second, in
+//! `winsound`, `macsound` and `linsound`). A [`Mixer`] takes the lines apart into pieces of a fiftieth of a second, in
 //! step with the clock the pictures are timed by, adds them up and hands each piece to the
 //! Opus encoder; the packets go into the file beside the pictures (see `mp4`). Opus is free
 //! of patent fees, and its library (libopus) is compiled into the program.
