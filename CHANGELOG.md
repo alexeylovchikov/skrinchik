@@ -1,6 +1,12 @@
 # Changelog
 
-<!-- last-commit: 28f81df6ea1be4a62626b77214168fc3e88a8b5c -->
+<!-- last-commit: 69194e35fe2331b6c9a5033f85247ec7231b9e6e -->
+
+## 0.18.1 — 2026-12-26
+
+### New
+- macOS: **the window looks like a Mac window**. It has the system's red, yellow and green buttons at the left of the header, round corners and the system's shadow. The green button makes the window as large as the screen allows, without a full-screen space of its own.
+- **Cut Out**: with `Shift` held the band goes the other way, down the picture instead of across it and back. It can be pressed and let go in the middle of a drag; the chosen direction comes back when `Shift` is let go.
 
 ## 0.18.0 — 2026-12-26
 
