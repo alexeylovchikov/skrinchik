@@ -816,8 +816,13 @@ fn run(movie: &Movie, mut file: File, mut decoder: Decoder, shared: &Shared, wak
                         Some(_) => {}
                     }
                 }
-                let at = s.at;
-                let (since, from) = *s.clock.get_or_insert((now, at));
+                if s.clock.is_none() {
+                    s.clock = Some((now, s.at));
+                    // the sound goes by the clock: had it looked before there was one, it
+                    // would sleep on
+                    shared.changed.notify_all();
+                }
+                let (since, from) = s.clock.unwrap_or((now, s.at));
                 let next = have.map_or(0, |h| h + 1);
                 // the clock goes at the pace of the stretch it was started in, to its end:
                 // from there it is started anew
@@ -1036,6 +1041,34 @@ pub(crate) mod tests {
         for (by, picture) in [(1, 1), (1, 2), (-1, 1), (-5, 0), (99, 13), (1, 13)] {
             w.player.step(by);
             w.settles_on(picture);
+        }
+    }
+
+    /// The sound sleeps until there is something to hear: it is woken when the clock starts,
+    /// also when it looks before the pictures have started it.
+    #[test]
+    #[ignore]
+    fn the_sound_is_woken_when_playing_begins() {
+        for _ in 0..20 {
+            let w = open("woken", 320, 240);
+            w.settles_on(0);
+            let (movie, shared) = (w.player.movie.clone(), w.player.shared.clone());
+            let (tx, asleep) = mpsc::channel();
+            let sound = std::thread::spawn(move || {
+                let mut s = shared.lock();
+                tx.send(()).unwrap();
+                while hearing(&s, &movie).is_none() {
+                    let (state, late) = shared.changed.wait_timeout(s, Duration::from_millis(700)).unwrap();
+                    if late.timed_out() {
+                        return false;
+                    }
+                    s = state;
+                }
+                true
+            });
+            asleep.recv().unwrap();
+            w.player.play();
+            assert!(sound.join().unwrap(), "the sound sleeps on");
         }
     }
 
