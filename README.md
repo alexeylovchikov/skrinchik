@@ -154,7 +154,8 @@ The name is the Russian diminutive of "screenshot".
   a square of shades, a strip of hues and the colour as `#RRGGBB`, which can be typed or
   pasted, with a button that copies it.
 - **Cut Out** — the scissors button under the tools (or the `X` key): drag a band across the
-  picture, or down it, and it is taken out and the rest joined. Six buttons choose how the
+  picture, or down it, and it is taken out and the rest joined. With Shift held the band goes
+  the other way than the button that is chosen, also in the middle of a drag. Six buttons choose how the
   two edges look: joined with no trace, straight with a gap, torn, cut in teeth, wavy or
   frayed, the last four with a gap as well. Teeth and waves fit into each other across the
   gap, the upper part throws a soft shadow into it, and the sheet shows through it: its
@@ -673,6 +674,7 @@ another length or other pictures is opened as it is.
 | Undo / redo | Ctrl+Z / Ctrl+Shift+Z |
 | Crop / reset crop | Ctrl+R / Ctrl+Shift+R |
 | Crop frame: a square / about its middle | hold Shift / Alt |
+| Cut Out: a band the other way | hold Shift |
 | Zoom in / out / reset | Ctrl++ / Ctrl+− / Ctrl+0 |
 | Quit | Ctrl+Q |
 

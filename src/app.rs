@@ -212,11 +212,11 @@ struct CropState {
     world: Frame,
 }
 
-/// Taking a band out of the sheet: where the drag that marks it began and where it is now,
-/// along the direction the band is measured in.
+/// Taking a band out of the sheet: where the drag that marks it began and where it is now.
+/// Whole points, for the direction of the band may turn while it is dragged.
 #[derive(Default)]
 struct CutState {
-    drag: Option<(f32, f32)>,
+    drag: Option<(P, P)>,
 }
 
 /// Cropping one picture object. The frame is in the picture's own pixels.
@@ -773,12 +773,12 @@ impl App {
                         _ => CutEdge::Torn,
                     };
                     self.disp_scale = 1.0;
-                    self.apply_cut(250.0, 420.0);
+                    self.apply_cut(self.cut_rows, 250.0, 420.0);
                 }
                 "cut-columns" => {
                     self.cut_rows = false;
                     self.disp_scale = 1.0;
-                    self.apply_cut(380.0, 620.0);
+                    self.apply_cut(self.cut_rows, 380.0, 620.0);
                 }
                 // a torn band across the picture and one down it: where they cross no paper
                 // is left, and no shadow falls
@@ -795,7 +795,7 @@ impl App {
                         let f = self.frame();
                         let len = if rows { f[3] } else { f[2] } as f32;
                         self.cut_rows = rows;
-                        self.apply_cut(len - 160.0, len);
+                        self.apply_cut(rows, len - 160.0, len);
                     }
                     self.cut_rows = true;
                 }
@@ -5444,14 +5444,14 @@ impl App {
     }
 
     /// Takes the band marked from `from` to `to` out of the sheet and joins what is left.
-    fn apply_cut(&mut self, from: f32, to: f32) {
+    fn apply_cut(&mut self, rows: bool, from: f32, to: f32) {
         let Some(base) = self.base else { return };
         // a drag of a pixel or two on the screen is a slip of the hand
         if (from - to).abs() * self.disp_scale < 3.0 {
             return;
         }
         let frame = self.frame();
-        let cut = Cut { rows: self.cut_rows, from, to, edge: self.cut_edge };
+        let cut = Cut { rows, from, to, edge: self.cut_edge };
         let Some((shapes, new)) = cut_out(&self.shapes, frame, &cut) else {
             self.show_toast(tr("Nothing would be left of the picture"));
             return;
@@ -5471,7 +5471,8 @@ impl App {
     }
 
     /// The Cut Out tool: a drag marks a band across the sheet, or down it, between two lines;
-    /// letting go takes the band out.
+    /// letting go takes the band out. Shift held turns the band the other way, also in the
+    /// middle of a drag.
     fn cut_ui(&mut self, ui: &mut Ui, area: Rect, resp: &egui::Response) {
         let ctx = ui.ctx().clone();
         let f = self.frame();
@@ -5481,10 +5482,11 @@ impl App {
             let o = (p - origin) / scale;
             [o.x - off[0], o.y - off[1]]
         };
-        let rows = self.cut_rows;
+        let turned = ctx.input(|i| i.modifiers.shift);
+        let rows = self.cut_rows != turned;
         let ax = if rows { 1 } else { 0 };
         let (first, last) = (f[ax] as f32, (f[ax] + f[ax + 2]) as f32);
-        let along = move |p: Pos2| to_b(p)[ax].clamp(first, last);
+        let along = move |p: P| p[ax].clamp(first, last);
         let sheet = Rect::from_two_pos(to_s([f[0] as f32, f[1] as f32]), to_s([(f[0] + f[2]) as f32, (f[1] + f[3]) as f32]));
         let pressed = ctx.input(|i| i.pointer.press_origin());
         let ptr = resp.interact_pointer_pos();
@@ -5492,12 +5494,12 @@ impl App {
         if let Some(cut) = self.cut.as_mut() {
             if resp.drag_started_by(egui::PointerButton::Primary) {
                 if let Some(p) = pressed.or(ptr) {
-                    cut.drag = Some((along(p), along(p)));
+                    cut.drag = Some((to_b(p), to_b(p)));
                 }
             }
             if resp.dragged() {
                 if let (Some(p), Some(d)) = (ptr, cut.drag.as_mut()) {
-                    d.1 = along(p);
+                    d.1 = to_b(p);
                 }
             }
             if resp.drag_stopped() {
@@ -5505,7 +5507,7 @@ impl App {
             }
         }
         if let Some((from, to)) = marked {
-            self.apply_cut(from, to);
+            self.apply_cut(rows, along(from), along(to));
         }
         if hovered_alone(&ctx, resp) {
             ctx.set_cursor_icon(if rows { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal });
@@ -5524,6 +5526,7 @@ impl App {
         };
         match self.cut.as_ref().and_then(|c| c.drag) {
             Some((a, b)) => {
+                let (a, b) = (along(a), along(b));
                 let (a, b) = (a.min(b), a.max(b));
                 let band = if rows {
                     Rect::from_min_max(pos2(sheet.left(), to_s([0.0, a]).y), pos2(sheet.right(), to_s([0.0, b]).y))
@@ -5542,7 +5545,7 @@ impl App {
             }
             None => {
                 if let Some(p) = resp.hover_pos().filter(|p| sheet.expand(2.0).contains(*p)) {
-                    line(along(p));
+                    line(along(to_b(p)));
                 }
             }
         }
@@ -5565,10 +5568,10 @@ impl App {
             round_icon_button(ui, r, Id::new(id), glyph, 18.0, on, None, true).on_hover_text(tip).clicked()
         };
         if button(ui, gl + 27.0, "cut-rows", ic::ROWS, rows, tr("A band across the picture")) {
-            self.cut_rows = true;
+            self.cut_rows = !turned;
         }
         if button(ui, gl + 65.0, "cut-columns", ic::COLUMNS, !rows, tr("A band down the picture")) {
-            self.cut_rows = false;
+            self.cut_rows = turned;
         }
         // each look is drawn as the two edges it leaves
         for (i, edge) in CutEdge::ALL.into_iter().enumerate() {
@@ -6462,6 +6465,7 @@ impl App {
                     (tr("Crop a picture on the sheet"), tr("double-click")),
                     (tr("Crop / reset crop"), "Ctrl+R / Ctrl+Shift+R"),
                     (tr("Crop frame: a square / about its middle"), tr("hold Shift / Alt")),
+                    (tr("Cut Out: a band the other way"), tr("hold Shift")),
                     (tr("Zoom in / out / reset"), "Ctrl++ / Ctrl+− / Ctrl+0"),
                     (tr("Tools"), tr("0–9 or S P T L A R O H C N")),
                     (tr("Straight lines, squares"), tr("hold Shift")),
