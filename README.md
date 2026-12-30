@@ -301,7 +301,7 @@ The files are not signed, so Windows SmartScreen may warn before the first start
 installed. Language models for text recognition are not in the packages: the program
 downloads the ones you ask for (see [Text extraction](#text-extraction)).
 
-The packages are built and checked by a GitHub workflow, and the installer is used on
+These packages are built and checked by a GitHub workflow, and the installer is used on
 Windows 11, updates included.
 
 ## Installing on macOS
@@ -358,11 +358,23 @@ install -Dm644 assets/icon/skrinchik.svg ~/.local/share/icons/hicolor/scalable/a
 ## Making a release
 
 ```bash
-make release-all                 # next patch version; BUMP=minor, major or x.y.z for another
-git push && git push origin v<version>
+make release-mac                 # next patch version; BUMP=minor, major or x.y.z for another
 ```
 
-`make release-all` (`packaging/release.sh`) needs a clean working tree. It raises the version
+A release is made on a Mac, because the macOS application is always built there. `make
+release-mac` runs on `main`, once CI has passed there for Linux and Windows. It makes the new
+version, pushes it with its tag, builds the `.dmg` and checks it (`packaging/check-macos.sh`:
+both architectures, the signature, the version, the libraries, and the program started for a
+picture of its window), waits for the other packages from GitHub, and publishes them all
+together with `SHA256SUMS.txt` as one GitHub release, with the changelog section as its
+description (`packaging/publish-from-mac.sh`). Nothing is published when a package is missing.
+If it stops after the push, `make publish-mac` repeats what is left. It needs
+[gh](https://cli.github.com) signed in, Claude Code, CMake and rustup with the targets
+`aarch64-apple-darwin` and `x86_64-apple-darwin`; a rustup kept apart from another Rust is
+looked for in `~/.cache/skrinchik-rust` (or in the folder `SKRINCHIK_RUST` names).
+
+The first step is also there on its own: `make release-all` (`packaging/release.sh`) needs a
+clean working tree. It raises the version
 in `Cargo.toml` and `Cargo.lock` (the release number of the packages starts again at 1), has [Claude Code](https://claude.com/claude-code) write the
 section of that version in [CHANGELOG.md](CHANGELOG.md) from the commits made since the last
 release (the rules are in `.claude/skills/changelog/SKILL.md`), commits these and tags the
@@ -372,9 +384,8 @@ changelog, and `make` lists the other commands. If the dependencies have changed
 list of their licences again before the release: `make notices`.
 
 The pushed tag starts [`.github/workflows/release.yml`](.github/workflows/release.yml), which
-builds the packages and publishes them with `SHA256SUMS.txt` as a GitHub release, with the
-changelog section as its description. It refuses a tag that does not match the version in
-`Cargo.toml`. What it builds:
+builds the packages for Windows and Linux and keeps them with the run; it publishes nothing.
+What it builds:
 
 - the RPM packages for RHEL 9 and 10 (`packaging/build-rpm.sh`, described in
   `packaging/rpm/skrinchik.spec`), each in a container of that system;
@@ -387,11 +398,12 @@ changelog section as its description. It refuses a tag that does not match the v
   Flathub's build image on the freedesktop 26.08 runtime;
 - `skrinchik.exe`, compiled on Windows and packed into the installer and the zip
   (`packaging/build-windows.sh`, with [wixl](https://wiki.gnome.org/msitools) on Linux; the
-  installer is described in `packaging/windows/skrinchik.wxs`);
-- the macOS application for Apple silicon and Intel in a `.dmg` (`packaging/build-macos.sh`,
-  with `packaging/macos/Info.plist`), built on a macOS runner and signed "ad hoc" only.
+  installer is described in `packaging/windows/skrinchik.wxs`).
 
-To get the packages without publishing anything, start the workflow by hand: Actions →
+The macOS application for Apple silicon and Intel in a `.dmg` (`packaging/build-macos.sh`,
+with `packaging/macos/Info.plist`) is not among them. It is signed "ad hoc" only.
+
+To get these packages without a release, start the workflow by hand: Actions →
 Release → Run workflow. They are then kept with that run as the artifacts `package-…`.
 
 The Linux packages can also be built on your own computer, into `dist/`: `make dist` builds
@@ -407,7 +419,7 @@ and deb packages carry a release number after the version (`-1`), written in the
 `make bump-release` raises it to pack the same version again, and a new version starts it
 again at 1. With a `skrinchik.exe` built on Windows at hand,
 `make windows EXE=path/to/skrinchik.exe` packs it on Linux into `dist/`. `make macos` builds the
-`.dmg`, on a Mac only.
+`.dmg` and checks it, on a Mac only.
 
 ## Text extraction
 

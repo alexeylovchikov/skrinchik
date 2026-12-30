@@ -9,6 +9,14 @@ set -e
 cd "$(dirname "$0")/.."
 spec=packaging/rpm/skrinchik.spec
 cur=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+# Changes a file in place; "sed -i" is not the same in GNU and in macOS.
+edit() { # <file> <command that reads the file and prints the new text>
+  file="$1"
+  shift
+  "$@" "$file" > "$file.new"
+  cat "$file.new" > "$file"
+  rm -f "$file.new"
+}
 ma=$(echo "$cur" | cut -d. -f1)
 mi=$(echo "$cur" | cut -d. -f2)
 pa=$(echo "$cur" | cut -d. -f3)
@@ -18,7 +26,7 @@ case "$1" in
   patch) new="$ma.$mi.$((pa + 1))" ;;
   release)
     rel=$(sed -n 's/^Release: *\([0-9]*\).*/\1/p' "$spec")
-    sed -i "s/^Release:\( *\)[0-9]*/Release:\1$((rel + 1))/" "$spec"
+    edit "$spec" sed "s/^Release:\( *\)[0-9]*/Release:\1$((rel + 1))/"
     echo "Version $cur, package release $rel -> $((rel + 1))"
     exit 0
     ;;
@@ -31,7 +39,8 @@ case "$1" in
     fi
     ;;
 esac
-sed -i "0,/^version = \".*\"/s//version = \"$new\"/" Cargo.toml
-sed -i "/^name = \"skrinchik\"\$/{n;s/^version = \".*\"/version = \"$new\"/}" Cargo.lock
-sed -i "s/^Release:\( *\)[0-9]*/Release:\11/" "$spec"
+# The first "version" of Cargo.toml, and the one right after the program's name in Cargo.lock.
+edit Cargo.toml awk -v v="$new" '!done && /^version = ".*"/ { $0 = "version = \"" v "\""; done = 1 } 1'
+edit Cargo.lock awk -v v="$new" 'mine && /^version = ".*"/ { $0 = "version = \"" v "\"" } { mine = ($0 == "name = \"skrinchik\"") } 1'
+edit "$spec" sed "s/^Release:\( *\)[0-9]*/Release:\11/"
 echo "Version $cur -> $new (package release 1)"

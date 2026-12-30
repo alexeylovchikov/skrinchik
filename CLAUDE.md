@@ -151,7 +151,10 @@ left-over line, or on a letter the bundled fonts cannot draw.
 - `README.md` describes user-visible behaviour in detail; update it with the feature.
   `CHANGELOG.md` is written only at release time, following this repo's
   `.claude/skills/changelog/SKILL.md` (not a global `changelog` skill of another project).
-- Release: `packaging/set-version.sh <patch|minor|major>` (or `make release-all`), changelog
-  section, commit `[chore] Release version X and update the changelog.`, annotated tag `vX`;
-  pushing the tag runs `.github/workflows/release.yml`, which refuses a tag that does not
-  match `Cargo.toml`. Push `main` and let CI (including the Windows job) pass before pushing the tag.
+- Release: `make release-mac` (`BUMP=minor|major|x.y.z`) on a Mac, on `main` after CI has
+  passed there: `packaging/release.sh` (version, changelog section, commit `[chore] Release
+  version X and update the changelog.`, annotated tag `vX`), a push, then
+  `packaging/publish-from-mac.sh`. The `.dmg` is always built on the Mac, never on GitHub
+  (`build-macos.sh`, `check-macos.sh`); the pushed tag runs `.github/workflows/release.yml`, which
+  builds the Windows and Linux packages and publishes nothing. After a failure past the push:
+  `make publish-mac`. A tag pushed without it gives no release.

@@ -1,8 +1,10 @@
 #!/bin/sh
 # Builds the macOS application: dist/skrinchik-<version>-macos-universal.dmg
 # One program for both kinds of Mac (Apple silicon and Intel), macOS 12.3 and newer.
-# Runs on a Mac only (Xcode command line tools, CMake and rustup); the Release workflow runs
-# it on a macOS runner.
+#   sh packaging/build-macos.sh           the .dmg
+#   sh packaging/build-macos.sh --ready   only looks whether the tools are there
+# Runs on a Mac only (Xcode command line tools, CMake and rustup with both targets). It
+# downloads no tools: it says which one is missing.
 # The application is signed "ad hoc" (no Apple developer certificate, not notarised): the first
 # start has to be allowed in System Settings → Privacy & Security → Open Anyway.
 set -e
@@ -13,12 +15,34 @@ if [ "$(uname -s)" != "Darwin" ]; then
 fi
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 export PATH="$HOME/.cargo/bin:$PATH"
+# A Rust of its own for these builds, where the one of the system (Homebrew) has no Intel part:
+# rustup installed with RUSTUP_HOME and CARGO_HOME in one of these folders.
+if ! command -v rustup >/dev/null 2>&1; then
+  for own in "$SKRINCHIK_RUST" "$HOME/.cache/skrinchik-rust" "$HOME/.cache/refbraid-rust"; do
+    if [ -n "$own" ] && [ -x "$own/cargo/bin/rustup" ]; then
+      export RUSTUP_HOME="$own/rustup" PATH="$own/cargo/bin:$PATH"
+      break
+    fi
+  done
+fi
+command -v rustup >/dev/null 2>&1 || { echo "rustup is needed to build for Apple silicon and Intel: https://rustup.rs" >&2; exit 1; }
+command -v cmake >/dev/null 2>&1 || { echo "CMake is needed to build Tesseract (brew install cmake)" >&2; exit 1; }
+targets=$(rustup target list --installed)
+for target in aarch64-apple-darwin x86_64-apple-darwin; do
+  echo "$targets" | grep -qx "$target" || { echo "Rust has no $target yet: rustup target add $target" >&2; exit 1; }
+done
+[ "$1" != "--ready" ] || exit 0
 # The oldest macOS the program starts on: the first one with ScreenCaptureKit, which the
 # library that takes the screenshots is linked with.
 export MACOSX_DEPLOYMENT_TARGET=12.3
 out="${CARGO_TARGET_DIR:-$PWD/target}"
+# The home folder of whoever builds stays out of the program. Tesseract writes the paths of its
+# sources into itself, so it is compiled apart from the one for everyday builds, which has them.
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=$HOME=/build"
+export CFLAGS="${CFLAGS:+$CFLAGS }-ffile-prefix-map=$HOME=/build"
+export CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }-ffile-prefix-map=$HOME=/build"
+export TESSERACT_RS_CACHE_DIR="$out/macos-tesseract"
 
-rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo build --release --locked --target aarch64-apple-darwin
 cargo build --release --locked --target x86_64-apple-darwin
 

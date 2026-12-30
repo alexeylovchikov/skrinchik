@@ -102,7 +102,7 @@ Still to do:
 ## 3. macOS
 
 The screenshot editor is built and tested by CI and packed into a `.dmg` for Apple silicon and
-Intel by the Release workflow. It has not been tried by hand yet. What is left:
+Intel on a Mac (`make release-mac`). It has not been tried by hand yet. What is left:
 
 - **To try by hand** — the first start, the Screen Recording permission, a screenshot on a
   Retina screen and with two screens, the clipboard, and dropping files on the window.
