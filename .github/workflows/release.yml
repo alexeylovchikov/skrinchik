@@ -1,13 +1,12 @@
-# A version tag (vX.Y.Z, made by `make release-all` and pushed) builds the packages — RPM for
-# RHEL 9 and 10, deb, AppImage, Flatpak, the Windows installer and zip, and the macOS .dmg — and
-# publishes them as a GitHub release, with the section of that version from the changelog as its
-# description.
-# Started by hand (Actions → Release → Run workflow) it only builds: the files stay with the
-# run and nothing is published.
+# A version tag (vX.Y.Z) builds the packages for Windows and Linux: RPM for RHEL 9 and 10, deb,
+# AppImage, Flatpak, the Windows installer and zip. They stay with the run and nothing is
+# published here: `make release-mac` (or `make publish-mac`) on a Mac adds the .dmg, which is
+# always built there, and publishes them all as one GitHub release.
+# Started by hand (Actions → Release → Run workflow) it builds the same packages, for a look.
 #
 # The Linux packages are made by the same scripts as `make dist`. One more package is one more
-# job that uploads its file as an artifact named `package-…`, plus its name in `needs` of
-# `publish`.
+# job that uploads its file as an artifact named `package-…`, plus its name in the list of
+# `packaging/publish-from-mac.sh`.
 name: Release
 
 on:
@@ -256,102 +255,3 @@ jobs:
             dist/*.msi
             dist/*.zip
           if-no-files-found: error
-
-  # One program for Apple silicon and Intel. Signed "ad hoc" only: no Apple certificate.
-  macos:
-    name: macOS application
-    runs-on: macos-latest
-    env:
-      # as in ci.yml: the usual place has a space in its path, which the cache step cannot hold
-      TESSERACT_RS_CACHE_DIR: /Users/runner/.tesseract-rs
-    steps:
-      - uses: actions/checkout@v7
-      - name: Toolchain
-        run: |
-          uname -m && sw_vers
-          rustup toolchain install stable --profile minimal && rustup default stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: release-macos
-          cache-on-failure: true
-          cache-directories: ~/.tesseract-rs
-      - name: Build the application and the .dmg
-        run: sh packaging/build-macos.sh
-      # The .dmg opens, both architectures are inside, the signature holds, the program asks
-      # for no newer macOS than Info.plist says and for no library that is not part of macOS.
-      - name: Check what was built
-        run: |
-          dmg=$(ls dist/*.dmg)
-          hdiutil attach -quiet -nobrowse -readonly -mountpoint /tmp/skrinchik-dmg "$dmg"
-          app=/tmp/skrinchik-dmg/Skrinchik.app
-          exe="$app/Contents/MacOS/skrinchik"
-          ls -la /tmp/skrinchik-dmg "$app/Contents" "$app/Contents/Resources"
-          codesign --verify --deep --strict --verbose=2 "$app"
-          plutil -lint "$app/Contents/Info.plist"
-          sips -g pixelWidth "$app/Contents/Resources/Skrinchik.icns"
-          oldest=$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")
-          for arch in arm64 x86_64; do
-            lipo "$exe" -verify_arch "$arch"
-            vtool -arch "$arch" -show-build "$exe" | tee build.txt
-            grep -q "minos $oldest\$" build.txt
-            otool -arch "$arch" -L "$exe" | tail -n +2 | tee libraries.txt
-            if grep -vE '^[[:space:]]+(/System/Library/|/usr/lib/)' libraries.txt; then
-              echo "::error::The program needs a library that is not part of macOS."
-              exit 1
-            fi
-          done
-      # The program from the .dmg started for a picture of its own window.
-      - name: Start the program
-        run: |
-          SKRINCHIK_LANG=en SKRINCHIK_STATE=welcome /tmp/skrinchik-dmg/Skrinchik.app/Contents/MacOS/skrinchik --screenshot "$PWD/macos-welcome.png" &
-          pid=$!
-          for _ in $(seq 60); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
-          if kill "$pid" 2>/dev/null; then echo "::error::The program did not end by itself."; exit 1; fi
-          wait "$pid"
-          test -s macos-welcome.png
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: macos-window
-          path: macos-welcome.png
-          if-no-files-found: ignore
-          retention-days: 14
-      - uses: actions/upload-artifact@v7
-        with:
-          name: package-macos
-          path: dist/*.dmg
-          if-no-files-found: error
-
-  publish:
-    name: Publish the release
-    runs-on: ubuntu-latest
-    needs: [rpm, deb, appimage, flatpak, windows, macos]
-    if: github.ref_type == 'tag'
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-      # Only the packages: the Windows program on its own (`windows-exe`) is not a file of
-      # the release.
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: package-*
-          path: dist
-          merge-multiple: true
-      - name: What was built
-        run: ls -l dist
-      - name: Checksums and notes
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          built=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-          if [ "$version" != "$built" ]; then
-            echo "::error::The tag says $version, Cargo.toml says $built."
-            exit 1
-          fi
-          ( cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt )
-          sh packaging/release-notes.sh "$version" dist > notes.md
-          cat notes.md
-      - name: Create the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "Skrinchik ${GITHUB_REF_NAME#v}" --notes-file notes.md --verify-tag

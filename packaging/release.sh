@@ -1,7 +1,8 @@
 #!/bin/sh
-# A release (make release-all): raise the version, write the changelog with Claude Code,
-# commit, tag v<version>. The packages are built by GitHub once the tag is pushed
-# (.github/workflows/release.yml).
+# The first half of a release (make release-all, make release-mac): raise the version, write the
+# changelog with Claude Code, commit, tag v<version>. Once the tag is pushed, GitHub builds the
+# packages for Windows and Linux (.github/workflows/release.yml), and
+# packaging/publish-from-mac.sh adds the .dmg and publishes them.
 #   sh packaging/release.sh [patch|minor|major|x.y.z]      (default: patch)
 #   sh packaging/release.sh --changelog-only               only update CHANGELOG.md (no commit)
 # To release the version that is already in Cargo.toml, give it as x.y.z.
@@ -51,5 +52,4 @@ git add -- $files
 git commit -q -m "[chore] Release version $new and update the changelog."
 trap - EXIT
 git tag -a "v$new" -m "Skrinchik $new"
-echo "Committed and tagged v$new. Push with: git push && git push origin v$new"
-echo "The pushed tag starts the Release workflow on GitHub: it builds the packages and publishes them."
+echo "Committed and tagged v$new."
